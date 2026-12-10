@@ -88,7 +88,7 @@ pub struct DeckView {
     lists: HashMap<String, ListEntry>,
     focus_pending: bool,
     title: String,
-    poller: Option<Task<()>>,
+    pollers: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -127,13 +127,13 @@ impl DeckView {
             lists: HashMap::new(),
             focus_pending: true,
             title: String::new(),
-            poller: None,
+            pollers: Vec::new(),
             _subscriptions: Vec::new(),
         };
         view.sync_widgets(window, cx);
         view.refresh_data();
         if let Some(t) = transport {
-            view.start_polling(t, window, cx);
+            view.start_polling(t, cx);
         }
         view
     }
@@ -187,27 +187,27 @@ impl DeckView {
 
     // -- Session list -------------------------------------------------------
 
-    /// Polls hosts (until they load once) and the session list every
-    /// [`POLL_INTERVAL`], or sooner after [`Self::request_refresh`].
-    fn start_polling(
-        &mut self,
-        transport: SharedTransport,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Polls the session list every [`POLL_INTERVAL`] (or sooner after
+    /// [`Self::request_refresh`]), and the hosts until they load once. The
+    /// two are independent, so a slow or failing `hosts` call does not delay
+    /// the list.
+    fn start_polling(&mut self, transport: SharedTransport, cx: &mut Context<Self>) {
         let (tx, mut rx) = mpsc::unbounded::<()>();
         self.refresh = Some(tx);
-        self.poller = Some(cx.spawn_in(window, async move |this, cx| {
-            let mut hosts_loaded = false;
+        let t = transport.clone();
+        let hosts = cx.spawn(async move |this, cx| {
             loop {
-                if !hosts_loaded {
-                    let t = transport.clone();
-                    let r = cx.background_spawn(async move { t.hosts().await }).await;
-                    hosts_loaded = r.is_ok();
-                    if this.update(cx, |v, cx| v.set_hosts(r, cx)).is_err() {
-                        return;
-                    }
+                let t = t.clone();
+                let r = cx.background_spawn(async move { t.hosts().await }).await;
+                let loaded = r.is_ok();
+                if this.update(cx, |v, cx| v.set_hosts(r, cx)).is_err() || loaded {
+                    return;
                 }
+                cx.background_executor().timer(POLL_INTERVAL).await;
+            }
+        });
+        let list = cx.spawn(async move |this, cx| {
+            loop {
                 let t = transport.clone();
                 let r = cx
                     .background_spawn(async move { t.list(NAMESPACE).await })
@@ -224,7 +224,8 @@ impl DeckView {
                 // Coalesce refresh requests made meanwhile.
                 while rx.try_recv().is_ok() {}
             }
-        }));
+        });
+        self.pollers = vec![hosts, list];
     }
 
     /// Polls the session list now.

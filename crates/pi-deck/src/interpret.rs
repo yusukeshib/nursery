@@ -224,7 +224,10 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             if let Some(handler) = env.on_action(&p.action) {
                 d = d.on_click(handler);
             }
-            d.children(children(node, env, cx)).into_any_element()
+            // Observed, so in-process drivers and tests can find it by id.
+            d.children(children(node, env, cx))
+                .test_support()
+                .into_any_element()
         }
         NodeKind::Bubble(p) => {
             let variant = match p.tone {
