@@ -29,6 +29,9 @@ jobs:
             libssl-dev libzstd-dev libasound2-dev \
             vulkan-validationlayers libvulkan1
 
+      - name: Patched dependencies
+        run: scripts/patch-deps.sh
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Format

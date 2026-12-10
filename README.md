@@ -34,6 +34,7 @@ babysit --host ts://yusuke-t4-3 run -d --no-tty --namespace pi-rpc --json -- pi 
 # => {"id":"084946d1"}
 
 # Open it:
+scripts/patch-deps.sh   # once after cloning (stages patched dependencies)
 cargo run --release -p pi-deck -- --host ts://yusuke-t4-3 --session 084946d1
 ```
 
@@ -119,16 +120,18 @@ thinking).
 ## GPUI and GPUI Kit
 
 - `gpui` / `gpui_platform` 0.3.0 from crates.io (through GPUI Kit's facade).
-- GPUI Kit (longbridge/gpui-kit) is used from a **fork pin**:
-  `https://github.com/yusukeshib/gpui-kit` at
-  `dac1112301dc75a795bbbe8675f4248bbd0c991d` = upstream `main`
-  `38686fcff7d9c1224bfe327c2cf4c4c9d9bd337f` plus one manifest fix.
-  Upstream's `crates/component-macros/Cargo.toml` declares the dev-dependency
+- GPUI Kit (longbridge/gpui-kit) is pinned to upstream `main`
+  `38686fcff7d9c1224bfe327c2cf4c4c9d9bd337f`, with one crate patched:
+  upstream's `crates/component-macros/Cargo.toml` declares the dev-dependency
   `gpui = { workspace = true, default-features = false }`, which current Cargo
   rejects (`default-features = false` cannot override the workspace's
-  `default-features`), so no upstream commit since #4576 (the move to official
-  gpui 0.3.0) can be used as a git dependency. Replace the pin with upstream
-  (or a crates.io release on official gpui) once that is fixed.
+  `default-features`), so Cargo cannot load that crate from the git source.
+  `patches/gpui-component-macros.patch` makes its manifest standalone;
+  `scripts/patch-deps.sh` downloads the pinned revision, applies the patch
+  into `patches/gpui-component-macros/` (gitignored), and the workspace
+  `Cargo.toml` points `[patch."https://github.com/longbridge/gpui-kit"]` at
+  it. **Run `scripts/patch-deps.sh` once after cloning and after changing the
+  rev** (CI runs it). Drop the patch once upstream fixes the manifest.
 - The app enables GPUI Kit's `test-support` feature: `ui render` needs its
   headless renderer.
 - Optional `driver` feature: GPUI Kit's in-process driver for scripted checks
