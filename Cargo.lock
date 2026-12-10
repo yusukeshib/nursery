@@ -2405,7 +2405,7 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.13.0"
-source = "git+https://github.com/yusukeshib/gpui-kit?rev=dac1112301dc75a795bbbe8675f4248bbd0c991d#dac1112301dc75a795bbbe8675f4248bbd0c991d"
+source = "git+https://github.com/longbridge/gpui-kit?rev=38686fcff7d9c1224bfe327c2cf4c4c9d9bd337f#38686fcff7d9c1224bfe327c2cf4c4c9d9bd337f"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2448,7 +2448,7 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "0.13.0"
-source = "git+https://github.com/yusukeshib/gpui-kit?rev=dac1112301dc75a795bbbe8675f4248bbd0c991d#dac1112301dc75a795bbbe8675f4248bbd0c991d"
+source = "git+https://github.com/longbridge/gpui-kit?rev=38686fcff7d9c1224bfe327c2cf4c4c9d9bd337f#38686fcff7d9c1224bfe327c2cf4c4c9d9bd337f"
 dependencies = [
  "anyhow",
  "core-text",
@@ -2496,7 +2496,6 @@ dependencies = [
 [[package]]
 name = "gpui-component-macros"
 version = "0.13.0"
-source = "git+https://github.com/yusukeshib/gpui-kit?rev=dac1112301dc75a795bbbe8675f4248bbd0c991d#dac1112301dc75a795bbbe8675f4248bbd0c991d"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2854,7 +2853,7 @@ dependencies = [
 [[package]]
 name = "gpui-kit"
 version = "0.13.0"
-source = "git+https://github.com/yusukeshib/gpui-kit?rev=dac1112301dc75a795bbbe8675f4248bbd0c991d#dac1112301dc75a795bbbe8675f4248bbd0c991d"
+source = "git+https://github.com/longbridge/gpui-kit?rev=38686fcff7d9c1224bfe327c2cf4c4c9d9bd337f#38686fcff7d9c1224bfe327c2cf4c4c9d9bd337f"
 dependencies = [
  "anyhow",
  "gpui",
@@ -2876,7 +2875,7 @@ dependencies = [
 [[package]]
 name = "gpui-kit-assets"
 version = "0.13.0"
-source = "git+https://github.com/yusukeshib/gpui-kit?rev=dac1112301dc75a795bbbe8675f4248bbd0c991d#dac1112301dc75a795bbbe8675f4248bbd0c991d"
+source = "git+https://github.com/longbridge/gpui-kit?rev=38686fcff7d9c1224bfe327c2cf4c4c9d9bd337f#38686fcff7d9c1224bfe327c2cf4c4c9d9bd337f"
 dependencies = [
  "anyhow",
  "gpui",

@@ -21,7 +21,7 @@ anyhow.workspace = true
 clap = { version = "4", features = ["derive"] }
 futures.workspace = true
 serde_json.workspace = true
-# GPUI Kit on official gpui =0.3.0. Fork pin: upstream main 38686fcf plus one
-# manifest fix (see README). `test-support` provides the headless renderer
+# GPUI Kit on official gpui =0.3.0, upstream main pinned by rev. Its macros
+# crate is replaced via [patch] in the workspace Cargo.toml (see README). `test-support` provides the headless renderer
 # used by `pi-deck ui render`.
-gpui-kit = { git = "https://github.com/yusukeshib/gpui-kit", rev = "dac1112301dc75a795bbbe8675f4248bbd0c991d", default-features = false, features = ["gpui-pre", "component", "assets", "x11", "test-support"] }
+gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "38686fcff7d9c1224bfe327c2cf4c4c9d9bd337f", default-features = false, features = ["gpui-pre", "component", "assets", "x11", "test-support"] }
