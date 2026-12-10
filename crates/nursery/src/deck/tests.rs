@@ -6,24 +6,24 @@ use std::task::{Context as TaskContext, Poll};
 use anyhow::Result;
 use futures::io::{AsyncRead, AsyncWrite};
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
-use pi_deck_core::protocol::Line;
-use pi_deck_core::screen::{Screen, parse_screenshot};
-use pi_deck_core::sync::ConnState;
-use pi_deck_core::sync::Update;
-use pi_deck_core::transport::{
+use nursery_core::protocol::Line;
+use nursery_core::screen::{Screen, parse_screenshot};
+use nursery_core::sync::ConnState;
+use nursery_core::sync::Update;
+use nursery_core::transport::{
     Attachment, LogStream, RunSpec, SessionInfo, SessionRef, SessionState, SessionStatus,
     SharedTransport, Transport, parse_list,
 };
-use pi_deck_core::ui::path::{self, Scope};
-use pi_deck_core::ui::{ActionSpec, Node, NodeKind};
+use nursery_core::ui::path::{self, Scope};
+use nursery_core::ui::{ActionSpec, Node, NodeKind};
 use serde_json::{Value, json};
 
 use super::DeckView;
 
 const LIST_FIXTURE: &[u8] =
-    include_bytes!("../../../pi-deck-core/tests/fixtures/babysit-list-all-hosts.json");
+    include_bytes!("../../../nursery-core/tests/fixtures/babysit-list-all-hosts.json");
 const ALL_KINDS: &[u8] =
-    include_bytes!("../../../pi-deck-core/tests/fixtures/babysit-list-all-kinds.json");
+    include_bytes!("../../../nursery-core/tests/fixtures/babysit-list-all-kinds.json");
 
 #[derive(Default)]
 struct Log {
@@ -1034,7 +1034,7 @@ fn stop_on_a_deck_session_is_immediate(cx: &mut TestAppContext) {
 }
 
 fn scratch_state(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("pi-deck-test-{}-{name}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("nursery-test-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir.join("state.json")
 }
@@ -1066,13 +1066,13 @@ fn filter_changes_are_persisted(cx: &mut TestAppContext) {
             .all(|r| r["id"].as_str().unwrap().contains("worker"))
     );
     let saved =
-        pi_deck_core::filter::DeckState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        nursery_core::filter::DeckState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(saved.filter.query, "worker");
     assert!(
         saved
             .filter
             .kinds
-            .contains(&pi_deck_core::sessions::SessionKind::Process)
+            .contains(&nursery_core::sessions::SessionKind::Process)
     );
 
     // Reset restores the default and the controls show it.
@@ -1086,7 +1086,7 @@ fn filter_changes_are_persisted(cx: &mut TestAppContext) {
         ""
     );
     let saved =
-        pi_deck_core::filter::DeckState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        nursery_core::filter::DeckState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(saved, Default::default());
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

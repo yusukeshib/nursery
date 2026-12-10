@@ -14,8 +14,8 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _};
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::*;
-use pi_deck_core::ui::path::{self, Scope};
-use pi_deck_core::ui::{
+use nursery_core::ui::path::{self, Scope};
+use nursery_core::ui::{
     ActionSpec, Align, BubbleSide, ButtonVariant, CollapsibleProps, ContainerProps, Direction,
     Justify, Node, NodeKind, Template, TextSize, Tone, Weight, markdown, select_template,
 };

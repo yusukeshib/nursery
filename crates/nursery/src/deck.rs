@@ -26,19 +26,19 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::*;
-use pi_deck_core::filter::{DeckState, Filter};
-use pi_deck_core::protocol::{StreamingBehavior, command};
-use pi_deck_core::reducer::{NoticeLevel, Transcript};
-use pi_deck_core::screen::Screen;
-use pi_deck_core::sessions::{self, POLL_INTERVAL, SessionKind, classify};
-use pi_deck_core::sync::{ConnState, Update, exit_text, run_session};
-use pi_deck_core::tail::{LogBuffer, TailMode, run_tail};
-use pi_deck_core::transport::{
+use nursery_core::filter::{DeckState, Filter};
+use nursery_core::protocol::{StreamingBehavior, command};
+use nursery_core::reducer::{NoticeLevel, Transcript};
+use nursery_core::screen::Screen;
+use nursery_core::sessions::{self, POLL_INTERVAL, SessionKind, classify};
+use nursery_core::sync::{ConnState, Update, exit_text, run_session};
+use nursery_core::tail::{LogBuffer, TailMode, run_tail};
+use nursery_core::transport::{
     SessionInfo, SessionRef, SessionState, SharedTransport, Transport as _,
 };
-use pi_deck_core::ui::action::{self, Action};
-use pi_deck_core::ui::path::{self, Scope};
-use pi_deck_core::ui::{ActionSpec, Definition, Issue, Node, NodeKind, SelectProps, TextareaProps};
+use nursery_core::ui::action::{self, Action};
+use nursery_core::ui::path::{self, Scope};
+use nursery_core::ui::{ActionSpec, Definition, Issue, Node, NodeKind, SelectProps, TextareaProps};
 use serde_json::{Value, json};
 
 use crate::interpret::{Env, render_node};
@@ -209,7 +209,7 @@ pub struct DeckView {
     pollers: Vec<Task<()>>,
     /// Session list filter, persisted to `state_path`.
     filter: Filter,
-    /// `~/.config/pi-deck/state.json`; `None`: not persisted.
+    /// `~/.config/nursery/state.json`; `None`: not persisted.
     state_path: Option<PathBuf>,
     /// A Stop of a read-only session waiting for its confirming click.
     pending_stop: Option<SessionRef>,
@@ -451,7 +451,7 @@ impl DeckView {
     // -- The open session ---------------------------------------------------
 
     /// The kind of `session` from its list row. Sessions not in the list are
-    /// treated as processes (read-only), so pi-deck never writes to a
+    /// treated as processes (read-only), so nursery never writes to a
     /// session it cannot classify.
     fn kind_of(&self, session: &SessionRef) -> SessionKind {
         self.sessions
@@ -514,7 +514,7 @@ impl DeckView {
                 let (cmd_tx, cmd_rx) = mpsc::unbounded();
                 let run = cx.background_spawn(async move {
                     if let Err(e) = run_session(&transport, target, cmd_rx, up_tx).await {
-                        eprintln!("pi-deck: session driver: {e:#}");
+                        eprintln!("nursery: session driver: {e:#}");
                     }
                     done_flag.store(true, Ordering::SeqCst);
                 });
@@ -528,7 +528,7 @@ impl DeckView {
                 };
                 let run = cx.background_spawn(async move {
                     if let Err(e) = run_tail(&transport, target, mode, up_tx).await {
-                        eprintln!("pi-deck: read-only driver: {e:#}");
+                        eprintln!("nursery: read-only driver: {e:#}");
                     }
                     done_flag.store(true, Ordering::SeqCst);
                 });
@@ -950,7 +950,7 @@ impl DeckView {
             self.set_notice(
                 "error",
                 format!(
-                    "{} on {} is a {} session pi-deck did not start: click Stop again to kill it",
+                    "{} on {} is a {} session nursery did not start: click Stop again to kill it",
                     session.id,
                     session.host,
                     kind.as_str()
@@ -1351,8 +1351,8 @@ impl Render for DeckView {
             }
         }
         let title = match &self.connection {
-            Some(c) => format!("pi-deck — {} on {}", c.id, c.host),
-            None => "pi-deck".to_owned(),
+            Some(c) => format!("nursery — {} on {}", c.id, c.host),
+            None => "nursery".to_owned(),
         };
         if title != self.title {
             window.set_window_title(&title);

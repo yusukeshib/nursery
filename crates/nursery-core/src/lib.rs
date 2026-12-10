@@ -1,11 +1,11 @@
-//! pi-deck core: everything below the views, without GPUI.
+//! nursery core: everything below the views, without GPUI.
 //!
 //! - [`transport`]: how bytes reach babysit sessions (CLI transport).
 //! - [`framing`]: strict JSONL framing with offset accounting.
 //! - [`protocol`]: tolerant pi RPC record types and command builders.
 //! - [`sync`]: opening a session without lost or duplicated events.
 //! - [`reducer`]: pure transcript reducer.
-//! - [`tail`]: read-only views of sessions pi-deck does not control.
+//! - [`tail`]: read-only views of sessions nursery does not control.
 //! - [`screen`]: a session's rendered terminal screen.
 //! - [`sessions`]: the session list across hosts, session kinds and
 //!   new-session specs.

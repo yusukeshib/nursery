@@ -3,7 +3,7 @@
 //! Pure functions: the app keeps one [`Filter`], changes it through the
 //! definition's `set_filter` / `toggle_filter` / `reset_filter` actions,
 //! shows it as `$.filter` ([`Filter::to_value`]) and persists it as
-//! [`DeckState`] in `~/.config/pi-deck/state.json`.
+//! [`DeckState`] in `~/.config/nursery/state.json`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -215,7 +215,7 @@ fn unknown_field(f: &str) -> String {
     format!("unknown filter field `{f}` ({})", FILTER_FIELDS.join(", "))
 }
 
-/// What pi-deck persists between runs (`~/.config/pi-deck/state.json`).
+/// What nursery persists between runs (`~/.config/nursery/state.json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeckState {

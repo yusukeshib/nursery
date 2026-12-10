@@ -1,18 +1,18 @@
-# pi-deck
+# nursery
 
 A native client (Rust + [GPUI](https://github.com/zed-industries/gpui)) for
 `pi --mode rpc` sessions running under [babysit](https://github.com/yusukeshib/babysit),
 locally or on any tailnet host.
 
 The window layout is not hard-coded: it is described by a JSON **UI
-definition** that pi-deck loads at runtime (a built-in default is embedded).
-Agents can edit it, validate it with `pi-deck ui check`, and look at the
-result with `pi-deck ui render` without opening a window.
+definition** that nursery loads at runtime (a built-in default is embedded).
+Agents can edit it, validate it with `nursery ui check`, and look at the
+result with `nursery ui render` without opening a window.
 
 Status: milestone M4 (all sessions, filters). One window: a sidebar with
 every babysit session on every host, filtered (by default: running pi RPC
 sessions), a New session form (host and working directory) and Stop; on the
-right the open session. Sessions pi-deck started get full control: the
+right the open session. Sessions nursery started get full control: the
 transcript with streaming text, input (Enter sends `prompt`, or a steering
 prompt while pi is streaming) and Abort. Other pi RPC sessions (e.g.
 pi-babysit subagents) show a read-only transcript; any other process shows
@@ -28,7 +28,7 @@ The transcript shows:
   created as soon as the arguments start streaming, follows
   `tool_execution_start/update/end` by `toolCallId`, and is open while the
   tool runs;
-- records pi-deck has no template for, unknown record types and records that
+- records nursery has no template for, unknown record types and records that
   failed to parse as collapsible raw-JSON rows (type and reason in the
   header; consecutive unknown records of one type are grouped with a count);
 - non-JSON output (stderr) as dim text lines;
@@ -36,7 +36,7 @@ The transcript shows:
   offset, reconnected, session exited with state and exit code, errors);
 - extension dialogs (`select`, `confirm`, `input`, `editor`) with a Cancel
   button, which sends `{"type":"extension_ui_response","id":...,"cancelled":true}`
-  so pi never waits on pi-deck; `notify`, `setTitle` and `set_editor_text`
+  so pi never waits on nursery; `notify`, `setTitle` and `set_editor_text`
   as notices.
 
 The header shows the connection state; the composer is disabled while the
@@ -46,13 +46,13 @@ and `setWidget` lines next to it.
 
 ## Layout
 
-- `crates/pi-deck-core`: no GPUI. babysit transport (`Transport` trait, CLI
+- `crates/nursery-core`: no GPUI. babysit transport (`Transport` trait, CLI
   implementation, `SharedTransport` handle), strict JSONL framing with
   byte-offset accounting, tolerant pi RPC types, session sync (open without
   lost or duplicated events, resume by offset), the pure transcript reducer,
   the session list model, and the UI definition model, validation, bindings,
   action resolution and template selection.
-- `crates/pi-deck`: the GPUI app (binary `pi-deck`): the deck view (session
+- `crates/nursery`: the GPUI app (binary `nursery`): the deck view (session
   list polling, one session driver at a time, actions), the definition
   interpreter, hot reload, and the `schema` / `ui` commands.
 
@@ -65,15 +65,15 @@ Rust 1.100.0 is pinned in `rust-toolchain.toml` (gpui-macros 0.3.0 needs it).
 scripts/patch-deps.sh
 
 # Open the deck with the session list:
-cargo run --release -p pi-deck
+cargo run --release -p nursery
 
 # Or open a session right away (it is also selected in the list):
-cargo run --release -p pi-deck -- --host ts://yusuke-t4-3 --session 084946d1
+cargo run --release -p nursery -- --host ts://yusuke-t4-3 --session 084946d1
 ```
 
 `--host` takes what babysit takes: `local` (default), an SSH destination, or
 `ts://<name>`. The `babysit` binary comes from `$PATH`, or from
-`PI_DECK_BABYSIT`.
+`NURSERY_BABYSIT`.
 
 Sessions:
 
@@ -82,7 +82,7 @@ Sessions:
   start or stop. When a poll fails, the error is shown and the last list is
   kept.
 - Each row has a kind, from the list row:
-  - `deck`: namespace `pi-rpc` (sessions pi-deck starts): full control;
+  - `deck`: namespace `pi-rpc` (sessions nursery starts): full control;
   - `pi_rpc`: any other session whose command line runs `pi` with
     `--mode rpc` as separate arguments (e.g. pi-babysit subagents, namespace
     `pi/<parent>`): read-only transcript;
@@ -90,7 +90,7 @@ Sessions:
 - Filters (above the list): a text query (every word must occur in the id,
   the command line or the namespace), kinds (deck / pi rpc / process),
   running only, a host and a namespace prefix. The default is deck + pi rpc,
-  running only. The filter is saved to `~/.config/pi-deck/state.json` and
+  running only. The filter is saved to `~/.config/nursery/state.json` and
   restored at the next start.
 - Clicking a row opens that session. Only one session is open at a time:
   switching ends the previous connection (its `babysit attach` or `babysit
@@ -107,10 +107,10 @@ Sessions:
   action in between cancels. Closing the window never stops a session.
 
 How opening works: `status` gives the current output size O, `attach --since O`
-streams from there, then pi-deck sends `get_state` and `get_messages`. Lines
+streams from there, then nursery sends `get_state` and `get_messages`. Lines
 read before the `get_messages` response are dropped (the snapshot contains
 them); everything after is applied. When the attach connection ends while
-the session still runs, pi-deck attaches again from the exact byte offset it
+the session still runs, nursery attaches again from the exact byte offset it
 has read.
 
 Read-only sessions (`pi_rpc`, `process`) are never written to: they are read
@@ -127,12 +127,12 @@ second while it is shown.
 
 ## UI definition and agent tooling
 
-The definition lives at `~/.config/pi-deck/ui.json` (or `--ui FILE`). While
-the file does not exist, the built-in default is used; `pi-deck ui default`
+The definition lives at `~/.config/nursery/ui.json` (or `--ui FILE`). While
+the file does not exist, the built-in default is used; `nursery ui default`
 prints it as a starting point. The file is watched: a valid edit is applied
 immediately (text inputs, focus and list scroll are kept by node `id`); an
 invalid edit keeps the last good definition and shows an error badge. The
-running app writes its load status to `~/.config/pi-deck/ui.status.json`:
+running app writes its load status to `~/.config/nursery/ui.status.json`:
 
 ```json
 { "status": "error", "path": ".../ui.json", "in_use": "file",
@@ -144,17 +144,17 @@ running app writes its load status to `~/.config/pi-deck/ui.status.json`:
 Commands:
 
 ```sh
-pi-deck schema                      # JSON Schema of the definition, with the data model (x-data-model)
-pi-deck ui default > ui.json        # the built-in definition
-pi-deck ui check ui.json --json     # {ok, errors[], warnings[]}; each with pointer, message, expected; exit 1 on errors
-pi-deck ui render ui.json --fixture records.jsonl [--sessions list.json] --out shot.png [--width 900 --height 800]
+nursery schema                      # JSON Schema of the definition, with the data model (x-data-model)
+nursery ui default > ui.json        # the built-in definition
+nursery ui check ui.json --json     # {ok, errors[], warnings[]}; each with pointer, message, expected; exit 1 on errors
+nursery ui render ui.json --fixture records.jsonl [--sessions list.json] --out shot.png [--width 900 --height 800]
 ```
 
 `ui render` replays recorded session output (`babysit log --raw`, JSONL)
 through the reducer and renders the definition offscreen with GPUI's headless
 Metal renderer (`HeadlessAppContext`), without opening a window or needing
 screen-capture permission. `--sessions` fills `$.sessions` from recorded
-`babysit list --all-hosts --json` output. `crates/pi-deck-core/tests/fixtures/`
+`babysit list --all-hosts --json` output. `crates/nursery-core/tests/fixtures/`
 has real recorded sessions (system prompts stripped) and recorded session
 lists (`babysit-list-all-hosts.json`: deck sessions;
 `babysit-list-all-kinds.json`: deck, subagent and process rows across hosts,
@@ -184,7 +184,7 @@ with other sessions' commands replaced by neutral ones):
   `collapsible` (containers with `children`), `text`, `markdown`, `badge`,
   `raw_json`, `virtual_list`, `textarea`, `select`, `button`. Every node needs
   a stable `id`; any node can have `visible: "<condition>"` (a hidden node
-  takes no space). `pi-deck schema` lists every prop. Notable props:
+  takes no space). `nursery schema` lists every prop. Notable props:
   - containers: `gap`, `padding`, `grow`, `width`, `align`, `justify`,
     `border`, `background`;
   - `pressable`: a clickable container (e.g. a list row) with `action`,
@@ -206,7 +206,7 @@ with other sessions' commands replaced by neutral ones):
 - Bindings: paths start at `$` (the data model) or `item` (inside templates),
   followed by `.key` / `[index]`. Conditions are `path` or `!path`. Strings
   interpolate `{{ path }}`. There is no expression language.
-- Data model (`x-data-model` in `pi-deck schema`):
+- Data model (`x-data-model` in `nursery schema`):
   - `$.session`: the open session (`open`, `running`, `host`, `id`, `status`
     = none / connecting / live / reconnecting / exited / error,
     `status_text`, flags `live` (output attached), `connected` (live and
@@ -247,7 +247,7 @@ with other sessions' commands replaced by neutral ones):
   role of `message` items) and optional `when` condition. Items without a
   template render as a collapsed raw-JSON row, so new pi record types are
   visible without a rebuild. The item fields of each kind are listed under
-  `ItemData` in `pi-deck schema`; for example a `tool` item has `tool_name`,
+  `ItemData` in `nursery schema`; for example a `tool` item has `tool_name`,
   `summary`, `status`, `status_text`, `running`, `succeeded`, `is_error`,
   `interrupted`, `args_text`, `result_text` and `duration`, and an
   `extension_ui` item has `request_id`, `method`, `title`, `message`,
@@ -307,9 +307,9 @@ with other sessions' commands replaced by neutral ones):
   or send global input. Example:
 
   ```sh
-  cargo build -p pi-deck --features driver
+  cargo build -p nursery --features driver
   printf 'wait 8000\nscreenshot /tmp/shot.png\nquit\n' |
-    GPUI_KIT_DRIVER=stdin ./target/debug/pi-deck --host ts://H --session ID
+    GPUI_KIT_DRIVER=stdin ./target/debug/nursery --host ts://H --session ID
   ```
 
 ## Development
@@ -320,11 +320,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The core integration test (`crates/pi-deck-core/tests/session.rs`) runs a
+The core integration test (`crates/nursery-core/tests/session.rs`) runs a
 fake pi RPC server (`tests/fake_pi.py`, needs `python3`) under local babysit
 and covers open, sync from `get_messages`, and resume by offset after the
 connection drops mid-line. Without `babysit` on `PATH` it is skipped, unless
-`PI_DECK_REQUIRE_BABYSIT` is set (as in CI).
+`NURSERY_REQUIRE_BABYSIT` is set (as in CI).
 
 CI (GitHub Actions, ubuntu): fmt, clippy, core tests (with babysit installed),
 and `cargo check` of the app with GPUI's Linux system libraries.
@@ -344,8 +344,8 @@ and `cargo check` of the app with GPUI's Linux system libraries.
   backspaces; full-screen programs are better seen in the Screen view.
 - Extension dialogs can only be cancelled (no real select/confirm/input/editor
   UI yet). A dialog requested before the session was opened is not shown
-  (pi-deck attaches from the current output offset), so pi waits for it until
-  its timeout, if any. pi-deck does not learn when pi resolves a dialog by
+  (nursery attaches from the current output offset), so pi waits for it until
+  its timeout, if any. nursery does not learn when pi resolves a dialog by
   timeout.
 - Tool argument and result text is shown up to 200 lines per block; the
   full values stay in the item (`args`, `result`).

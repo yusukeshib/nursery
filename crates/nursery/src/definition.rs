@@ -1,18 +1,18 @@
-//! Loading the UI definition: built-in default or `~/.config/pi-deck/ui.json`,
+//! Loading the UI definition: built-in default or `~/.config/nursery/ui.json`,
 //! keeping the last good definition when a reload fails, and writing the
-//! load status to `~/.config/pi-deck/ui.status.json`.
+//! load status to `~/.config/nursery/ui.status.json`.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use pi_deck_core::ui::{self, Definition, Issue};
+use nursery_core::ui::{self, Definition, Issue};
 use serde_json::{Value, json};
 
 pub fn config_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
-    home.join(".config").join("pi-deck")
+    home.join(".config").join("nursery")
 }
 
 pub fn default_definition_path() -> PathBuf {
@@ -130,7 +130,7 @@ impl DefinitionStore {
         }
         let text = serde_json::to_string_pretty(&self.status_json()).unwrap_or_default();
         if let Err(e) = std::fs::write(&path, text + "\n") {
-            eprintln!("pi-deck: cannot write {}: {e}", path.display());
+            eprintln!("nursery: cannot write {}: {e}", path.display());
         }
     }
 }

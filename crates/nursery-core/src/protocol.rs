@@ -1,4 +1,4 @@
-//! The subset of the pi RPC protocol pi-deck sends and renders.
+//! The subset of the pi RPC protocol nursery sends and renders.
 //!
 //! Hand-written and tolerant: every record keeps its full
 //! [`serde_json::Value`]; typed parsing is attempted on top. An unknown
@@ -65,7 +65,7 @@ pub enum Kind {
     ToolExecutionEnd(ToolExecution),
     ExtensionUiRequest(ExtensionUiRequest),
     QueueUpdate(QueueUpdate),
-    /// A `type` pi-deck does not know (or no `type` at all).
+    /// A `type` nursery does not know (or no `type` at all).
     Unknown,
     /// A known `type` whose typed parse failed.
     Malformed {

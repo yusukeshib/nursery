@@ -1,4 +1,4 @@
-//! pi-deck: a native client for `pi --mode rpc` sessions under babysit.
+//! nursery: a native client for `pi --mode rpc` sessions under babysit.
 
 // GPUI macros (e.g. `#[gpui_kit::test]`) expand to `gpui::` paths.
 extern crate gpui_kit as gpui;
@@ -15,19 +15,19 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use gpui_kit::*;
-use pi_deck_core::framing::Framer;
-use pi_deck_core::protocol::Line;
-use pi_deck_core::reducer::{Transcript, apply};
-use pi_deck_core::sync::ConnState;
-use pi_deck_core::transport::{CliTransport, SessionRef, SharedTransport, parse_list};
-use pi_deck_core::ui;
+use nursery_core::framing::Framer;
+use nursery_core::protocol::Line;
+use nursery_core::reducer::{Transcript, apply};
+use nursery_core::sync::ConnState;
+use nursery_core::transport::{CliTransport, SessionRef, SharedTransport, parse_list};
+use nursery_core::ui;
 
 use deck::{Connection, DeckView};
 use definition::DefinitionStore;
 
 #[derive(Parser)]
 #[command(
-    name = "pi-deck",
+    name = "nursery",
     version,
     about = "Native client for pi RPC sessions under babysit"
 )]
@@ -41,7 +41,7 @@ struct Cli {
     /// Without it the deck opens with the session list only.
     #[arg(long)]
     session: Option<String>,
-    /// UI definition file (default: ~/.config/pi-deck/ui.json; the built-in
+    /// UI definition file (default: ~/.config/nursery/ui.json; the built-in
     /// default is used while it does not exist).
     #[arg(long)]
     ui: Option<PathBuf>,
@@ -129,7 +129,7 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("pi-deck: {e:#}");
+            eprintln!("nursery: {e:#}");
             ExitCode::FAILURE
         }
     }
@@ -175,7 +175,7 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
     );
     if !store.errors.is_empty() {
         eprintln!(
-            "pi-deck: {} has errors; using the built-in default (see {})",
+            "nursery: {} has errors; using the built-in default (see {})",
             store.path.display(),
             definition::status_path().display()
         );
@@ -201,7 +201,7 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
             let opening = gpui_kit::open_window(
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
-                        title: Some("pi-deck".into()),
+                        title: Some("nursery".into()),
                         ..Default::default()
                     }),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -298,7 +298,7 @@ fn ui_render(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        kind: pi_deck_core::sessions::SessionKind::Deck,
+        kind: nursery_core::sessions::SessionKind::Deck,
         state: ConnState::Live,
         offset: framer.offset(),
     };

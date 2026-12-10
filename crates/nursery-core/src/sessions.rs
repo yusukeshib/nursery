@@ -10,14 +10,14 @@ use serde_json::{Value, json};
 use crate::reducer::one_line;
 use crate::transport::{RunSpec, SessionInfo, SessionRef};
 
-/// babysit namespace of the pi RPC sessions pi-deck starts (and controls).
+/// babysit namespace of the pi RPC sessions nursery starts (and controls).
 pub const NAMESPACE: &str = "pi-rpc";
 
-/// What a session is, from its list row. Decides how pi-deck opens it.
+/// What a session is, from its list row. Decides how nursery opens it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionKind {
-    /// Namespace `pi-rpc`: started by pi-deck; full control.
+    /// Namespace `pi-rpc`: started by nursery; full control.
     Deck,
     /// Another `pi --mode rpc` (e.g. a pi-babysit subagent under
     /// `pi/<parent>`): read-only transcript.
@@ -41,7 +41,7 @@ impl SessionKind {
         Self::ALL.into_iter().find(|k| k.as_str() == s)
     }
 
-    /// pi-deck never writes to sessions of this kind.
+    /// nursery never writes to sessions of this kind.
     pub fn is_read_only(self) -> bool {
         self != SessionKind::Deck
     }

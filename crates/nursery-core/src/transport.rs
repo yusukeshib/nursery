@@ -282,7 +282,7 @@ impl Transport for SharedTransport {
 }
 
 /// Runs the `babysit` CLI. The binary comes from `$PATH`, or from
-/// `PI_DECK_BABYSIT` when set.
+/// `NURSERY_BABYSIT` when set.
 ///
 /// Short calls (`status`, `list`, ...) are killed after [`CALL_TIMEOUT`]:
 /// babysit 0.20.0 can intermittently wait forever on its own exited
@@ -321,7 +321,7 @@ impl Default for CliTransport {
 }
 
 impl CliTransport {
-    pub const ENV_OVERRIDE: &'static str = "PI_DECK_BABYSIT";
+    pub const ENV_OVERRIDE: &'static str = "NURSERY_BABYSIT";
 
     pub fn new() -> Self {
         Self {

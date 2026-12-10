@@ -5035,6 +5035,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "nursery"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures",
+ "gpui-kit",
+ "nursery-core",
+ "serde_json",
+]
+
+[[package]]
+name = "nursery-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-io",
+ "async-process",
+ "futures",
+ "libc",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "objc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5745,32 +5771,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e57fef6bc5981e38c2ce2d63bfa546861309f875b8a75f092d1d54ae2d64f266"
 dependencies = [
  "siphasher",
-]
-
-[[package]]
-name = "pi-deck"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "futures",
- "gpui-kit",
- "pi-deck-core",
- "serde_json",
-]
-
-[[package]]
-name = "pi-deck-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-io",
- "async-process",
- "futures",
- "libc",
- "schemars",
- "serde",
- "serde_json",
 ]
 
 [[package]]

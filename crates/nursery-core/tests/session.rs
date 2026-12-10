@@ -4,8 +4,8 @@
 //! streaming, and resuming by offset after the attach connection drops in the
 //! middle of a line.
 //!
-//! Needs `babysit` on PATH (or `PI_DECK_BABYSIT`) and `python3`. Without
-//! babysit the test is skipped unless `PI_DECK_REQUIRE_BABYSIT` is set (CI).
+//! Needs `babysit` on PATH (or `NURSERY_BABYSIT`) and `python3`. Without
+//! babysit the test is skipped unless `NURSERY_REQUIRE_BABYSIT` is set (CI).
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -18,11 +18,11 @@ use futures::channel::mpsc;
 use futures::future::{Either, select};
 use futures::io::AsyncRead;
 use futures::{StreamExt, pin_mut};
-use pi_deck_core::protocol::command;
-use pi_deck_core::reducer::{ItemBody, Transcript};
-use pi_deck_core::screen::Screen;
-use pi_deck_core::sync::{ConnState, Update, run_session};
-use pi_deck_core::transport::{
+use nursery_core::protocol::command;
+use nursery_core::reducer::{ItemBody, Transcript};
+use nursery_core::screen::Screen;
+use nursery_core::sync::{ConnState, Update, run_session};
+use nursery_core::transport::{
     Attachment, CliTransport, LogStream, RunSpec, SessionInfo, SessionRef, SessionStatus, Transport,
 };
 
@@ -194,7 +194,7 @@ async fn open_and_prompt<T: Transport>(transport: &T, session: SessionRef, promp
 fn open_sync_and_resume_by_offset() {
     if !babysit_available() {
         assert!(
-            std::env::var_os("PI_DECK_REQUIRE_BABYSIT").is_none(),
+            std::env::var_os("NURSERY_REQUIRE_BABYSIT").is_none(),
             "babysit is required but not found"
         );
         eprintln!("skipping: babysit not found");
@@ -204,7 +204,7 @@ fn open_sync_and_resume_by_offset() {
     let cli = CliTransport::new();
     let session = futures::executor::block_on(cli.run(&RunSpec {
         host: "local".into(),
-        namespace: "pi-deck-test".into(),
+        namespace: "nursery-test".into(),
         cwd: None,
         command: vec!["python3".into(), "-u".into(), script.into()],
     }))

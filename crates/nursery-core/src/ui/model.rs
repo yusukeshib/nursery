@@ -1,6 +1,6 @@
 //! Typed props of every primitive, actions and templates.
 //!
-//! These types are the source of the JSON Schema printed by `pi-deck schema`
+//! These types are the source of the JSON Schema printed by `nursery schema`
 //! (doc comments become descriptions), and validation deserializes node props
 //! into them.
 
@@ -373,7 +373,7 @@ pub struct ActionCall {
     pub input: Option<String>,
     /// `send_rpc`: the command to send. Strings are interpolated; a string
     /// that is exactly one `{{ path }}` takes the bound JSON value. The `id`
-    /// is assigned by pi-deck.
+    /// is assigned by nursery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc: Option<Value>,
     /// `new_session`: babysit host (`local`, `ts://<name>`, ...);
