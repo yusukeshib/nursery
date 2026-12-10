@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::{self, UnboundedSender};
@@ -58,6 +60,8 @@ impl Connection {
 struct Driver {
     session: SessionRef,
     commands: UnboundedSender<Value>,
+    /// Set when `run_session` has returned (session exited, or an error).
+    done: Arc<AtomicBool>,
     /// `run_session` on the background executor.
     run: Task<()>,
     /// Applies the driver's updates to the view.
@@ -79,6 +83,7 @@ pub struct DeckView {
     hosts_error: Option<String>,
     list_loaded: bool,
     busy: Option<String>,
+    /// Result of the last session action: (`info` or `error`, text).
     notice: Option<(&'static str, String)>,
     refresh: Option<UnboundedSender<()>>,
     data: Rc<Value>,
@@ -275,12 +280,11 @@ impl DeckView {
     /// Opens `session`, replacing the open one. Opening the open session
     /// again only reconnects when its driver has stopped.
     pub fn open_session(&mut self, session: SessionRef, cx: &mut Context<Self>) {
-        let same = self.driver.as_ref().is_some_and(|d| d.session == session);
-        let exited = self
-            .connection
+        if self
+            .driver
             .as_ref()
-            .is_some_and(|c| c.status == "exited");
-        if same && !exited {
+            .is_some_and(|d| d.session == session && !d.done.load(Ordering::SeqCst))
+        {
             return;
         }
         self.close_session();
@@ -293,12 +297,15 @@ impl DeckView {
         let (cmd_tx, cmd_rx) = mpsc::unbounded();
         let (up_tx, mut up_rx) = mpsc::unbounded();
         let target = session.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_flag = done.clone();
         // The driver is runtime-agnostic (async-process / async-io): it runs
         // on GPUI's background executor, no tokio.
         let run = cx.background_spawn(async move {
             if let Err(e) = run_session(&transport, target, cmd_rx, up_tx).await {
                 eprintln!("pi-deck: session driver: {e:#}");
             }
+            done_flag.store(true, Ordering::SeqCst);
         });
         let pump = cx.spawn(async move |this, cx| {
             while let Some(u) = up_rx.next().await {
@@ -315,6 +322,7 @@ impl DeckView {
         self.driver = Some(Driver {
             session,
             commands: cmd_tx,
+            done,
             run,
             pump,
         });
@@ -683,7 +691,11 @@ impl DeckView {
                 "hosts_error": self.hosts_error,
                 "list_loaded": self.list_loaded,
                 "busy": self.busy,
-                "notice": self.notice.as_ref().map(|(level, text)| json!({"level": level, "text": text})),
+                "notice": self.notice.as_ref().map(|(level, text)| json!({
+                    "level": level,
+                    "error": *level == "error",
+                    "text": text,
+                })),
             },
             "ui": { "status": ui_status, "errors": self.ui_errors },
         });

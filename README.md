@@ -146,8 +146,8 @@ call, a reply with thinking) and a recorded session list
     `exit_code`, `started_at`, `started`, `selected`, `raw` = the babysit row);
   - `$.hosts`: `local`, then the hosts of `babysit hosts`;
   - `$.deck`: `list_error`, `hosts_error`, `list_loaded`, `busy` (an action
-    in progress), `notice` (`level`, `text`: result of the last session
-    action);
+    in progress), `notice` (`level`, `error`, `text`: result of the last
+    session action);
   - `$.ui`: definition load status.
 - Templates render `virtual_list` items. The first template whose `match`
   fits wins: `kind` (`user`, `assistant`, `message`, `tool`, `raw`, `text`,

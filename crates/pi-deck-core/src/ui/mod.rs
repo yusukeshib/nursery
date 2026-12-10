@@ -1107,6 +1107,8 @@ struct DeckData {
 struct NoticeData {
     /// info or error.
     level: String,
+    /// `level` is error.
+    error: bool,
     text: String,
 }
 

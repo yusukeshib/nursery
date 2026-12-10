@@ -26,6 +26,7 @@ struct Log {
     runs: Vec<RunSpec>,
     kills: Vec<SessionRef>,
     lists: usize,
+    statuses: usize,
     /// Commands written to each session, in order.
     writes: Vec<(SessionRef, Value)>,
 }
@@ -102,9 +103,23 @@ impl Drop for OpenGuard {
 }
 
 impl Transport for Fake {
-    async fn status(&self, _: &SessionRef) -> Result<SessionStatus> {
+    /// The state of the session's row (running when it has none).
+    async fn status(&self, s: &SessionRef) -> Result<SessionStatus> {
+        self.log.lock().unwrap().statuses += 1;
+        let state = self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.host == s.host && r.id == s.id)
+            .map(|r| r.state.clone())
+            .unwrap_or_else(|| "running".into());
         Ok(SessionStatus {
-            state: SessionState::Running,
+            state: if state == "running" {
+                SessionState::Running
+            } else {
+                SessionState::Stopped(state)
+            },
             output_bytes: 0,
             exit_code: None,
         })
@@ -221,6 +236,10 @@ fn polls_sessions_and_hosts(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn open_switch_and_back_keeps_one_driver(cx: &mut TestAppContext) {
     let fake = Fake::new();
+    // Every session is running here, so each open attaches.
+    for r in fake.rows.lock().unwrap().iter_mut() {
+        r.state = "running".into();
+    }
     let (view, cx) = deck(cx, &fake);
     let d = data(cx, &view);
     let rows = d["sessions"].as_array().unwrap().clone();
@@ -306,6 +325,28 @@ fn open_switch_and_back_keeps_one_driver(cx: &mut TestAppContext) {
     app.update(|_| {});
     app.run_until_parked();
     assert_eq!(fake.open.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
+fn reopening_a_stopped_session_runs_a_new_driver(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake);
+    let d = data(cx, &view);
+    let stopped = d["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["running"] == false)
+        .cloned()
+        .unwrap();
+    action(cx, &view, json!("open_session"), Some(stopped.clone()));
+    let d = data(cx, &view);
+    assert_eq!(d["session"]["status"], "exited");
+    assert_eq!(d["session"]["running"], false);
+    assert_eq!(fake.log(|l| (l.statuses, l.attaches.len())), (1, 0));
+    // The driver has ended, so opening it again checks its status again.
+    action(cx, &view, json!("open_session"), Some(stopped));
+    assert_eq!(fake.log(|l| (l.statuses, l.attaches.len())), (2, 0));
 }
 
 #[gpui_kit::test]
