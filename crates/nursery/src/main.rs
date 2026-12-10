@@ -301,6 +301,7 @@ fn ui_render(
         kind: nursery_core::sessions::SessionKind::Deck,
         state: ConnState::Live,
         offset: framer.offset(),
+        catch_up: None,
     };
     let session_rows = match sessions {
         Some(p) => Some(parse_list(

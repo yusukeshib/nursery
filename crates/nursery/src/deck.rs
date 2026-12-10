@@ -75,6 +75,10 @@ pub struct Connection {
     pub kind: SessionKind,
     pub state: ConnState,
     pub offset: u64,
+    /// While replaying the backlog of a read-only session: the start of the
+    /// replay and the output size when reading began. Cleared once the
+    /// offset reaches the end; until then the view is not redrawn per batch.
+    pub catch_up: Option<(u64, u64)>,
 }
 
 impl Connection {
@@ -85,7 +89,14 @@ impl Connection {
             kind,
             state: ConnState::Connecting,
             offset: 0,
+            catch_up: None,
         }
+    }
+    /// Replay progress in percent while catching up.
+    fn loading_percent(&self) -> Option<u64> {
+        let (start, end) = self.catch_up?;
+        let total = end.saturating_sub(start).max(1);
+        Some(self.offset.saturating_sub(start).min(total) * 100 / total)
     }
     fn session_ref(&self) -> SessionRef {
         SessionRef::new(self.host.clone(), self.id.clone())
@@ -98,7 +109,10 @@ impl Connection {
     fn to_value(&self, streaming: bool, view: View, stop_pending: bool) -> Value {
         let (status, text) = match &self.state {
             ConnState::Connecting => ("connecting", "connecting…".to_owned()),
-            ConnState::Live => ("live", "live".to_owned()),
+            ConnState::Live => match self.loading_percent() {
+                Some(p) => ("loading", format!("loading history… {p}%")),
+                None => ("live", "live".to_owned()),
+            },
             ConnState::Reconnecting { offset } => {
                 ("reconnecting", format!("reconnecting from offset {offset}"))
             }
@@ -123,6 +137,7 @@ impl Connection {
             "connected": live && writable,
             "live": live,
             "connecting": status == "connecting",
+            "loading": status == "loading",
             "reconnecting": status == "reconnecting",
             "exited": status == "exited",
             "can_abort": live && writable && streaming,
@@ -205,6 +220,8 @@ pub struct DeckView {
     /// session.
     expanded: Rc<HashMap<SharedString, bool>>,
     focus_pending: bool,
+    /// Last progress redraw while replaying a read-only backlog.
+    last_progress: Option<std::time::Instant>,
     title: String,
     pollers: Vec<Task<()>>,
     /// Session list filter, persisted to `state_path`.
@@ -280,6 +297,7 @@ impl DeckView {
             lists: HashMap::new(),
             expanded: Rc::new(HashMap::new()),
             focus_pending: true,
+            last_progress: None,
             title: String::new(),
             pollers: Vec::new(),
             filter: state.filter,
@@ -555,6 +573,7 @@ impl DeckView {
             pump,
             screen: None,
         });
+        self.last_progress = None;
         self.focus_pending = true;
         self.finish(cx);
     }
@@ -588,13 +607,45 @@ impl DeckView {
         };
         for u in &updates {
             match u {
-                Update::Reset { .. } | Update::Tail { .. } => conn.state = ConnState::Live,
+                Update::Tail {
+                    start,
+                    output_bytes,
+                } => {
+                    conn.state = ConnState::Live;
+                    conn.catch_up = (*output_bytes > *start).then_some((*start, *output_bytes));
+                }
+                Update::Reset { .. } => conn.state = ConnState::Live,
                 Update::State(s) => conn.state = s.clone(),
                 Update::Offset(o) => conn.offset = *o,
                 Update::LogLine(text) => self.log.push(text.clone()),
                 _ => {}
             }
             u.apply_to(&mut self.transcript);
+        }
+        // Replaying the backlog: rebuilding the view per batch made the
+        // transcript scroll through the whole history for seconds and kept
+        // the UI busy. Redraw only a progress status (throttled) until the
+        // offset reaches the output size at open, then render once.
+        if let Some((_, end)) = conn.catch_up {
+            let exited = updates.iter().any(|u| {
+                matches!(
+                    u,
+                    Update::State(ConnState::Exited(_)) | Update::State(ConnState::Error(_))
+                )
+            });
+            if conn.offset < end && !exited {
+                let now = std::time::Instant::now();
+                if self
+                    .last_progress
+                    .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(500))
+                {
+                    self.last_progress = Some(now);
+                    self.finish(cx);
+                }
+                return;
+            }
+            conn.catch_up = None;
+            self.last_progress = None;
         }
         if updates
             .iter()

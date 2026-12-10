@@ -869,6 +869,7 @@ fn read_only_kinds_never_attach_or_write(cx: &mut TestAppContext) {
             line(
                 json!({"type": "extension_ui_request", "id": "req-1", "method": "confirm", "title": "ok?"}),
             ),
+            Update::Offset(10),
         ],
     );
     let d = data(cx, &view);
@@ -919,6 +920,7 @@ fn read_only_kinds_never_attach_or_write(cx: &mut TestAppContext) {
             },
             Update::LogLine("one".into()),
             Update::LogLine("two".into()),
+            Update::Offset(4),
         ],
     );
     let d = data(cx, &view);
