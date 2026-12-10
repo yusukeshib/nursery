@@ -663,6 +663,8 @@ fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             }
             d.into_any_element()
         }
+        NodeKind::Select(_) => unsupported("select", "not implemented", cx),
+        NodeKind::Pressable(_) => unsupported("pressable", "not implemented", cx),
         NodeKind::Unsupported { type_name, reason } => unsupported(type_name, reason, cx),
     }
 }

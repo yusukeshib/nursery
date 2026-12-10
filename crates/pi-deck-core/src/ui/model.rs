@@ -84,6 +84,76 @@ pub struct ContainerProps {
     /// Background tone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Tone>,
+    /// Fixed width in logical pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<Px>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Row,
+    Column,
+}
+
+/// A container that runs an action when clicked (e.g. a list row). Inside a
+/// template the action sees the template's `item`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PressableProps {
+    pub action: ActionSpec,
+    /// Condition (`path` or `!path`); highlighted as selected while it holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
+    /// Layout direction of the children (default `column`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<Direction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<Px>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding: Option<Px>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<Align>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justify: Option<Justify>,
+    #[serde(default)]
+    pub border: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<Px>,
+}
+
+impl PressableProps {
+    /// The layout part, as for `row` / `column`.
+    pub fn container(&self) -> ContainerProps {
+        ContainerProps {
+            gap: self.gap,
+            padding: self.padding,
+            grow: false,
+            align: self.align,
+            justify: self.justify,
+            border: self.border,
+            background: None,
+            width: self.width,
+        }
+    }
+}
+
+/// A drop-down choice. Its selected value is `$.input.<id>` (`""` while
+/// nothing is selected).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SelectProps {
+    /// Path to an array of options (normally `$.hosts`). Strings are used as
+    /// is; other values as their JSON text.
+    pub options: String,
+    /// Value selected while nothing has been chosen, if it is an option
+    /// (`{{ path }}` interpolation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub grow: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -250,6 +320,20 @@ pub struct ActionCall {
     /// is assigned by pi-deck.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc: Option<Value>,
+    /// `new_session`: babysit host (`local`, `ts://<name>`, ...);
+    /// `open_session` / `stop_session`: host of `session` (default `local`).
+    /// `{{ path }}` interpolation, e.g. `{{ $.input.new-host }}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// `open_session` / `stop_session`: session id (`{{ path }}`
+    /// interpolation). Without it the template `item`'s `host` and `id` are
+    /// used; `stop_session` falls back to the open session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// `new_session`: working directory on the host (`{{ path }}`
+    /// interpolation; empty means the host's default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 impl ActionSpec {
@@ -271,13 +355,20 @@ impl ActionSpec {
             ActionSpec::Full(c) => c.rpc.as_ref(),
         }
     }
+    pub fn call(&self) -> Option<&ActionCall> {
+        match self {
+            ActionSpec::Name(_) => None,
+            ActionSpec::Full(c) => Some(c),
+        }
+    }
 }
 
 /// When a template applies to a transcript item.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateMatch {
-    /// Item kind: user, assistant, message, tool, raw, text, notice, or `*`.
+    /// Item kind: user, assistant, message, tool, raw, text, notice (transcript
+    /// items), session (`$.sessions` rows), or `*`.
     pub kind: String,
     /// For `raw` items: the record `type`. For `message` items: the role.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]

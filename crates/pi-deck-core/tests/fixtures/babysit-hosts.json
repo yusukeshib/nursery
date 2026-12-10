@@ -1,0 +1,32 @@
+[
+  {
+    "error": null,
+    "host": "ts://yusuke-t4",
+    "ipv4": "100.116.113.22",
+    "name": "yusuke-t4",
+    "node": "babysit-yusuke-t4",
+    "online": true,
+    "reachable": true,
+    "version": "0.20.0"
+  },
+  {
+    "error": null,
+    "host": "ts://yusuke-t4-2",
+    "ipv4": "100.112.228.50",
+    "name": "yusuke-t4-2",
+    "node": "babysit-yusuke-t4-2",
+    "online": true,
+    "reachable": true,
+    "version": "0.20.0"
+  },
+  {
+    "error": null,
+    "host": "ts://yusuke-t4-3",
+    "ipv4": "100.120.6.65",
+    "name": "yusuke-t4-3",
+    "node": "babysit-yusuke-t4-3",
+    "online": true,
+    "reachable": true,
+    "version": "0.20.0"
+  }
+]
