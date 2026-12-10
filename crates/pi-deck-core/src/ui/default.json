@@ -1,0 +1,183 @@
+{
+  "version": 1,
+  "layout": {
+    "id": "root",
+    "type": "column",
+    "grow": true,
+    "children": [
+      {
+        "id": "header",
+        "type": "row",
+        "gap": 8,
+        "padding": 8,
+        "align": "center",
+        "border": true,
+        "children": [
+          { "id": "header-host", "type": "badge", "text": "{{ $.session.host }}" },
+          { "id": "header-id", "type": "text", "text": "{{ $.session.id }}", "weight": "medium", "mono": true },
+          { "id": "header-status", "type": "badge", "text": "{{ $.session.status }}", "tone": "muted" },
+          { "id": "header-streaming", "type": "badge", "text": "streaming", "tone": "accent", "visible": "$.current.streaming" },
+          { "id": "header-model", "type": "text", "text": "{{ $.current.state.model.name }}", "size": "sm", "color": "muted" },
+          { "id": "header-ui-error", "type": "badge", "text": "ui.json has errors (last good definition in use)", "tone": "danger", "visible": "$.ui.errors" }
+        ]
+      },
+      {
+        "id": "transcript",
+        "type": "virtual_list",
+        "items": "$.current.items",
+        "gap": 8,
+        "padding": 12,
+        "follow_tail": true
+      },
+      {
+        "id": "composer",
+        "type": "row",
+        "gap": 8,
+        "padding": 8,
+        "align": "end",
+        "border": true,
+        "children": [
+          {
+            "id": "input",
+            "type": "textarea",
+            "placeholder": "Message pi (Enter to send, Shift+Enter for a newline)",
+            "submit": "send_prompt",
+            "max_rows": 8,
+            "grow": true
+          },
+          {
+            "id": "send",
+            "type": "button",
+            "label": "Send",
+            "variant": "primary",
+            "action": { "name": "send_prompt", "input": "input" },
+            "visible": "!$.current.streaming"
+          },
+          {
+            "id": "steer",
+            "type": "button",
+            "label": "Steer",
+            "variant": "secondary",
+            "action": { "name": "send_prompt", "input": "input" },
+            "visible": "$.current.streaming"
+          },
+          {
+            "id": "abort",
+            "type": "button",
+            "label": "Abort",
+            "variant": "danger",
+            "action": "abort",
+            "disabled": "!$.current.streaming"
+          }
+        ]
+      }
+    ]
+  },
+  "templates": [
+    {
+      "name": "user",
+      "match": { "kind": "user" },
+      "layout": {
+        "id": "user-bubble",
+        "type": "bubble",
+        "side": "end",
+        "tone": "accent",
+        "children": [ { "id": "user-text", "type": "text", "text": "{{ item.text }}", "selectable": true } ]
+      }
+    },
+    {
+      "name": "assistant",
+      "match": { "kind": "assistant" },
+      "layout": {
+        "id": "assistant-bubble",
+        "type": "bubble",
+        "side": "start",
+        "gap": 6,
+        "children": [
+          { "id": "assistant-thinking", "type": "text", "text": "{{ item.thinking }}", "size": "sm", "color": "muted", "italic": true, "visible": "item.thinking" },
+          { "id": "assistant-text", "type": "markdown", "text": "{{ item.text }}", "visible": "item.text" },
+          { "id": "assistant-streaming", "type": "badge", "text": "…", "tone": "muted", "visible": "item.streaming" },
+          { "id": "assistant-error", "type": "text", "text": "{{ item.stop_reason }}: {{ item.error }}", "color": "danger", "visible": "item.error" }
+        ]
+      }
+    },
+    {
+      "name": "tool",
+      "match": { "kind": "tool" },
+      "layout": {
+        "id": "tool",
+        "type": "column",
+        "gap": 4,
+        "padding": 8,
+        "border": true,
+        "children": [
+          {
+            "id": "tool-head",
+            "type": "row",
+            "gap": 6,
+            "align": "center",
+            "children": [
+              { "id": "tool-name", "type": "badge", "text": "{{ item.tool_name }}" },
+              { "id": "tool-running", "type": "text", "text": "running…", "size": "sm", "color": "muted", "visible": "!item.done" },
+              { "id": "tool-error", "type": "badge", "text": "error", "tone": "danger", "visible": "item.is_error" }
+            ]
+          },
+          { "id": "tool-args", "type": "raw_json", "value": "item.args", "max_lines": 8 },
+          { "id": "tool-result", "type": "text", "text": "{{ item.result_text }}", "size": "sm", "mono": true, "color": "muted", "selectable": true, "visible": "item.result_text" }
+        ]
+      }
+    },
+    {
+      "name": "system-message",
+      "match": { "kind": "message", "type": "system" },
+      "layout": { "id": "system", "type": "badge", "text": "system prompt", "tone": "muted" }
+    },
+    {
+      "name": "message",
+      "match": { "kind": "message" },
+      "layout": {
+        "id": "message",
+        "type": "column",
+        "gap": 4,
+        "children": [
+          { "id": "message-role", "type": "badge", "text": "{{ item.role }}" },
+          { "id": "message-text", "type": "text", "text": "{{ item.text }}", "size": "sm", "selectable": true }
+        ]
+      }
+    },
+    {
+      "name": "notice",
+      "match": { "kind": "notice" },
+      "layout": {
+        "id": "notice",
+        "type": "row",
+        "gap": 6,
+        "align": "center",
+        "children": [
+          { "id": "notice-level", "type": "badge", "text": "{{ item.level }}", "tone": "muted" },
+          { "id": "notice-text", "type": "text", "text": "{{ item.text }}", "size": "sm", "color": "muted" }
+        ]
+      }
+    },
+    {
+      "name": "text-line",
+      "match": { "kind": "text" },
+      "layout": { "id": "text-line", "type": "text", "text": "{{ item.text }}", "size": "sm", "mono": true, "color": "muted" }
+    },
+    {
+      "name": "raw",
+      "match": { "kind": "raw" },
+      "layout": {
+        "id": "raw",
+        "type": "column",
+        "gap": 4,
+        "padding": 8,
+        "border": true,
+        "children": [
+          { "id": "raw-head", "type": "badge", "text": "{{ item.type }} · {{ item.reason }}", "tone": "warning" },
+          { "id": "raw-json", "type": "raw_json", "value": "item.record", "max_lines": 12 }
+        ]
+      }
+    }
+  ]
+}

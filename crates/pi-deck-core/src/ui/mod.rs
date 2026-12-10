@@ -1,0 +1,1073 @@
+//! UI definition files: model, validation, bindings and template selection.
+//!
+//! A definition is JSON:
+//!
+//! ```json
+//! { "version": 1, "layout": { "id": "root", "type": "column", "children": [...] },
+//!   "templates": [ { "name": "user", "match": { "kind": "user" }, "layout": {...} } ] }
+//! ```
+//!
+//! Everything here is pure; the app interprets the checked [`Definition`].
+
+pub mod model;
+pub mod path;
+
+use std::collections::HashSet;
+
+use schemars::{JsonSchema, schema_for};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+pub use model::*;
+use path::{Path, Root, Scope};
+
+/// The built-in default definition.
+pub const DEFAULT_DEFINITION: &str = include_str!("default.json");
+
+/// Top-level names under `$`.
+pub const DATA_ROOTS: &[&str] = &["session", "current", "input", "sessions", "ui"];
+
+/// Primitive types known to this build.
+pub const PRIMITIVES: &[&str] = &[
+    "row",
+    "column",
+    "scroll",
+    "bubble",
+    "text",
+    "markdown",
+    "virtual_list",
+    "textarea",
+    "button",
+    "raw_json",
+    "badge",
+];
+
+const CONTAINERS: &[&str] = &["row", "column", "scroll", "bubble"];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Definition {
+    pub layout: Node,
+    pub templates: Vec<Template>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Template {
+    pub name: String,
+    pub matcher: TemplateMatch,
+    pub layout: Node,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Node {
+    /// Stable id: keeps focus, input text and scroll across reloads.
+    pub id: String,
+    /// JSON pointer of the node in the definition file.
+    pub pointer: String,
+    /// Condition (`path` / `!path`); the node renders only while it holds.
+    pub visible: Option<String>,
+    pub kind: NodeKind,
+    pub children: Vec<Node>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum NodeKind {
+    Row(ContainerProps),
+    Column(ContainerProps),
+    Scroll(ContainerProps),
+    Bubble(BubbleProps),
+    Text(TextProps),
+    Markdown(MarkdownProps),
+    VirtualList(VirtualListProps),
+    Textarea(TextareaProps),
+    Button(ButtonProps),
+    RawJson(RawJsonProps),
+    Badge(BadgeProps),
+    /// Unknown primitive or action: renders as a placeholder.
+    Unsupported {
+        type_name: String,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// The definition is rejected.
+    Error,
+    /// The definition loads; the node renders as a placeholder.
+    Warning,
+}
+
+/// One validation finding.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Issue {
+    pub severity: Severity,
+    /// JSON pointer (RFC 6901) into the definition file.
+    pub pointer: String,
+    pub message: String,
+    /// What would have been valid here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+}
+
+/// Result of [`check`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checked {
+    /// Present when there are no errors (warnings allowed).
+    pub definition: Option<Definition>,
+    pub issues: Vec<Issue>,
+}
+
+impl Checked {
+    pub fn ok(&self) -> bool {
+        self.definition.is_some()
+    }
+    pub fn errors(&self) -> impl Iterator<Item = &Issue> {
+        self.issues.iter().filter(|i| i.severity == Severity::Error)
+    }
+    /// Machine-readable report (`pi-deck ui check --json`).
+    pub fn to_json(&self) -> Value {
+        json!({
+            "ok": self.ok(),
+            "errors": self.issues.iter().filter(|i| i.severity == Severity::Error).collect::<Vec<_>>(),
+            "warnings": self.issues.iter().filter(|i| i.severity == Severity::Warning).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn escape(token: &str) -> String {
+    token.replace('~', "~0").replace('/', "~1")
+}
+
+struct Checker {
+    issues: Vec<Issue>,
+}
+
+/// Where a node tree lives: the main layout (no `item`) or a template.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ctx {
+    Layout,
+    Template,
+}
+
+impl Checker {
+    fn error(&mut self, pointer: &str, message: impl Into<String>, expected: Option<String>) {
+        self.issues.push(Issue {
+            severity: Severity::Error,
+            pointer: pointer.to_owned(),
+            message: message.into(),
+            expected,
+        });
+    }
+    fn warning(&mut self, pointer: &str, message: impl Into<String>, expected: Option<String>) {
+        self.issues.push(Issue {
+            severity: Severity::Warning,
+            pointer: pointer.to_owned(),
+            message: message.into(),
+            expected,
+        });
+    }
+
+    fn check_path(&mut self, ptr: &str, p: &Path, ctx: Ctx) {
+        match p.root {
+            Root::Item if ctx == Ctx::Layout => self.error(
+                ptr,
+                "`item` is only available inside templates",
+                Some(format!(
+                    "a path starting with `$.` ({})",
+                    DATA_ROOTS.join(", ")
+                )),
+            ),
+            Root::Data => match p.first_key() {
+                Some(k) if DATA_ROOTS.contains(&k) => {}
+                other => self.error(
+                    ptr,
+                    format!("unknown data root `{}`", other.unwrap_or("")),
+                    Some(
+                        DATA_ROOTS
+                            .iter()
+                            .map(|r| format!("$.{r}"))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ),
+                ),
+            },
+            _ => {}
+        }
+    }
+
+    fn path(&mut self, ptr: &str, s: &str, ctx: Ctx) {
+        match Path::parse(s) {
+            Ok(p) => self.check_path(ptr, &p, ctx),
+            Err(e) => self.error(
+                ptr,
+                e,
+                Some("a path like `$.current.items` or `item.text`".into()),
+            ),
+        }
+    }
+
+    fn condition(&mut self, ptr: &str, s: &str, ctx: Ctx) {
+        match path::parse_condition(s) {
+            Ok((_, p)) => self.check_path(ptr, &p, ctx),
+            Err(e) => self.error(ptr, e, Some("`path` or `!path`".into())),
+        }
+    }
+
+    fn template_string(&mut self, ptr: &str, s: &str, ctx: Ctx) {
+        match path::parse_template(s) {
+            Ok(pieces) => {
+                for p in pieces {
+                    if let path::Piece::Path(p) = p {
+                        self.check_path(ptr, &p, ctx);
+                    }
+                }
+            }
+            Err(e) => self.error(ptr, e, Some("text with `{{ path }}` placeholders".into())),
+        }
+    }
+
+    /// Returns false when the action is unknown (the node becomes a placeholder).
+    fn action(&mut self, ptr: &str, a: &ActionSpec, ctx: Ctx) -> bool {
+        let name = a.name();
+        if !ACTIONS.contains(&name) {
+            self.warning(
+                &format!(
+                    "{ptr}{}",
+                    if matches!(a, ActionSpec::Full(_)) {
+                        "/name"
+                    } else {
+                        ""
+                    }
+                ),
+                format!("unknown action `{name}`; the node renders as unsupported"),
+                Some(ACTIONS.join(", ")),
+            );
+            return false;
+        }
+        if name == "send_rpc" {
+            match a.rpc() {
+                Some(Value::Object(o)) if o.get("type").is_some_and(Value::is_string) => {
+                    self.rpc_strings(&format!("{ptr}/rpc"), &Value::Object(o.clone()), ctx);
+                }
+                _ => self.error(
+                    &format!("{ptr}/rpc"),
+                    "send_rpc needs an `rpc` object with a string `type`",
+                    Some(r#"{"type": "<pi command>", ...}"#.into()),
+                ),
+            }
+        }
+        true
+    }
+
+    fn rpc_strings(&mut self, ptr: &str, v: &Value, ctx: Ctx) {
+        match v {
+            Value::String(s) => self.template_string(ptr, s, ctx),
+            Value::Array(a) => {
+                for (i, x) in a.iter().enumerate() {
+                    self.rpc_strings(&format!("{ptr}/{i}"), x, ctx);
+                }
+            }
+            Value::Object(o) => {
+                for (k, x) in o {
+                    self.rpc_strings(&format!("{ptr}/{}", escape(k)), x, ctx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn props<T: serde::de::DeserializeOwned + JsonSchema>(
+        &mut self,
+        ptr: &str,
+        ty: &str,
+        props: &Map<String, Value>,
+    ) -> Option<T> {
+        match serde_json::from_value::<T>(Value::Object(props.clone())) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                let msg = e.to_string();
+                let allowed = prop_names::<T>();
+                let field = msg
+                    .split('`')
+                    .nth(1)
+                    .filter(|f| msg.starts_with("unknown field") || props.contains_key(*f));
+                let pointer = match field {
+                    Some(f) if props.contains_key(f) => format!("{ptr}/{}", escape(f)),
+                    _ => ptr.to_owned(),
+                };
+                self.error(
+                    &pointer,
+                    format!("invalid props for `{ty}`: {msg}"),
+                    Some(format!(
+                        "props of `{ty}`: {} (plus id, type, visible{})",
+                        allowed.join(", "),
+                        if CONTAINERS.contains(&ty) {
+                            ", children"
+                        } else {
+                            ""
+                        }
+                    )),
+                );
+                None
+            }
+        }
+    }
+
+    fn node(&mut self, ptr: &str, v: &Value, ctx: Ctx, ids: &mut HashSet<String>) -> Option<Node> {
+        let Some(obj) = v.as_object() else {
+            self.error(
+                ptr,
+                "a node must be an object",
+                Some("{\"id\": ..., \"type\": ...}".into()),
+            );
+            return None;
+        };
+        let id = match obj.get("id") {
+            Some(Value::String(s)) if !s.is_empty() => {
+                if !ids.insert(s.clone()) {
+                    self.error(
+                        &format!("{ptr}/id"),
+                        format!("duplicate id `{s}`"),
+                        Some("an id unique in this layout or template".into()),
+                    );
+                }
+                Some(s.clone())
+            }
+            Some(_) => {
+                self.error(
+                    &format!("{ptr}/id"),
+                    "id must be a non-empty string",
+                    Some("a stable string id".into()),
+                );
+                None
+            }
+            None => {
+                self.error(
+                    ptr,
+                    "missing required `id`",
+                    Some("a stable string id".into()),
+                );
+                None
+            }
+        };
+        let ty = match obj.get("type") {
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => {
+                self.error(
+                    &format!("{ptr}/type"),
+                    "missing or non-string `type`",
+                    Some(PRIMITIVES.join(", ")),
+                );
+                None
+            }
+        };
+        let visible = match obj.get("visible") {
+            None => None,
+            Some(Value::String(s)) => {
+                self.condition(&format!("{ptr}/visible"), s, ctx);
+                Some(s.clone())
+            }
+            Some(_) => {
+                self.error(
+                    &format!("{ptr}/visible"),
+                    "visible must be a string condition",
+                    Some("`path` or `!path`".into()),
+                );
+                None
+            }
+        };
+        let ty = ty?;
+        let mut props: Map<String, Value> = obj.clone();
+        for k in ["id", "type", "visible", "children"] {
+            props.remove(k);
+        }
+        let mut children = Vec::new();
+        if let Some(c) = obj.get("children") {
+            if !CONTAINERS.contains(&ty.as_str()) && PRIMITIVES.contains(&ty.as_str()) {
+                self.error(
+                    &format!("{ptr}/children"),
+                    format!("`{ty}` has no children"),
+                    Some(format!("children only on {}", CONTAINERS.join(", "))),
+                );
+            } else if let Some(arr) = c.as_array() {
+                for (i, child) in arr.iter().enumerate() {
+                    if let Some(n) = self.node(&format!("{ptr}/children/{i}"), child, ctx, ids) {
+                        children.push(n);
+                    }
+                }
+            } else {
+                self.error(
+                    &format!("{ptr}/children"),
+                    "children must be an array",
+                    Some("an array of nodes".into()),
+                );
+            }
+        }
+        let p = ptr;
+        let kind = match ty.as_str() {
+            "row" | "column" | "scroll" => {
+                let c: ContainerProps = self.props(p, &ty, &props)?;
+                match ty.as_str() {
+                    "row" => NodeKind::Row(c),
+                    "column" => NodeKind::Column(c),
+                    _ => NodeKind::Scroll(c),
+                }
+            }
+            "bubble" => NodeKind::Bubble(self.props(p, &ty, &props)?),
+            "text" => {
+                let t: TextProps = self.props(p, &ty, &props)?;
+                self.template_string(&format!("{p}/text"), &t.text, ctx);
+                NodeKind::Text(t)
+            }
+            "markdown" => {
+                let t: MarkdownProps = self.props(p, &ty, &props)?;
+                self.template_string(&format!("{p}/text"), &t.text, ctx);
+                NodeKind::Markdown(t)
+            }
+            "badge" => {
+                let t: BadgeProps = self.props(p, &ty, &props)?;
+                self.template_string(&format!("{p}/text"), &t.text, ctx);
+                NodeKind::Badge(t)
+            }
+            "virtual_list" => {
+                let t: VirtualListProps = self.props(p, &ty, &props)?;
+                if ctx == Ctx::Template {
+                    self.error(p, "virtual_list cannot be used inside a template", None);
+                }
+                self.path(&format!("{p}/items"), &t.items, ctx);
+                NodeKind::VirtualList(t)
+            }
+            "raw_json" => {
+                let t: RawJsonProps = self.props(p, &ty, &props)?;
+                self.path(&format!("{p}/value"), &t.value, ctx);
+                NodeKind::RawJson(t)
+            }
+            "textarea" => {
+                let t: TextareaProps = self.props(p, &ty, &props)?;
+                if let Some(a) = &t.submit
+                    && !self.action(&format!("{p}/submit"), a, ctx)
+                {
+                    NodeKind::Unsupported {
+                        type_name: ty.clone(),
+                        reason: format!("unknown action `{}`", a.name()),
+                    }
+                } else {
+                    NodeKind::Textarea(t)
+                }
+            }
+            "button" => {
+                let t: ButtonProps = self.props(p, &ty, &props)?;
+                self.template_string(&format!("{p}/label"), &t.label, ctx);
+                if let Some(d) = &t.disabled {
+                    self.condition(&format!("{p}/disabled"), d, ctx);
+                }
+                if self.action(&format!("{p}/action"), &t.action, ctx) {
+                    NodeKind::Button(t)
+                } else {
+                    NodeKind::Unsupported {
+                        type_name: ty.clone(),
+                        reason: format!("unknown action `{}`", t.action.name()),
+                    }
+                }
+            }
+            other => {
+                self.warning(
+                    &format!("{p}/type"),
+                    format!("unknown primitive `{other}`; it renders as unsupported"),
+                    Some(PRIMITIVES.join(", ")),
+                );
+                NodeKind::Unsupported {
+                    type_name: other.to_owned(),
+                    reason: "unknown primitive".into(),
+                }
+            }
+        };
+        Some(Node {
+            id: id?,
+            pointer: ptr.to_owned(),
+            visible,
+            kind,
+            children,
+        })
+    }
+}
+
+/// Property names of a props type, from its schema.
+pub fn prop_names<T: JsonSchema>() -> Vec<String> {
+    let schema = serde_json::to_value(schema_for!(T)).unwrap_or(Value::Null);
+    schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Validates a definition file's text.
+pub fn check(text: &str) -> Checked {
+    let mut c = Checker { issues: Vec::new() };
+    let root: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => {
+            c.error(
+                "",
+                format!(
+                    "invalid JSON at line {} column {}: {e}",
+                    e.line(),
+                    e.column()
+                ),
+                Some("a JSON object".into()),
+            );
+            return Checked {
+                definition: None,
+                issues: c.issues,
+            };
+        }
+    };
+    let Some(obj) = root.as_object() else {
+        c.error(
+            "",
+            "the definition must be a JSON object",
+            Some("{\"version\": 1, \"layout\": ..., \"templates\": [...]}".into()),
+        );
+        return Checked {
+            definition: None,
+            issues: c.issues,
+        };
+    };
+    for k in obj.keys() {
+        if !["$schema", "version", "layout", "templates"].contains(&k.as_str()) {
+            c.error(
+                &format!("/{}", escape(k)),
+                format!("unknown top-level key `{k}`"),
+                Some("$schema, version, layout, templates".into()),
+            );
+        }
+    }
+    match obj.get("version") {
+        Some(v) if v == 1 => {}
+        Some(_) => c.error("/version", "unsupported version", Some("1".into())),
+        None => c.error("", "missing `version`", Some("\"version\": 1".into())),
+    }
+    let layout = match obj.get("layout") {
+        Some(v) => c.node("/layout", v, Ctx::Layout, &mut HashSet::new()),
+        None => {
+            c.error("", "missing `layout`", Some("a root node".into()));
+            None
+        }
+    };
+    let mut templates = Vec::new();
+    match obj.get("templates") {
+        None => {}
+        Some(Value::Array(arr)) => {
+            for (i, t) in arr.iter().enumerate() {
+                let p = format!("/templates/{i}");
+                let Some(o) = t.as_object() else {
+                    c.error(
+                        &p,
+                        "a template must be an object",
+                        Some("{\"name\", \"match\", \"layout\"}".into()),
+                    );
+                    continue;
+                };
+                for k in o.keys() {
+                    if !["name", "match", "layout"].contains(&k.as_str()) {
+                        c.error(
+                            &format!("{p}/{}", escape(k)),
+                            format!("unknown template key `{k}`"),
+                            Some("name, match, layout".into()),
+                        );
+                    }
+                }
+                let name = o
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if name.is_empty() {
+                    c.error(
+                        &format!("{p}/name"),
+                        "template needs a non-empty `name`",
+                        None,
+                    );
+                }
+                let matcher = match o.get("match") {
+                    Some(m) => match serde_json::from_value::<TemplateMatch>(m.clone()) {
+                        Ok(m) => {
+                            if let Some(w) = &m.when {
+                                c.condition(&format!("{p}/match/when"), w, Ctx::Template);
+                            }
+                            Some(m)
+                        }
+                        Err(e) => {
+                            c.error(
+                                &format!("{p}/match"),
+                                format!("invalid match: {e}"),
+                                Some(format!("{{{}}}", prop_names::<TemplateMatch>().join(", "))),
+                            );
+                            None
+                        }
+                    },
+                    None => {
+                        c.error(&p, "template needs `match`", Some("{\"kind\": ...}".into()));
+                        None
+                    }
+                };
+                let layout = match o.get("layout") {
+                    Some(v) => c.node(
+                        &format!("{p}/layout"),
+                        v,
+                        Ctx::Template,
+                        &mut HashSet::new(),
+                    ),
+                    None => {
+                        c.error(&p, "template needs `layout`", Some("a node".into()));
+                        None
+                    }
+                };
+                if let (Some(matcher), Some(layout)) = (matcher, layout) {
+                    templates.push(Template {
+                        name,
+                        matcher,
+                        layout,
+                    });
+                }
+            }
+        }
+        Some(_) => c.error(
+            "/templates",
+            "templates must be an array",
+            Some("an array of templates".into()),
+        ),
+    }
+    if let Some(l) = &layout {
+        let mut textareas = HashSet::new();
+        collect_textareas(l, &mut textareas);
+        check_inputs(&mut c, l, &textareas);
+    }
+    let has_errors = c.issues.iter().any(|i| i.severity == Severity::Error);
+    Checked {
+        definition: match (has_errors, layout) {
+            (false, Some(layout)) => Some(Definition { layout, templates }),
+            _ => None,
+        },
+        issues: c.issues,
+    }
+}
+
+fn collect_textareas(n: &Node, out: &mut HashSet<String>) {
+    if matches!(n.kind, NodeKind::Textarea(_)) {
+        out.insert(n.id.clone());
+    }
+    for c in &n.children {
+        collect_textareas(c, out);
+    }
+}
+
+fn check_inputs(c: &mut Checker, n: &Node, textareas: &HashSet<String>) {
+    let ptr = &n.pointer;
+    if let NodeKind::Button(b) = &n.kind
+        && let Some(input) = b.action.input()
+        && !textareas.contains(input)
+    {
+        c.error(
+            &format!("{ptr}/action/input"),
+            format!("no textarea with id `{input}`"),
+            Some(format!(
+                "one of: {}",
+                textareas.iter().cloned().collect::<Vec<_>>().join(", ")
+            )),
+        );
+    }
+    for ch in &n.children {
+        check_inputs(c, ch, textareas);
+    }
+}
+
+/// The first template matching `item`, if any.
+pub fn select_template<'a>(
+    templates: &'a [Template],
+    item: &Value,
+    data: &Value,
+) -> Option<&'a Template> {
+    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+    templates.iter().find(|t| {
+        let m = &t.matcher;
+        (m.kind == "*" || m.kind == kind)
+            && m.record_type.as_ref().is_none_or(|ty| {
+                let actual = item
+                    .get("type")
+                    .or_else(|| item.get("role"))
+                    .and_then(Value::as_str);
+                actual == Some(ty.as_str())
+            })
+            && m.when
+                .as_ref()
+                .is_none_or(|w| path::condition(w, Scope::new(data).with_item(item)))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// JSON Schema
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct Common {
+    /// Stable id, unique within the layout or template. Keeps focus, input
+    /// text and scroll position across reloads.
+    id: String,
+    /// Render only while this condition (`path` or `!path`) holds.
+    #[serde(default)]
+    visible: Option<String>,
+}
+
+/// A layout node. `type` selects the primitive.
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum NodeSchema {
+    /// Horizontal flex container.
+    Row {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: ContainerProps,
+        #[serde(default)]
+        children: Vec<NodeSchema>,
+    },
+    /// Vertical flex container.
+    Column {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: ContainerProps,
+        #[serde(default)]
+        children: Vec<NodeSchema>,
+    },
+    /// Vertical container that scrolls its overflow.
+    Scroll {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: ContainerProps,
+        #[serde(default)]
+        children: Vec<NodeSchema>,
+    },
+    /// Chat bubble around its children.
+    Bubble {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: BubbleProps,
+        #[serde(default)]
+        children: Vec<NodeSchema>,
+    },
+    /// Plain text.
+    Text {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: TextProps,
+    },
+    /// Rendered Markdown.
+    Markdown {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: MarkdownProps,
+    },
+    /// Long list of items rendered with templates (only in `layout`).
+    VirtualList {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: VirtualListProps,
+    },
+    /// Multi-line text input. Its text is `$.input.<id>`.
+    Textarea {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: TextareaProps,
+    },
+    Button {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: ButtonProps,
+    },
+    /// Pretty-printed JSON of a bound value.
+    RawJson {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: RawJsonProps,
+    },
+    /// Small label.
+    Badge {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: BadgeProps,
+    },
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TemplateSchema {
+    /// Name for diagnostics.
+    name: String,
+    /// Which items use this template. The first match wins.
+    #[serde(rename = "match")]
+    matcher: TemplateMatch,
+    /// Rendered once per matching item; `item` is bound to it.
+    layout: NodeSchema,
+}
+
+/// A pi-deck UI definition file (`~/.config/pi-deck/ui.json`).
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DefinitionSchema {
+    #[serde(default, rename = "$schema")]
+    schema: Option<String>,
+    /// Must be 1.
+    version: u32,
+    /// The window layout.
+    layout: NodeSchema,
+    /// Transcript item templates, tried in order.
+    #[serde(default)]
+    templates: Vec<TemplateSchema>,
+}
+
+/// The data bindings evaluate against (`$`).
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+pub struct DataModel {
+    /// The open session.
+    session: SessionData,
+    /// The open session's transcript.
+    current: CurrentData,
+    /// Text of each textarea, by node id.
+    input: std::collections::BTreeMap<String, String>,
+    /// Sessions across hosts (filled from M2 on; empty in M1).
+    sessions: Vec<Value>,
+    /// Definition load status.
+    ui: UiData,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct SessionData {
+    /// `local`, an SSH destination, or `ts://<name>`.
+    host: String,
+    /// babysit session id.
+    id: String,
+    /// Byte offset read so far.
+    offset: u64,
+    /// connecting, live, exited.
+    status: String,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct CurrentData {
+    items: Vec<ItemData>,
+    /// A run is active (between agent_start and agent_settled).
+    streaming: bool,
+    /// Last `get_state` data from pi.
+    state: Value,
+    /// Latest extension setStatus/setWidget/setTitle requests by key.
+    extension_status: Value,
+}
+
+/// A transcript item. `kind` decides which other fields exist.
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct ItemData {
+    /// Stable key.
+    key: u64,
+    /// user, assistant, message, tool, raw, text, notice.
+    kind: String,
+    /// user/assistant/message/text/notice: the text.
+    text: Option<String>,
+    /// assistant: thinking text.
+    thinking: Option<String>,
+    /// assistant: content blocks (`{type: text|thinking|toolCall, ...}`).
+    blocks: Option<Vec<Value>>,
+    /// assistant: still streaming.
+    streaming: Option<bool>,
+    /// assistant: created mid-stream before its message_start was seen.
+    placeholder: Option<bool>,
+    stop_reason: Option<String>,
+    error: Option<String>,
+    /// message: role (system, bashExecution, custom, ...).
+    role: Option<String>,
+    /// raw: record type; raw/message: the record.
+    #[serde(rename = "type")]
+    record_type: Option<String>,
+    record: Option<Value>,
+    /// raw: why it is shown raw.
+    reason: Option<String>,
+    /// tool: id, name, args, partial and final result, result_text, is_error, done.
+    tool_call_id: Option<String>,
+    tool_name: Option<String>,
+    args: Option<Value>,
+    result: Option<Value>,
+    result_text: Option<String>,
+    is_error: Option<bool>,
+    done: Option<bool>,
+    /// notice: info, warning, error.
+    level: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct UiData {
+    /// `ok` or `error`.
+    status: String,
+    /// Errors of the last failed load.
+    errors: Vec<Value>,
+}
+
+/// The JSON Schema for definition files, with the data model under
+/// `x-data-model` and the known actions under `x-actions`.
+pub fn json_schema() -> Value {
+    let mut s = serde_json::to_value(schema_for!(DefinitionSchema)).expect("schema");
+    s["x-data-model"] = serde_json::to_value(schema_for!(DataModel)).expect("schema");
+    s["x-actions"] = json!({
+        "send_prompt": "Send the input textarea's text as `prompt` (with streamingBehavior `steer` while streaming); clears it.",
+        "abort": "Send `abort`.",
+        "open_session": "Open a session (M2).",
+        "new_session": "Start a new session (M2).",
+        "stop_session": "Kill the session (M2).",
+        "send_rpc": "Send `rpc` (interpolated) as a pi RPC command.",
+    });
+    s["x-path-language"] = json!(
+        "`$` (data model) or `item` (template item), then `.key` / `[index]` segments. Conditions: `path` or `!path`. Strings interpolate `{{ path }}`."
+    );
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_definition_is_valid() {
+        let c = check(DEFAULT_DEFINITION);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+        assert!(c.ok());
+    }
+
+    fn pointers(text: &str) -> Vec<(Severity, String)> {
+        check(text)
+            .issues
+            .into_iter()
+            .map(|i| (i.severity, i.pointer))
+            .collect()
+    }
+
+    #[test]
+    fn errors_have_pointers() {
+        let text = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "a", "type": "text", "text": "{{ $.nope }}"},
+            {"id": "a", "type": "text", "txt": "x"},
+            {"type": "badge", "text": "x"},
+            {"id": "b", "type": "button", "label": "go", "action": {"name": "send_prompt", "input": "missing"}},
+            {"id": "c", "type": "text", "text": "{{ item.text }}"},
+            {"id": "d", "type": "text", "text": "{{ $.current"}
+        ]}}"#;
+        let c = check(text);
+        assert!(!c.ok());
+        let p = pointers(text);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        assert!(p.contains(&e("/layout/children/0/text")), "{p:?}");
+        assert!(p.contains(&e("/layout/children/1/id")), "{p:?}");
+        assert!(p.contains(&e("/layout/children/1/txt")), "{p:?}");
+        assert!(p.contains(&e("/layout/children/2")), "{p:?}");
+        assert!(p.contains(&e("/layout/children/3/action/input")), "{p:?}");
+        assert!(p.contains(&e("/layout/children/4/text")), "{p:?}");
+        assert!(p.contains(&e("/layout/children/5/text")), "{p:?}");
+        assert!(
+            c.issues.iter().all(|i| i.expected.is_some()),
+            "{:#?}",
+            c.issues
+        );
+    }
+
+    #[test]
+    fn unknown_primitive_and_action_are_warnings() {
+        let text = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "x", "type": "hologram", "beam": 3},
+            {"id": "y", "type": "button", "label": "fly", "action": "teleport"}
+        ]}}"#;
+        let c = check(text);
+        assert!(c.ok(), "{:#?}", c.issues);
+        let def = c.definition.unwrap();
+        assert!(matches!(
+            def.layout.children[0].kind,
+            NodeKind::Unsupported { .. }
+        ));
+        assert!(matches!(
+            def.layout.children[1].kind,
+            NodeKind::Unsupported { .. }
+        ));
+        assert_eq!(c.issues.len(), 2);
+        assert_eq!(c.issues[0].pointer, "/layout/children/0/type");
+        assert_eq!(c.issues[1].pointer, "/layout/children/1/action");
+    }
+
+    #[test]
+    fn invalid_json_is_reported() {
+        let c = check("{ not json");
+        assert!(!c.ok());
+        assert_eq!(c.issues[0].pointer, "");
+    }
+
+    #[test]
+    fn template_selection() {
+        let text = r#"{"version": 1, "layout": {"id": "r", "type": "column"}, "templates": [
+            {"name": "queue", "match": {"kind": "raw", "type": "queue_update"}, "layout": {"id": "q", "type": "text", "text": "queue"}},
+            {"name": "error", "match": {"kind": "assistant", "when": "item.error"}, "layout": {"id": "e", "type": "text", "text": "{{ item.error }}"}},
+            {"name": "assistant", "match": {"kind": "assistant"}, "layout": {"id": "a", "type": "markdown", "text": "{{ item.text }}"}},
+            {"name": "any", "match": {"kind": "*"}, "layout": {"id": "z", "type": "raw_json", "value": "item"}}
+        ]}"#;
+        let c = check(text);
+        assert!(c.ok(), "{:#?}", c.issues);
+        let t = c.definition.unwrap().templates;
+        let data = json!({});
+        let name = |item: Value| select_template(&t, &item, &data).map(|t| t.name.clone());
+        assert_eq!(
+            name(json!({"kind": "raw", "type": "queue_update"})).as_deref(),
+            Some("queue")
+        );
+        assert_eq!(
+            name(json!({"kind": "raw", "type": "other"})).as_deref(),
+            Some("any")
+        );
+        assert_eq!(
+            name(json!({"kind": "assistant", "error": "boom"})).as_deref(),
+            Some("error")
+        );
+        assert_eq!(
+            name(json!({"kind": "assistant", "error": null})).as_deref(),
+            Some("assistant")
+        );
+        assert_eq!(
+            select_template(&t[..2], &json!({"kind": "user"}), &data),
+            None
+        );
+    }
+
+    #[test]
+    fn schema_lists_primitives_and_data_model() {
+        let s = json_schema().to_string();
+        for p in PRIMITIVES {
+            assert!(s.contains(&format!("\"{p}\"")), "{p} missing from schema");
+        }
+        assert!(s.contains("x-data-model"));
+        assert!(s.contains("follow_tail"));
+    }
+}
