@@ -64,6 +64,7 @@ pub enum Kind {
     ToolExecutionUpdate(ToolExecution),
     ToolExecutionEnd(ToolExecution),
     ExtensionUiRequest(ExtensionUiRequest),
+    QueueUpdate(QueueUpdate),
     /// A `type` pi-deck does not know (or no `type` at all).
     Unknown,
     /// A known `type` whose typed parse failed.
@@ -118,6 +119,7 @@ impl Kind {
             "tool_execution_update" => typed(raw, Kind::ToolExecutionUpdate),
             "tool_execution_end" => typed(raw, Kind::ToolExecutionEnd),
             "extension_ui_request" => typed(raw, Kind::ExtensionUiRequest),
+            "queue_update" => typed(raw, Kind::QueueUpdate),
             _ => Kind::Unknown,
         }
     }
@@ -277,6 +279,21 @@ pub struct ToolExecution {
     pub result: Option<Value>,
     #[serde(default)]
     pub is_error: Option<bool>,
+    /// `tool_execution_end`: how long the tool ran (absent when it did not).
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `queue_update`: the complete pending steering and follow-up queues.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueUpdate {
+    #[serde(default)]
+    pub steering: Vec<String>,
+    #[serde(default)]
+    pub follow_up: Vec<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -296,6 +313,11 @@ impl ExtensionUiRequest {
             self.method.as_str(),
             "select" | "confirm" | "input" | "editor"
         )
+    }
+
+    /// A string field of the request (`title`, `message`, ...).
+    pub fn str(&self, key: &str) -> Option<&str> {
+        self.extra.get(key).and_then(Value::as_str)
     }
 }
 

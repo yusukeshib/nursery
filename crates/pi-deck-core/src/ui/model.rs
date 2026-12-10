@@ -179,6 +179,35 @@ pub struct TextProps {
 pub struct MarkdownProps {
     /// Markdown source with `{{ path }}` interpolation.
     pub text: String,
+    /// Render single newlines as line breaks (outside code blocks), as chat
+    /// replies usually mean them. Default: Markdown rules (soft breaks join
+    /// lines).
+    #[serde(default)]
+    pub breaks: bool,
+}
+
+/// A container whose first child is the header (always shown; clicking it
+/// toggles) and whose other children are the body, shown while open. The
+/// open state is kept per node id (per list item inside templates).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CollapsibleProps {
+    /// Condition (`path` or `!path`) for being open until the user toggles
+    /// it. Default: closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<String>,
+    /// Space between the header and the body children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<Px>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding: Option<Px>,
+    #[serde(default)]
+    pub border: bool,
+    /// Border color tone (with `border`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<Tone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Tone>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -248,6 +277,10 @@ pub struct TextareaProps {
     /// opened (the first one in layout order wins).
     #[serde(default)]
     pub autofocus: bool,
+    /// Condition (`path` or `!path`); the textarea is disabled (and its
+    /// `submit` does not run) while it holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -371,8 +404,8 @@ impl ActionSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateMatch {
-    /// Item kind: user, assistant, message, tool, raw, text, notice (transcript
-    /// items), session (`$.sessions` rows), or `*`.
+    /// Item kind: user, assistant, message, tool, extension_ui, raw, text,
+    /// notice (transcript items), session (`$.sessions` rows), or `*`.
     pub kind: String,
     /// For `raw` items: the record `type`. For `message` items: the role.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]

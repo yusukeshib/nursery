@@ -96,7 +96,11 @@
               { "id": "header-none", "type": "text", "text": "No session open: pick one on the left or start a new one.", "color": "muted", "visible": "!$.session.open" },
               { "id": "header-host", "type": "badge", "text": "{{ $.session.host }}", "visible": "$.session.open" },
               { "id": "header-id", "type": "text", "text": "{{ $.session.id }}", "weight": "medium", "mono": true, "visible": "$.session.open" },
-              { "id": "header-status", "type": "badge", "text": "{{ $.session.status }}", "tone": "muted", "visible": "$.session.open" },
+              { "id": "header-live", "type": "badge", "text": "live", "tone": "success", "visible": "$.session.connected" },
+              { "id": "header-connecting", "type": "badge", "text": "{{ $.session.status_text }}", "tone": "warning", "visible": "$.session.connecting" },
+              { "id": "header-reconnecting", "type": "badge", "text": "{{ $.session.status_text }}", "tone": "warning", "visible": "$.session.reconnecting" },
+              { "id": "header-exited", "type": "badge", "text": "{{ $.session.status_text }}", "tone": "muted", "visible": "$.session.exited" },
+              { "id": "header-error", "type": "badge", "text": "{{ $.session.status_text }}", "tone": "danger", "visible": "$.session.error" },
               { "id": "header-streaming", "type": "badge", "text": "streaming", "tone": "accent", "visible": "$.current.streaming" },
               { "id": "header-model", "type": "text", "text": "{{ $.current.state.model.name }}", "size": "sm", "color": "muted" },
               { "id": "header-spacer", "type": "row", "grow": true },
@@ -113,46 +117,114 @@
             "follow_tail": true
           },
           {
-            "id": "composer",
-            "type": "row",
-            "gap": 8,
-            "padding": 8,
-            "align": "end",
+            "id": "composer-area",
+            "type": "column",
             "border": true,
             "visible": "$.session.open",
             "children": [
               {
-                "id": "input",
-                "type": "textarea",
-                "placeholder": "Message pi (Enter to send, Shift+Enter for a newline)",
-                "submit": "send_prompt",
-                "max_rows": 8,
-                "grow": true,
-                "autofocus": true
+                "id": "queue",
+                "type": "column",
+                "gap": 2,
+                "padding": 8,
+                "background": "muted",
+                "visible": "$.current.queue.pending",
+                "children": [
+                  {
+                    "id": "queue-steering",
+                    "type": "row",
+                    "gap": 6,
+                    "visible": "$.current.queue.steering",
+                    "children": [
+                      { "id": "queue-steering-label", "type": "badge", "text": "steering", "tone": "accent" },
+                      { "id": "queue-steering-text", "type": "text", "text": "{{ $.current.queue.steering_text }}", "size": "sm" }
+                    ]
+                  },
+                  {
+                    "id": "queue-follow-up",
+                    "type": "row",
+                    "gap": 6,
+                    "visible": "$.current.queue.follow_up",
+                    "children": [
+                      { "id": "queue-follow-up-label", "type": "badge", "text": "follow-up", "tone": "muted" },
+                      { "id": "queue-follow-up-text", "type": "text", "text": "{{ $.current.queue.follow_up_text }}", "size": "sm" }
+                    ]
+                  }
+                ]
               },
               {
-                "id": "send",
-                "type": "button",
-                "label": "Send",
-                "variant": "primary",
-                "action": { "name": "send_prompt", "input": "input" },
-                "visible": "!$.current.streaming"
+                "id": "extension-area",
+                "type": "column",
+                "gap": 2,
+                "padding": 6,
+                "visible": "$.current.extension.visible",
+                "children": [
+                  { "id": "extension-widgets-above", "type": "text", "text": "{{ $.current.extension.widgets_above_text }}", "size": "xs", "mono": true, "color": "muted", "visible": "$.current.extension.widgets_above_text" },
+                  { "id": "extension-status", "type": "text", "text": "{{ $.current.extension.status_text }}", "size": "xs", "color": "muted", "visible": "$.current.extension.status_text" }
+                ]
               },
               {
-                "id": "steer",
-                "type": "button",
-                "label": "Steer",
-                "variant": "secondary",
-                "action": { "name": "send_prompt", "input": "input" },
-                "visible": "$.current.streaming"
+                "id": "not-connected",
+                "type": "row",
+                "padding": 6,
+                "visible": "!$.session.connected",
+                "children": [
+                  { "id": "not-connected-text", "type": "text", "text": "Not connected ({{ $.session.status_text }}): sending is disabled.", "size": "sm", "color": "warning" }
+                ]
               },
               {
-                "id": "abort",
-                "type": "button",
-                "label": "Abort",
-                "variant": "danger",
-                "action": "abort",
-                "disabled": "!$.current.streaming"
+                "id": "composer",
+                "type": "row",
+                "gap": 8,
+                "padding": 8,
+                "align": "end",
+                "children": [
+                  {
+                    "id": "input",
+                    "type": "textarea",
+                    "placeholder": "Message pi (Enter to send, Shift+Enter for a newline)",
+                    "submit": "send_prompt",
+                    "max_rows": 8,
+                    "grow": true,
+                    "autofocus": true,
+                    "disabled": "!$.session.connected"
+                  },
+                  {
+                    "id": "send",
+                    "type": "button",
+                    "label": "Send",
+                    "variant": "primary",
+                    "action": { "name": "send_prompt", "input": "input" },
+                    "visible": "!$.current.streaming",
+                    "disabled": "!$.session.connected"
+                  },
+                  {
+                    "id": "steer",
+                    "type": "button",
+                    "label": "Steer",
+                    "variant": "secondary",
+                    "action": { "name": "send_prompt", "input": "input" },
+                    "visible": "$.current.streaming",
+                    "disabled": "!$.session.connected"
+                  },
+                  {
+                    "id": "abort",
+                    "type": "button",
+                    "label": "Abort",
+                    "variant": "danger",
+                    "action": "abort",
+                    "disabled": "!$.session.can_abort"
+                  }
+                ]
+              },
+              {
+                "id": "extension-widgets-below",
+                "type": "row",
+                "padding": 6,
+                "visible": "$.current.extension.widgets_below_text",
+                "children": [
+                  { "id": "extension-widgets-below-text", "type": "text", "text": "{{ $.current.extension.widgets_below_text }}", "size": "xs", "mono": true, "color": "muted" }
+                ]
               }
             ]
           }
@@ -210,7 +282,7 @@
         "visible": "item.has_content",
         "children": [
           { "id": "assistant-thinking", "type": "text", "text": "{{ item.thinking }}", "size": "sm", "color": "muted", "italic": true, "visible": "item.thinking" },
-          { "id": "assistant-text", "type": "markdown", "text": "{{ item.text }}", "visible": "item.text" },
+          { "id": "assistant-text", "type": "markdown", "text": "{{ item.text }}", "breaks": true, "visible": "item.text" },
           { "id": "assistant-streaming", "type": "badge", "text": "…", "tone": "muted", "visible": "item.streaming" },
           { "id": "assistant-error", "type": "text", "text": "{{ item.stop_reason }}: {{ item.error }}", "color": "danger", "visible": "item.error" }
         ]
@@ -221,9 +293,10 @@
       "match": { "kind": "tool" },
       "layout": {
         "id": "tool",
-        "type": "column",
-        "gap": 4,
-        "padding": 8,
+        "type": "collapsible",
+        "open": "item.running",
+        "gap": 6,
+        "padding": 6,
         "border": true,
         "children": [
           {
@@ -233,12 +306,89 @@
             "align": "center",
             "children": [
               { "id": "tool-name", "type": "badge", "text": "{{ item.tool_name }}" },
-              { "id": "tool-running", "type": "text", "text": "running…", "size": "sm", "color": "muted", "visible": "!item.done" },
-              { "id": "tool-error", "type": "badge", "text": "error", "tone": "danger", "visible": "item.is_error" }
+              { "id": "tool-summary", "type": "text", "text": "{{ item.summary }}", "size": "sm", "mono": true },
+              { "id": "tool-running", "type": "text", "text": "{{ item.status_text }}", "size": "xs", "color": "accent", "visible": "item.running" },
+              { "id": "tool-ok", "type": "text", "text": "{{ item.status_text }}", "size": "xs", "color": "muted", "visible": "item.succeeded" },
+              { "id": "tool-error", "type": "badge", "text": "{{ item.status_text }}", "tone": "danger", "visible": "item.is_error" },
+              { "id": "tool-interrupted", "type": "badge", "text": "interrupted", "tone": "warning", "visible": "item.interrupted" }
             ]
           },
-          { "id": "tool-args", "type": "raw_json", "value": "item.args", "max_lines": 8 },
-          { "id": "tool-result", "type": "text", "text": "{{ item.result_text }}", "size": "sm", "mono": true, "color": "muted", "visible": "item.result_text" }
+          {
+            "id": "tool-args",
+            "type": "column",
+            "gap": 2,
+            "visible": "item.args_text",
+            "children": [
+              { "id": "tool-args-label", "type": "text", "text": "arguments", "size": "xs", "color": "muted" },
+              { "id": "tool-args-text", "type": "text", "text": "{{ item.args_text }}", "size": "xs", "mono": true }
+            ]
+          },
+          {
+            "id": "tool-result",
+            "type": "column",
+            "gap": 2,
+            "visible": "item.result_text",
+            "children": [
+              { "id": "tool-result-label", "type": "text", "text": "result", "size": "xs", "color": "muted", "visible": "!item.is_error" },
+              { "id": "tool-result-text", "type": "text", "text": "{{ item.result_text }}", "size": "xs", "mono": true, "visible": "!item.is_error" },
+              { "id": "tool-error-label", "type": "text", "text": "error", "size": "xs", "color": "danger", "visible": "item.is_error" },
+              { "id": "tool-error-text", "type": "text", "text": "{{ item.result_text }}", "size": "xs", "mono": true, "color": "danger", "visible": "item.is_error" }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "extension-dialog",
+      "match": { "kind": "extension_ui" },
+      "layout": {
+        "id": "ext",
+        "type": "column",
+        "gap": 6,
+        "padding": 8,
+        "border": true,
+        "children": [
+          {
+            "id": "ext-head",
+            "type": "row",
+            "gap": 6,
+            "align": "center",
+            "children": [
+              { "id": "ext-method", "type": "badge", "text": "extension {{ item.method }}", "tone": "warning" },
+              { "id": "ext-title", "type": "text", "text": "{{ item.title }}", "weight": "medium" }
+            ]
+          },
+          { "id": "ext-message", "type": "text", "text": "{{ item.message }}", "size": "sm", "visible": "item.message" },
+          { "id": "ext-options", "type": "text", "text": "Options: {{ item.options_text }}", "size": "sm", "color": "muted", "visible": "item.options_text" },
+          { "id": "ext-placeholder", "type": "text", "text": "Placeholder: {{ item.input_placeholder }}", "size": "sm", "color": "muted", "visible": "item.input_placeholder" },
+          { "id": "ext-prefill", "type": "text", "text": "{{ item.prefill }}", "size": "xs", "mono": true, "visible": "item.prefill" },
+          {
+            "id": "ext-actions",
+            "type": "row",
+            "gap": 8,
+            "align": "center",
+            "children": [
+              {
+                "id": "ext-cancel",
+                "type": "button",
+                "label": "Cancel",
+                "variant": "secondary",
+                "action": { "name": "send_rpc", "rpc": { "type": "extension_ui_response", "id": "{{ item.request_id }}", "cancelled": true } },
+                "disabled": "!item.pending"
+              },
+              { "id": "ext-waiting", "type": "text", "text": "pi waits for an answer; pi-deck can only cancel dialogs for now.", "size": "xs", "color": "muted", "visible": "item.pending" },
+              { "id": "ext-response", "type": "badge", "text": "{{ item.response }}", "tone": "muted", "visible": "item.response" }
+            ]
+          },
+          {
+            "id": "ext-raw",
+            "type": "collapsible",
+            "gap": 4,
+            "children": [
+              { "id": "ext-raw-head", "type": "text", "text": "request", "size": "xs", "color": "muted" },
+              { "id": "ext-raw-json", "type": "raw_json", "value": "item.record", "max_lines": 30 }
+            ]
+          }
         ]
       }
     },
@@ -269,28 +419,42 @@
         "gap": 6,
         "align": "center",
         "children": [
-          { "id": "notice-level", "type": "badge", "text": "{{ item.level }}", "tone": "muted" },
-          { "id": "notice-text", "type": "text", "text": "{{ item.text }}", "size": "sm", "color": "muted" }
+          { "id": "notice-info", "type": "badge", "text": "{{ item.level }}", "tone": "muted", "visible": "!item.is_error" },
+          { "id": "notice-error", "type": "badge", "text": "{{ item.level }}", "tone": "danger", "visible": "item.is_error" },
+          { "id": "notice-text", "type": "text", "text": "{{ item.text }}", "size": "sm", "color": "muted", "visible": "!item.is_warning" },
+          { "id": "notice-warning-text", "type": "text", "text": "{{ item.text }}", "size": "sm", "color": "warning", "visible": "item.is_warning" }
         ]
       }
     },
     {
       "name": "text-line",
       "match": { "kind": "text" },
-      "layout": { "id": "text-line", "type": "text", "text": "{{ item.text }}", "size": "sm", "mono": true, "color": "muted" }
+      "layout": { "id": "text-line", "type": "text", "text": "{{ item.text }}", "size": "xs", "mono": true, "color": "muted" }
     },
     {
       "name": "raw",
       "match": { "kind": "raw" },
       "layout": {
         "id": "raw",
-        "type": "column",
+        "type": "collapsible",
         "gap": 4,
-        "padding": 8,
+        "padding": 6,
         "border": true,
+        "tone": "warning",
         "children": [
-          { "id": "raw-head", "type": "badge", "text": "{{ item.type }} · {{ item.reason }}", "tone": "warning" },
-          { "id": "raw-json", "type": "raw_json", "value": "item.record", "max_lines": 12 }
+          {
+            "id": "raw-head",
+            "type": "row",
+            "gap": 6,
+            "align": "center",
+            "children": [
+              { "id": "raw-type", "type": "badge", "text": "{{ item.type }}", "tone": "warning" },
+              { "id": "raw-count", "type": "badge", "text": "× {{ item.count }}", "tone": "muted", "visible": "item.grouped" },
+              { "id": "raw-reason", "type": "text", "text": "{{ item.reason }}", "size": "sm", "color": "muted" }
+            ]
+          },
+          { "id": "raw-json", "type": "raw_json", "value": "item.record", "max_lines": 40, "visible": "!item.grouped" },
+          { "id": "raw-json-all", "type": "raw_json", "value": "item.records", "max_lines": 80, "visible": "item.grouped" }
         ]
       }
     }

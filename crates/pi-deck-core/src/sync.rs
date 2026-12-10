@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures::future::{Either, select};
 use futures::{AsyncReadExt, AsyncWriteExt, StreamExt, pin_mut};
@@ -28,10 +28,28 @@ use crate::protocol::{Kind, Line, command};
 use crate::reducer::{NoticeLevel, Transcript, apply};
 use crate::transport::{SessionRef, SessionStatus, Transport};
 
+/// The connection to the open session, as reported by the driver.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnState {
+    /// Checking the session and attaching, before the snapshot arrived.
+    Connecting,
+    /// Attached again after a reconnect (the first sync is reported by
+    /// [`Update::Reset`]).
+    Live,
+    /// The attachment ended while the session runs; attaching again from
+    /// `offset`.
+    Reconnecting { offset: u64 },
+    /// The session is no longer running.
+    Exited(SessionStatus),
+    /// The driver gave up (status or attach failed).
+    Error(String),
+}
+
 /// What the driver reports to the UI.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Update {
-    /// Rebuild the transcript from a `get_messages` snapshot.
+    /// Rebuild the transcript from a `get_messages` snapshot. The
+    /// connection is live from here on.
     Reset {
         messages: Vec<Value>,
     },
@@ -41,8 +59,8 @@ pub enum Update {
         level: NoticeLevel,
         text: String,
     },
-    /// The session is no longer running.
-    Exited(SessionStatus),
+    /// The connection state changed.
+    State(ConnState),
     /// Stream offset after the bytes behind the preceding updates.
     Offset(u64),
 }
@@ -54,21 +72,38 @@ impl Update {
             Update::Reset { messages } => t.reset_from_messages(messages),
             Update::Line(l) => apply(t, l),
             Update::Notice { level, text } => t.push_notice(*level, text.clone()),
-            Update::Exited(s) => {
-                t.streaming = false;
-                let state = match &s.state {
-                    crate::transport::SessionState::Running => "running".to_owned(),
-                    crate::transport::SessionState::Stopped(s) => s.clone(),
-                };
-                let code = s
-                    .exit_code
-                    .map(|c| format!(", exit code {c}"))
-                    .unwrap_or_default();
-                t.push_notice(NoticeLevel::Warning, format!("session {state}{code}"));
-            }
+            Update::State(s) => match s {
+                ConnState::Connecting => {}
+                ConnState::Live => t.push_notice(NoticeLevel::Info, "reconnected"),
+                ConnState::Reconnecting { offset } => t.push_notice(
+                    NoticeLevel::Warning,
+                    format!("connection lost; reconnecting from offset {offset}"),
+                ),
+                ConnState::Exited(s) => {
+                    t.session_ended();
+                    t.push_notice(NoticeLevel::Warning, format!("session {}", exit_text(s)));
+                }
+                ConnState::Error(e) => {
+                    t.settle();
+                    t.push_notice(NoticeLevel::Error, e.clone());
+                }
+            },
             Update::Offset(_) => {}
         }
     }
+}
+
+/// `exited, exit code 0`-style description of a stopped session.
+pub fn exit_text(s: &SessionStatus) -> String {
+    let state = match &s.state {
+        crate::transport::SessionState::Running => "running".to_owned(),
+        crate::transport::SessionState::Stopped(s) => s.clone(),
+    };
+    let code = s
+        .exit_code
+        .map(|c| format!(", exit code {c}"))
+        .unwrap_or_default();
+    format!("{state}{code}")
 }
 
 /// Command ids and the sync phase.
@@ -183,16 +218,32 @@ const STATUS_RETRIES: u32 = 4;
 /// Drives one session until `commands` closes or the session stops.
 ///
 /// Commands from `commands` are written to the session (ids assigned by
-/// [`SyncState::prepare`]); updates go to `updates`.
+/// [`SyncState::prepare`]); updates go to `updates`. Connection changes are
+/// reported as [`Update::State`]; an error is also reported as
+/// [`ConnState::Error`].
 pub async fn run_session<T: Transport>(
     transport: &T,
     session: SessionRef,
-    mut commands: UnboundedReceiver<Value>,
+    commands: UnboundedReceiver<Value>,
     updates: UnboundedSender<Update>,
+) -> Result<()> {
+    let result = drive(transport, session, commands, &updates).await;
+    if let Err(e) = &result {
+        let _ = updates.unbounded_send(Update::State(ConnState::Error(format!("{e:#}"))));
+    }
+    result
+}
+
+async fn drive<T: Transport>(
+    transport: &T,
+    session: SessionRef,
+    mut commands: UnboundedReceiver<Value>,
+    updates: &UnboundedSender<Update>,
 ) -> Result<()> {
     let send = |u: Update| {
         let _ = updates.unbounded_send(u);
     };
+    send(Update::State(ConnState::Connecting));
     send(Update::Notice {
         level: NoticeLevel::Info,
         text: format!("connecting to {} on {}", session.id, session.host),
@@ -209,40 +260,38 @@ pub async fn run_session<T: Transport>(
                 });
                 async_io::Timer::after(Duration::from_secs(attempt as u64)).await;
             }
-            Err(e) => {
-                send(Update::Notice {
-                    level: NoticeLevel::Error,
-                    text: format!("status failed: {e:#}"),
-                });
-                return Err(e);
-            }
+            Err(e) => return Err(e.context("status failed")),
         }
     };
     if !status.is_running() {
-        send(Update::Exited(status));
+        send(Update::State(ConnState::Exited(status)));
         return Ok(());
     }
     let mut sync = SyncState::new();
     let mut framer = Framer::new(status.output_bytes);
     let mut first = true;
+    let mut reconnecting = false;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let mut att = match transport.attach(&session, framer.offset()) {
-            Ok(a) => a,
-            Err(e) => {
-                send(Update::Notice {
-                    level: NoticeLevel::Error,
-                    text: format!("attach failed: {e:#}"),
-                });
-                return Err(e);
-            }
-        };
+        let mut att = transport
+            .attach(&session, framer.offset())
+            .context("attach failed")?;
         if first {
             for bytes in sync.sync_commands() {
-                att.writer.write_all(&bytes).await?;
+                att.writer
+                    .write_all(&bytes)
+                    .await
+                    .context("sending get_state / get_messages failed")?;
             }
-            att.writer.flush().await?;
+            att.writer.flush().await.context("flush failed")?;
             first = false;
+        } else if reconnecting {
+            reconnecting = false;
+            send(Update::State(if sync.is_synced() {
+                ConnState::Live
+            } else {
+                ConnState::Connecting
+            }));
         }
         loop {
             let event = {
@@ -282,17 +331,22 @@ pub async fn run_session<T: Transport>(
             }
         }
         drop(att);
-        match transport.status(&session).await {
-            Ok(s) if s.is_running() => {
-                send(Update::Notice {
-                    level: NoticeLevel::Info,
-                    text: format!("reconnecting from offset {}", framer.offset()),
-                });
-                async_io::Timer::after(Duration::from_millis(300)).await;
+        let status = transport.status(&session).await;
+        if matches!(&status, Ok(s) if !s.is_running()) {
+            if let Ok(s) = status {
+                send(Update::State(ConnState::Exited(s)));
             }
-            Ok(s) => {
-                send(Update::Exited(s));
-                return Ok(());
+            return Ok(());
+        }
+        if !reconnecting {
+            reconnecting = true;
+            send(Update::State(ConnState::Reconnecting {
+                offset: framer.offset(),
+            }));
+        }
+        match status {
+            Ok(_) => {
+                async_io::Timer::after(Duration::from_millis(300)).await;
             }
             Err(e) => {
                 send(Update::Notice {
@@ -301,7 +355,7 @@ pub async fn run_session<T: Transport>(
                 });
                 async_io::Timer::after(Duration::from_secs(2)).await;
             }
-        }
+        };
     }
 }
 

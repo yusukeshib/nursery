@@ -18,6 +18,7 @@ use gpui_kit::*;
 use pi_deck_core::framing::Framer;
 use pi_deck_core::protocol::Line;
 use pi_deck_core::reducer::{Transcript, apply};
+use pi_deck_core::sync::ConnState;
 use pi_deck_core::transport::{CliTransport, SessionRef, SharedTransport, parse_list};
 use pi_deck_core::ui;
 
@@ -294,7 +295,7 @@ fn ui_render(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        status: "fixture".into(),
+        state: ConnState::Live,
         offset: framer.offset(),
     };
     let session_rows = match sessions {
