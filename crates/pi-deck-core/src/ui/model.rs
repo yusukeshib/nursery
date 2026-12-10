@@ -1,0 +1,288 @@
+//! Typed props of every primitive, actions and templates.
+//!
+//! These types are the source of the JSON Schema printed by `pi-deck schema`
+//! (doc comments become descriptions), and validation deserializes node props
+//! into them.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Spacing in logical pixels.
+pub type Px = f32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Justify {
+    Start,
+    Center,
+    End,
+    Between,
+}
+
+/// Theme colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Tone {
+    Default,
+    Muted,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextSize {
+    Xs,
+    Sm,
+    Md,
+    Lg,
+    Xl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Weight {
+    Normal,
+    Medium,
+    Bold,
+}
+
+/// Layout props shared by `row`, `column`, `scroll` and `bubble`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerProps {
+    /// Space between children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<Px>,
+    /// Inner padding on all sides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding: Option<Px>,
+    /// Take the remaining space of the parent along its main axis.
+    #[serde(default)]
+    pub grow: bool,
+    /// Cross-axis alignment of children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<Align>,
+    /// Main-axis distribution of children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justify: Option<Justify>,
+    /// Draw a border.
+    #[serde(default)]
+    pub border: bool,
+    /// Background tone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Tone>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TextProps {
+    /// Text with `{{ path }}` interpolation.
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<TextSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Tone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<Weight>,
+    #[serde(default)]
+    pub italic: bool,
+    /// Monospace font.
+    #[serde(default)]
+    pub mono: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MarkdownProps {
+    /// Markdown source with `{{ path }}` interpolation.
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BubbleSide {
+    /// Aligned to the left (assistant).
+    Start,
+    /// Aligned to the right (user).
+    End,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BubbleProps {
+    /// Which side the bubble sits on.
+    #[serde(default = "default_side")]
+    pub side: BubbleSide,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<Tone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<Px>,
+}
+
+fn default_side() -> BubbleSide {
+    BubbleSide::Start
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VirtualListProps {
+    /// Path to an array (normally `$.current.items`). Each element is rendered
+    /// with the first matching template; elements without one render as raw
+    /// JSON.
+    pub items: String,
+    /// Keep the view scrolled to the end while new items arrive.
+    #[serde(default = "yes")]
+    pub follow_tail: bool,
+    /// Space between items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<Px>,
+    /// Inner padding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding: Option<Px>,
+    #[serde(default = "yes")]
+    pub grow: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TextareaProps {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    /// Action run on Enter (Shift+Enter inserts a newline). Its `input` defaults
+    /// to this textarea.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit: Option<ActionSpec>,
+    /// Grow with content up to this many rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<u32>,
+    #[serde(default)]
+    pub grow: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ButtonVariant {
+    Primary,
+    Secondary,
+    Ghost,
+    Danger,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ButtonProps {
+    /// Label with `{{ path }}` interpolation.
+    pub label: String,
+    pub action: ActionSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<ButtonVariant>,
+    /// Condition (`path` or `!path`); the button is disabled while it holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RawJsonProps {
+    /// Path to the value to show as pretty-printed JSON.
+    pub value: String,
+    /// Show at most this many lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lines: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BadgeProps {
+    /// Text with `{{ path }}` interpolation.
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<Tone>,
+}
+
+/// Action names known to this build.
+pub const ACTIONS: &[&str] = &[
+    "send_prompt",
+    "abort",
+    "open_session",
+    "new_session",
+    "stop_session",
+    "send_rpc",
+];
+
+/// An action: a name, or an object with arguments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ActionSpec {
+    /// Just the action name.
+    Name(String),
+    Full(ActionCall),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ActionCall {
+    /// One of: send_prompt, abort, open_session, new_session, stop_session,
+    /// send_rpc.
+    pub name: String,
+    /// `send_prompt`: id of the textarea whose text is sent (and cleared).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// `send_rpc`: the command to send. Strings are interpolated; a string
+    /// that is exactly one `{{ path }}` takes the bound JSON value. The `id`
+    /// is assigned by pi-deck.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc: Option<Value>,
+}
+
+impl ActionSpec {
+    pub fn name(&self) -> &str {
+        match self {
+            ActionSpec::Name(n) => n,
+            ActionSpec::Full(c) => &c.name,
+        }
+    }
+    pub fn input(&self) -> Option<&str> {
+        match self {
+            ActionSpec::Name(_) => None,
+            ActionSpec::Full(c) => c.input.as_deref(),
+        }
+    }
+    pub fn rpc(&self) -> Option<&Value> {
+        match self {
+            ActionSpec::Name(_) => None,
+            ActionSpec::Full(c) => c.rpc.as_ref(),
+        }
+    }
+}
+
+/// When a template applies to a transcript item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateMatch {
+    /// Item kind: user, assistant, message, tool, raw, text, notice, or `*`.
+    pub kind: String,
+    /// For `raw` items: the record `type`. For `message` items: the role.
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub record_type: Option<String>,
+    /// Extra condition (`path` or `!path`, usually on `item`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+}

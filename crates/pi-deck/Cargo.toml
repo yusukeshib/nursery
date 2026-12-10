@@ -1,0 +1,27 @@
+[package]
+name = "pi-deck"
+description = "Native client for pi RPC sessions running under babysit"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "pi-deck"
+path = "src/main.rs"
+
+[features]
+# GPUI Kit's in-process driver for scripted checks of the real window (debug
+# builds only, started with GPUI_KIT_DRIVER=stdin|socket:<path>).
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+pi-deck-core.workspace = true
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+futures.workspace = true
+serde_json.workspace = true
+# GPUI Kit on official gpui =0.3.0. Fork pin: upstream main 38686fcf plus one
+# manifest fix (see README). `test-support` provides the headless renderer
+# used by `pi-deck ui render`.
+gpui-kit = { git = "https://github.com/yusukeshib/gpui-kit", rev = "dac1112301dc75a795bbbe8675f4248bbd0c991d", default-features = false, features = ["gpui-pre", "component", "assets", "x11", "test-support"] }
