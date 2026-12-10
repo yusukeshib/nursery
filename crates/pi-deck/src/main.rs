@@ -208,12 +208,13 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                 cx,
                 move |window, cx| {
                     cx.new(|cx| {
-                        let mut v = DeckView::new(first, Some(transport), window, cx);
+                        let state = definition::config_dir().join("state.json");
+                        let mut v = DeckView::new(first, Some(transport), Some(state), window, cx);
                         if !first_errors.is_empty() {
                             v.set_ui_errors(first_errors, cx);
                         }
                         if let Some(session) = preselect {
-                            v.open_session(session, cx);
+                            v.open_when_listed(session, cx);
                         }
                         v
                     })
@@ -295,6 +296,7 @@ fn ui_render(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
+        kind: pi_deck_core::sessions::SessionKind::Deck,
         state: ConnState::Live,
         offset: framer.offset(),
     };
@@ -325,7 +327,7 @@ fn ui_render(
             cx,
             move |window, cx| {
                 cx.new(|cx| {
-                    let mut v = DeckView::new(definition, None, window, cx);
+                    let mut v = DeckView::new(definition, None, None, window, cx);
                     v.show_transcript(connection, transcript, cx);
                     if let Some(rows) = session_rows {
                         v.set_sessions(Ok(rows), cx);
