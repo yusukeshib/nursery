@@ -424,6 +424,17 @@ impl DeckView {
         cx: &mut Context<Self>,
     ) {
         match result {
+            // Unchanged list (the usual case): nothing to redraw. Rebuilding
+            // the view for thousands of rows every poll kept the UI thread
+            // busy.
+            Ok(rows)
+                if self.list_loaded
+                    && self.list_error.is_none()
+                    && self.pending_open.is_none()
+                    && rows == self.sessions =>
+            {
+                return;
+            }
             Ok(rows) => {
                 self.sessions = rows;
                 self.list_error = None;
@@ -1326,10 +1337,9 @@ impl DeckView {
     }
 
     fn env(&self, cx: &App) -> Env {
-        let mut data = (*self.data).clone();
-        data["input"] = self.input_values(cx);
         Env {
-            data: Rc::new(data),
+            data: self.data.clone(),
+            input: Rc::new(self.input_values(cx)),
             item: None,
             prefix: SharedString::default(),
             view: None,

@@ -30,6 +30,9 @@ pub type ListSnapshot = (ListState, Rc<Vec<Value>>);
 #[derive(Clone)]
 pub struct Env {
     pub data: Rc<Value>,
+    /// Live input values (`$.input`), kept apart from `data` so rendering
+    /// does not copy the data model.
+    pub input: Rc<Value>,
     pub item: Option<Rc<Value>>,
     /// Element-id prefix (per list item).
     pub prefix: SharedString,
@@ -46,7 +49,7 @@ pub struct Env {
 
 impl Env {
     fn scope(&self) -> Scope<'_> {
-        let s = Scope::new(&self.data);
+        let s = Scope::new(&self.data).with_input(&self.input);
         match &self.item {
             Some(i) => s.with_item(i),
             None => s,

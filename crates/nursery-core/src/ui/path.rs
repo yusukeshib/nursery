@@ -37,11 +37,24 @@ pub struct Path {
 pub struct Scope<'a> {
     pub data: &'a Value,
     pub item: Option<&'a Value>,
+    /// Overrides `$.input` (the live input values), so callers need not
+    /// copy the whole data model to add them.
+    pub input: Option<&'a Value>,
 }
 
 impl<'a> Scope<'a> {
     pub fn new(data: &'a Value) -> Self {
-        Self { data, item: None }
+        Self {
+            data,
+            item: None,
+            input: None,
+        }
+    }
+    pub fn with_input(self, input: &'a Value) -> Self {
+        Self {
+            input: Some(input),
+            ..self
+        }
     }
     pub fn with_item(self, item: &'a Value) -> Self {
         Self {
@@ -98,14 +111,21 @@ impl Path {
     }
 
     pub fn eval<'a>(&self, scope: Scope<'a>) -> &'a Value {
+        let mut segments = self.segments.as_slice();
         let mut v = match self.root {
-            Root::Data => scope.data,
+            Root::Data => match (scope.input, segments.first()) {
+                (Some(input), Some(Segment::Key(k))) if k == "input" => {
+                    segments = &segments[1..];
+                    input
+                }
+                _ => scope.data,
+            },
             Root::Item => match scope.item {
                 Some(i) => i,
                 None => return &NULL,
             },
         };
-        for seg in &self.segments {
+        for seg in segments {
             v = match seg {
                 Segment::Key(k) => v.get(k.as_str()).unwrap_or(&NULL),
                 Segment::Index(i) => v.get(*i).unwrap_or(&NULL),
