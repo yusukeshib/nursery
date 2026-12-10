@@ -573,7 +573,12 @@ impl Item {
                     })
                     .collect::<Vec<_>>()
                     .join("\n\n");
+                let text = text.trim_end().to_owned();
+                let thinking = thinking.trim_end().to_owned();
+                let has_content =
+                    !text.is_empty() || !thinking.is_empty() || error.is_some() || *streaming;
                 put(&mut m, "kind", json!("assistant"));
+                put(&mut m, "has_content", json!(has_content));
                 put(&mut m, "text", json!(text));
                 put(&mut m, "thinking", json!(thinking));
                 put(

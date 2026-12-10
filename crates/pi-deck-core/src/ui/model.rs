@@ -102,9 +102,6 @@ pub struct TextProps {
     /// Monospace font.
     #[serde(default)]
     pub mono: bool,
-    /// Make the text selectable.
-    #[serde(default)]
-    pub selectable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

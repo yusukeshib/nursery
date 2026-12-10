@@ -82,7 +82,7 @@
         "type": "bubble",
         "side": "end",
         "tone": "accent",
-        "children": [ { "id": "user-text", "type": "text", "text": "{{ item.text }}", "selectable": true } ]
+        "children": [ { "id": "user-text", "type": "text", "text": "{{ item.text }}" } ]
       }
     },
     {
@@ -93,6 +93,7 @@
         "type": "bubble",
         "side": "start",
         "gap": 6,
+        "visible": "item.has_content",
         "children": [
           { "id": "assistant-thinking", "type": "text", "text": "{{ item.thinking }}", "size": "sm", "color": "muted", "italic": true, "visible": "item.thinking" },
           { "id": "assistant-text", "type": "markdown", "text": "{{ item.text }}", "visible": "item.text" },
@@ -123,7 +124,7 @@
             ]
           },
           { "id": "tool-args", "type": "raw_json", "value": "item.args", "max_lines": 8 },
-          { "id": "tool-result", "type": "text", "text": "{{ item.result_text }}", "size": "sm", "mono": true, "color": "muted", "selectable": true, "visible": "item.result_text" }
+          { "id": "tool-result", "type": "text", "text": "{{ item.result_text }}", "size": "sm", "mono": true, "color": "muted", "visible": "item.result_text" }
         ]
       }
     },
@@ -141,7 +142,7 @@
         "gap": 4,
         "children": [
           { "id": "message-role", "type": "badge", "text": "{{ item.role }}" },
-          { "id": "message-text", "type": "text", "text": "{{ item.text }}", "size": "sm", "selectable": true }
+          { "id": "message-text", "type": "text", "text": "{{ item.text }}", "size": "sm" }
         ]
       }
     },

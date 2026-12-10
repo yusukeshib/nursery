@@ -898,6 +898,9 @@ struct ItemData {
     blocks: Option<Vec<Value>>,
     /// assistant: still streaming.
     streaming: Option<bool>,
+    /// assistant: has text, thinking or an error, or is streaming (false for
+    /// a message that only holds tool calls).
+    has_content: Option<bool>,
     /// assistant: created mid-stream before its message_start was seen.
     placeholder: Option<bool>,
     stop_reason: Option<String>,
