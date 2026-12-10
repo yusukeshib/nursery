@@ -1,0 +1,98 @@
+[
+  {
+    "alive": true,
+    "cmd": [
+      "pi",
+      "--mode",
+      "rpc"
+    ],
+    "exit_code": null,
+    "host": "local",
+    "id": "f99d",
+    "last_change": "2026-12-10T20:10:20.876479Z",
+    "namespace": "pi-rpc",
+    "note": null,
+    "started_at": "2026-12-10T20:10:20.875744Z",
+    "state": "running"
+  },
+  {
+    "alive": false,
+    "cmd": [
+      "pi",
+      "--mode",
+      "rpc"
+    ],
+    "exit_code": 129,
+    "host": "ts://yusuke-t4-3",
+    "id": "084946d1",
+    "last_change": "2026-12-10T19:18:18.444358703Z",
+    "namespace": "pi-rpc",
+    "note": null,
+    "started_at": "2026-12-10T19:08:16.078631951Z",
+    "state": "killed"
+  },
+  {
+    "alive": false,
+    "cmd": [
+      "pi",
+      "--mode",
+      "rpc"
+    ],
+    "exit_code": 129,
+    "host": "ts://yusuke-t4-3",
+    "id": "2fab4483",
+    "last_change": "2026-12-10T18:49:29.815504250Z",
+    "namespace": "pi-rpc",
+    "note": null,
+    "started_at": "2026-12-10T18:47:30.363608684Z",
+    "state": "killed"
+  },
+  {
+    "alive": false,
+    "cmd": [
+      "pi",
+      "--mode",
+      "rpc"
+    ],
+    "exit_code": 129,
+    "host": "ts://yusuke-t4-3",
+    "id": "e514f9ec",
+    "last_change": "2026-12-10T18:47:09.577346141Z",
+    "namespace": "pi-rpc",
+    "note": null,
+    "started_at": "2026-12-10T18:45:52.168585312Z",
+    "state": "killed"
+  },
+  {
+    "alive": false,
+    "cmd": [
+      "pi",
+      "--mode",
+      "rpc"
+    ],
+    "exit_code": 129,
+    "host": "ts://yusuke-t4-3",
+    "id": "0c86215e",
+    "last_change": "2026-12-10T18:45:45.500661325Z",
+    "namespace": "pi-rpc",
+    "note": null,
+    "started_at": "2026-12-10T18:44:28.434570791Z",
+    "state": "killed"
+  },
+  {
+    "alive": false,
+    "cmd": [
+      "pi",
+      "--mode",
+      "rpc"
+    ],
+    "exit_code": 129,
+    "host": "ts://yusuke-t4-3",
+    "id": "a0ffb5d7",
+    "last_change": "2026-12-10T18:43:48.983358264Z",
+    "namespace": "pi-rpc",
+    "note": null,
+    "started_at": "2026-12-10T18:42:31.183354111Z",
+    "state": "killed"
+  }
+]

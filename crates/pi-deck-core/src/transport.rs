@@ -1,8 +1,9 @@
 //! How bytes reach a babysit session. Views and the reducer never see this.
 //!
-//! M1 implements `status` and `attach` for the CLI transport; `list`,
-//! `hosts`, `run` and `kill` are part of the trait so later milestones (and a
-//! direct serve-protocol transport for iOS) fit without reshaping it.
+//! [`Transport`] is the interface; [`CliTransport`] runs the `babysit` CLI
+//! (macOS). A direct serve-protocol transport (iOS, later) implements the same
+//! trait. [`SharedTransport`] is a cheap, cloneable, type-erased handle the
+//! app keeps so it does not need to be generic over the transport.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -12,7 +13,6 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::io::{AsyncRead, AsyncWrite};
-use serde::Deserialize;
 use serde_json::Value;
 
 /// A session on a host. `host` is `local`, an SSH destination or `ts://name`.
@@ -51,24 +51,99 @@ impl SessionStatus {
     }
 }
 
-/// A row of `babysit list --json`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// A row of `babysit list --all-hosts --json`.
+///
+/// babysit 0.20.0 rows: `id`, `host` (`local` or `ts://<name>`), `namespace`,
+/// `state`, `alive`, `exit_code`, `started_at`, `last_change`, `cmd`, `note`.
+/// There is no working directory in 0.20.0; `cwd` is read when a later
+/// version adds it. The whole row is kept in `raw`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionInfo {
+    /// `local` when the row has no host.
+    pub host: String,
     pub id: String,
-    #[serde(default)]
-    pub host: Option<String>,
-    #[serde(default)]
     pub namespace: Option<String>,
-    #[serde(default)]
-    pub state: Option<String>,
-    #[serde(default)]
+    /// `running`, `exited`, `killed`, ... (`unknown` when absent).
+    pub state: String,
     pub alive: Option<bool>,
-    #[serde(default)]
+    pub exit_code: Option<i64>,
+    /// RFC 3339 timestamp as babysit prints it.
     pub started_at: Option<String>,
-    #[serde(default)]
+    pub cwd: Option<String>,
     pub cmd: Vec<String>,
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, Value>,
+    pub raw: Value,
+}
+
+impl SessionInfo {
+    /// Reads one list row. Fails only without a string `id`.
+    pub fn from_value(raw: Value) -> Result<Self> {
+        let s = |k: &str| raw.get(k).and_then(Value::as_str).map(str::to_owned);
+        let id = s("id").ok_or_else(|| anyhow!("list row without id: {raw}"))?;
+        Ok(Self {
+            host: s("host").unwrap_or_else(|| "local".to_owned()),
+            id,
+            namespace: s("namespace"),
+            state: s("state").unwrap_or_else(|| "unknown".to_owned()),
+            alive: raw.get("alive").and_then(Value::as_bool),
+            exit_code: raw.get("exit_code").and_then(Value::as_i64),
+            started_at: s("started_at"),
+            cwd: s("cwd"),
+            cmd: raw
+                .get("cmd")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            raw,
+        })
+    }
+
+    pub fn session_ref(&self) -> SessionRef {
+        SessionRef::new(self.host.clone(), self.id.clone())
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.state == "running"
+    }
+}
+
+/// Parses `babysit list [--all-hosts] --json`. Rows without an id are skipped.
+pub fn parse_list(json: &[u8]) -> Result<Vec<SessionInfo>> {
+    let v: Value = serde_json::from_slice(json).context("list JSON")?;
+    let rows = v
+        .as_array()
+        .ok_or_else(|| anyhow!("list output is not an array"))?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| SessionInfo::from_value(r.clone()).ok())
+        .collect())
+}
+
+/// Parses `babysit hosts --json` into `--host` values (`ts://<name>`).
+///
+/// babysit 0.20.0 prints objects with `host` (`ts://<name>`) and `name`;
+/// plain strings are accepted too.
+pub fn parse_hosts(json: &[u8]) -> Result<Vec<String>> {
+    let v: Value = serde_json::from_slice(json).context("hosts JSON")?;
+    let rows = v
+        .as_array()
+        .ok_or_else(|| anyhow!("hosts output is not an array"))?;
+    Ok(rows
+        .iter()
+        .filter_map(|h| {
+            h.as_str()
+                .map(str::to_owned)
+                .or_else(|| h.get("host").and_then(Value::as_str).map(str::to_owned))
+                .or_else(|| {
+                    h.get("name")
+                        .and_then(Value::as_str)
+                        .map(|n| format!("ts://{n}"))
+                })
+        })
+        .collect())
 }
 
 /// What to start with `run`.
@@ -98,14 +173,82 @@ pub trait Transport: Send + Sync + 'static {
     fn status(&self, session: &SessionRef) -> impl Future<Output = Result<SessionStatus>> + Send;
     /// Streams the session output from byte `since` on, with stdin attached.
     fn attach(&self, session: &SessionRef, since: u64) -> Result<Attachment>;
-    fn list(
-        &self,
-        host: &str,
-        namespace: &str,
-    ) -> impl Future<Output = Result<Vec<SessionInfo>>> + Send;
+    /// Sessions in `namespace` on every known host (local included).
+    fn list(&self, namespace: &str) -> impl Future<Output = Result<Vec<SessionInfo>>> + Send;
+    /// Remote hosts, as `--host` values (`local` is not included).
     fn hosts(&self) -> impl Future<Output = Result<Vec<String>>> + Send;
     fn run(&self, spec: &RunSpec) -> impl Future<Output = Result<SessionRef>> + Send;
     fn kill(&self, session: &SessionRef) -> impl Future<Output = Result<()>> + Send;
+}
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
+/// Object-safe form of [`Transport`], implemented for every transport.
+trait DynTransport: Send + Sync + 'static {
+    fn dyn_status<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, SessionStatus>;
+    fn dyn_attach(&self, session: &SessionRef, since: u64) -> Result<Attachment>;
+    fn dyn_list<'a>(&'a self, namespace: &'a str) -> BoxFuture<'a, Vec<SessionInfo>>;
+    fn dyn_hosts(&self) -> BoxFuture<'_, Vec<String>>;
+    fn dyn_run<'a>(&'a self, spec: &'a RunSpec) -> BoxFuture<'a, SessionRef>;
+    fn dyn_kill<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, ()>;
+}
+
+impl<T: Transport> DynTransport for T {
+    fn dyn_status<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, SessionStatus> {
+        Box::pin(self.status(session))
+    }
+    fn dyn_attach(&self, session: &SessionRef, since: u64) -> Result<Attachment> {
+        self.attach(session, since)
+    }
+    fn dyn_list<'a>(&'a self, namespace: &'a str) -> BoxFuture<'a, Vec<SessionInfo>> {
+        Box::pin(self.list(namespace))
+    }
+    fn dyn_hosts(&self) -> BoxFuture<'_, Vec<String>> {
+        Box::pin(self.hosts())
+    }
+    fn dyn_run<'a>(&'a self, spec: &'a RunSpec) -> BoxFuture<'a, SessionRef> {
+        Box::pin(self.run(spec))
+    }
+    fn dyn_kill<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, ()> {
+        Box::pin(self.kill(session))
+    }
+}
+
+/// A cloneable, type-erased [`Transport`].
+#[derive(Clone)]
+pub struct SharedTransport(Arc<dyn DynTransport>);
+
+impl SharedTransport {
+    pub fn new(transport: impl Transport) -> Self {
+        Self(Arc::new(transport))
+    }
+}
+
+impl std::fmt::Debug for SharedTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedTransport")
+    }
+}
+
+impl Transport for SharedTransport {
+    async fn status(&self, session: &SessionRef) -> Result<SessionStatus> {
+        self.0.dyn_status(session).await
+    }
+    fn attach(&self, session: &SessionRef, since: u64) -> Result<Attachment> {
+        self.0.dyn_attach(session, since)
+    }
+    async fn list(&self, namespace: &str) -> Result<Vec<SessionInfo>> {
+        self.0.dyn_list(namespace).await
+    }
+    async fn hosts(&self) -> Result<Vec<String>> {
+        self.0.dyn_hosts().await
+    }
+    async fn run(&self, spec: &RunSpec) -> Result<SessionRef> {
+        self.0.dyn_run(spec).await
+    }
+    async fn kill(&self, session: &SessionRef) -> Result<()> {
+        self.0.dyn_kill(session).await
+    }
 }
 
 /// Runs the `babysit` CLI. The binary comes from `$PATH`, or from
@@ -293,25 +436,17 @@ impl Transport for CliTransport {
         })
     }
 
-    async fn list(&self, host: &str, namespace: &str) -> Result<Vec<SessionInfo>> {
-        let mut c = self.command(host);
-        c.args(["list", "--json", "--namespace", namespace]);
-        Ok(serde_json::from_slice(&self.output(c).await?)?)
+    async fn list(&self, namespace: &str) -> Result<Vec<SessionInfo>> {
+        let mut c = async_process::Command::new(&self.program);
+        c.args(["list", "--all-hosts", "--json", "--namespace", namespace])
+            .kill_on_drop(true);
+        parse_list(&self.output(c).await?)
     }
 
     async fn hosts(&self) -> Result<Vec<String>> {
         let mut c = async_process::Command::new(&self.program);
-        c.args(["hosts", "--json"]);
-        let v: Value = serde_json::from_slice(&self.output(c).await?)?;
-        Ok(v.as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|h| {
-                h.as_str()
-                    .or_else(|| h.get("name").and_then(Value::as_str))
-                    .map(str::to_owned)
-            })
-            .collect())
+        c.args(["hosts", "--json"]).kill_on_drop(true);
+        parse_hosts(&self.output(c).await?)
     }
 
     async fn run(&self, spec: &RunSpec) -> Result<SessionRef> {
@@ -361,5 +496,53 @@ mod tests {
         .unwrap();
         assert_eq!(s.state, SessionState::Stopped("killed".into()));
         assert_eq!(s.exit_code, Some(129));
+    }
+
+    /// Recorded `babysit list --all-hosts --json --namespace pi-rpc` (0.20.0).
+    const LIST_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/babysit-list-all-hosts.json");
+    /// Recorded `babysit hosts --json` (0.20.0).
+    const HOSTS_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/babysit-hosts.json");
+
+    #[test]
+    fn parses_recorded_list_across_hosts() {
+        let rows = parse_list(LIST_FIXTURE).unwrap();
+        let raw: Vec<Value> = serde_json::from_slice(LIST_FIXTURE).unwrap();
+        assert_eq!(rows.len(), raw.len());
+        let hosts: std::collections::BTreeSet<&str> =
+            rows.iter().map(|r| r.host.as_str()).collect();
+        assert!(hosts.len() >= 2, "fixture should span hosts: {hosts:?}");
+        assert!(hosts.contains("local"), "{hosts:?}");
+        assert!(rows.iter().any(|r| r.is_running()));
+        assert!(rows.iter().any(|r| !r.is_running()));
+        for (row, raw) in rows.iter().zip(&raw) {
+            assert_eq!(row.id, raw["id"].as_str().unwrap());
+            assert_eq!(row.namespace.as_deref(), Some("pi-rpc"));
+            assert_eq!(row.cmd, ["pi", "--mode", "rpc"]);
+            assert!(row.started_at.is_some());
+            assert_eq!(&row.raw, raw);
+        }
+        let stopped = rows.iter().find(|r| r.state == "killed").unwrap();
+        assert_eq!(stopped.alive, Some(false));
+        assert!(stopped.exit_code.is_some());
+    }
+
+    #[test]
+    fn list_rows_without_host_are_local() {
+        let rows = parse_list(br#"[{"id":"a","state":"running"},{"host":"ts://h"}]"#).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_ref(), SessionRef::new("local", "a"));
+        assert!(rows[0].is_running());
+        assert!(parse_list(b"{}").is_err());
+    }
+
+    #[test]
+    fn parses_recorded_hosts() {
+        let hosts = parse_hosts(HOSTS_FIXTURE).unwrap();
+        assert!(!hosts.is_empty());
+        assert!(hosts.iter().all(|h| h.starts_with("ts://")), "{hosts:?}");
+        assert_eq!(
+            parse_hosts(br#"["ts://a", {"name": "b"}]"#).unwrap(),
+            ["ts://a", "ts://b"]
+        );
     }
 }

@@ -2,78 +2,192 @@
   "version": 1,
   "layout": {
     "id": "root",
-    "type": "column",
+    "type": "row",
     "grow": true,
     "children": [
       {
-        "id": "header",
-        "type": "row",
-        "gap": 8,
-        "padding": 8,
-        "align": "center",
+        "id": "sidebar",
+        "type": "column",
+        "width": 300,
         "border": true,
+        "background": "muted",
         "children": [
-          { "id": "header-host", "type": "badge", "text": "{{ $.session.host }}" },
-          { "id": "header-id", "type": "text", "text": "{{ $.session.id }}", "weight": "medium", "mono": true },
-          { "id": "header-status", "type": "badge", "text": "{{ $.session.status }}", "tone": "muted" },
-          { "id": "header-streaming", "type": "badge", "text": "streaming", "tone": "accent", "visible": "$.current.streaming" },
-          { "id": "header-model", "type": "text", "text": "{{ $.current.state.model.name }}", "size": "sm", "color": "muted" },
-          { "id": "header-ui-error", "type": "badge", "text": "ui.json has errors (last good definition in use)", "tone": "danger", "visible": "$.ui.errors" }
+          {
+            "id": "sidebar-head",
+            "type": "row",
+            "gap": 8,
+            "padding": 8,
+            "align": "center",
+            "justify": "between",
+            "children": [
+              { "id": "sidebar-title", "type": "text", "text": "Sessions", "weight": "bold" },
+              { "id": "sidebar-loading", "type": "text", "text": "loading…", "size": "sm", "color": "muted", "visible": "!$.deck.list_loaded" }
+            ]
+          },
+          {
+            "id": "list-error",
+            "type": "column",
+            "padding": 8,
+            "visible": "$.deck.list_error",
+            "children": [
+              { "id": "list-error-text", "type": "text", "text": "{{ $.deck.list_error }}", "size": "xs", "color": "danger" }
+            ]
+          },
+          {
+            "id": "sessions",
+            "type": "virtual_list",
+            "items": "$.sessions",
+            "follow_tail": false,
+            "gap": 4,
+            "padding": 6
+          },
+          {
+            "id": "new-session",
+            "type": "column",
+            "gap": 6,
+            "padding": 8,
+            "border": true,
+            "children": [
+              { "id": "new-title", "type": "text", "text": "New session", "weight": "medium" },
+              { "id": "new-host", "type": "select", "options": "$.hosts", "default": "local", "placeholder": "Host" },
+              {
+                "id": "new-cwd",
+                "type": "textarea",
+                "placeholder": "Working directory (optional)",
+                "max_rows": 1,
+                "submit": { "name": "new_session", "host": "{{ $.input.new-host }}", "cwd": "{{ $.input.new-cwd }}" }
+              },
+              {
+                "id": "new-start",
+                "type": "button",
+                "label": "Start pi",
+                "variant": "primary",
+                "action": { "name": "new_session", "host": "{{ $.input.new-host }}", "cwd": "{{ $.input.new-cwd }}" },
+                "disabled": "$.deck.busy"
+              },
+              { "id": "deck-busy", "type": "text", "text": "{{ $.deck.busy }}", "size": "xs", "color": "muted", "visible": "$.deck.busy" },
+              {
+                "id": "deck-notice",
+                "type": "column",
+                "visible": "$.deck.notice",
+                "children": [
+                  { "id": "deck-notice-info", "type": "text", "text": "{{ $.deck.notice.text }}", "size": "xs", "color": "muted", "visible": "!$.deck.notice.error" },
+                  { "id": "deck-notice-error", "type": "text", "text": "{{ $.deck.notice.text }}", "size": "xs", "color": "danger", "visible": "$.deck.notice.error" }
+                ]
+              },
+              { "id": "hosts-error", "type": "text", "text": "{{ $.deck.hosts_error }}", "size": "xs", "color": "danger", "visible": "$.deck.hosts_error" }
+            ]
+          }
         ]
       },
       {
-        "id": "transcript",
-        "type": "virtual_list",
-        "items": "$.current.items",
-        "gap": 8,
-        "padding": 12,
-        "follow_tail": true
-      },
-      {
-        "id": "composer",
-        "type": "row",
-        "gap": 8,
-        "padding": 8,
-        "align": "end",
-        "border": true,
+        "id": "main",
+        "type": "column",
+        "grow": true,
         "children": [
           {
-            "id": "input",
-            "type": "textarea",
-            "placeholder": "Message pi (Enter to send, Shift+Enter for a newline)",
-            "submit": "send_prompt",
-            "max_rows": 8,
-            "grow": true
+            "id": "header",
+            "type": "row",
+            "gap": 8,
+            "padding": 8,
+            "align": "center",
+            "border": true,
+            "children": [
+              { "id": "header-none", "type": "text", "text": "No session open: pick one on the left or start a new one.", "color": "muted", "visible": "!$.session.open" },
+              { "id": "header-host", "type": "badge", "text": "{{ $.session.host }}", "visible": "$.session.open" },
+              { "id": "header-id", "type": "text", "text": "{{ $.session.id }}", "weight": "medium", "mono": true, "visible": "$.session.open" },
+              { "id": "header-status", "type": "badge", "text": "{{ $.session.status }}", "tone": "muted", "visible": "$.session.open" },
+              { "id": "header-streaming", "type": "badge", "text": "streaming", "tone": "accent", "visible": "$.current.streaming" },
+              { "id": "header-model", "type": "text", "text": "{{ $.current.state.model.name }}", "size": "sm", "color": "muted" },
+              { "id": "header-spacer", "type": "row", "grow": true },
+              { "id": "header-ui-error", "type": "badge", "text": "ui.json has errors (last good definition in use)", "tone": "danger", "visible": "$.ui.errors" },
+              { "id": "stop", "type": "button", "label": "Stop session", "variant": "danger", "action": "stop_session", "visible": "$.session.open", "disabled": "!$.session.running" }
+            ]
           },
           {
-            "id": "send",
-            "type": "button",
-            "label": "Send",
-            "variant": "primary",
-            "action": { "name": "send_prompt", "input": "input" },
-            "visible": "!$.current.streaming"
+            "id": "transcript",
+            "type": "virtual_list",
+            "items": "$.current.items",
+            "gap": 8,
+            "padding": 12,
+            "follow_tail": true
           },
           {
-            "id": "steer",
-            "type": "button",
-            "label": "Steer",
-            "variant": "secondary",
-            "action": { "name": "send_prompt", "input": "input" },
-            "visible": "$.current.streaming"
-          },
-          {
-            "id": "abort",
-            "type": "button",
-            "label": "Abort",
-            "variant": "danger",
-            "action": "abort",
-            "disabled": "!$.current.streaming"
+            "id": "composer",
+            "type": "row",
+            "gap": 8,
+            "padding": 8,
+            "align": "end",
+            "border": true,
+            "visible": "$.session.open",
+            "children": [
+              {
+                "id": "input",
+                "type": "textarea",
+                "placeholder": "Message pi (Enter to send, Shift+Enter for a newline)",
+                "submit": "send_prompt",
+                "max_rows": 8,
+                "grow": true,
+                "autofocus": true
+              },
+              {
+                "id": "send",
+                "type": "button",
+                "label": "Send",
+                "variant": "primary",
+                "action": { "name": "send_prompt", "input": "input" },
+                "visible": "!$.current.streaming"
+              },
+              {
+                "id": "steer",
+                "type": "button",
+                "label": "Steer",
+                "variant": "secondary",
+                "action": { "name": "send_prompt", "input": "input" },
+                "visible": "$.current.streaming"
+              },
+              {
+                "id": "abort",
+                "type": "button",
+                "label": "Abort",
+                "variant": "danger",
+                "action": "abort",
+                "disabled": "!$.current.streaming"
+              }
+            ]
           }
         ]
       }
     ]
   },
   "templates": [
+    {
+      "name": "session",
+      "match": { "kind": "session" },
+      "layout": {
+        "id": "session-row",
+        "type": "pressable",
+        "action": "open_session",
+        "selected": "item.selected",
+        "gap": 2,
+        "padding": 6,
+        "children": [
+          {
+            "id": "session-head",
+            "type": "row",
+            "gap": 6,
+            "align": "center",
+            "children": [
+              { "id": "session-id", "type": "text", "text": "{{ item.id }}", "mono": true, "weight": "medium", "size": "sm" },
+              { "id": "session-running", "type": "badge", "text": "{{ item.state }}", "tone": "success", "visible": "item.running" },
+              { "id": "session-stopped", "type": "badge", "text": "{{ item.state }}", "tone": "muted", "visible": "!item.running" }
+            ]
+          },
+          { "id": "session-host", "type": "text", "text": "{{ item.host }} · {{ item.started }}", "size": "xs", "color": "muted" },
+          { "id": "session-cwd", "type": "text", "text": "{{ item.cwd }}", "size": "xs", "color": "muted", "mono": true, "visible": "item.cwd" }
+        ]
+      }
+    },
     {
       "name": "user",
       "match": { "kind": "user" },

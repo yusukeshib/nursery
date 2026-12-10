@@ -9,6 +9,7 @@
 //!
 //! Everything here is pure; the app interprets the checked [`Definition`].
 
+pub mod action;
 pub mod model;
 pub mod path;
 
@@ -25,7 +26,9 @@ use path::{Path, Root, Scope};
 pub const DEFAULT_DEFINITION: &str = include_str!("default.json");
 
 /// Top-level names under `$`.
-pub const DATA_ROOTS: &[&str] = &["session", "current", "input", "sessions", "ui"];
+pub const DATA_ROOTS: &[&str] = &[
+    "session", "current", "input", "sessions", "hosts", "deck", "ui",
+];
 
 /// Primitive types known to this build.
 pub const PRIMITIVES: &[&str] = &[
@@ -40,9 +43,21 @@ pub const PRIMITIVES: &[&str] = &[
     "button",
     "raw_json",
     "badge",
+    "select",
+    "pressable",
 ];
 
-const CONTAINERS: &[&str] = &["row", "column", "scroll", "bubble"];
+const CONTAINERS: &[&str] = &["row", "column", "scroll", "bubble", "pressable"];
+
+/// Which action takes which arguments (besides `name`).
+const ACTION_ARGS: &[(&str, &[&str])] = &[
+    ("send_prompt", &["input"]),
+    ("abort", &[]),
+    ("send_rpc", &["rpc"]),
+    ("open_session", &["host", "session"]),
+    ("stop_session", &["host", "session"]),
+    ("new_session", &["host", "cwd"]),
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Definition {
@@ -82,6 +97,8 @@ pub enum NodeKind {
     Button(ButtonProps),
     RawJson(RawJsonProps),
     Badge(BadgeProps),
+    Select(SelectProps),
+    Pressable(PressableProps),
     /// Unknown primitive or action: renders as a placeholder.
     Unsupported {
         type_name: String,
@@ -244,6 +261,62 @@ impl Checker {
                 Some(ACTIONS.join(", ")),
             );
             return false;
+        }
+        if let Some(call) = a.call() {
+            let allowed = ACTION_ARGS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, args)| *args)
+                .unwrap_or_default();
+            let given = [
+                ("input", call.input.is_some()),
+                ("rpc", call.rpc.is_some()),
+                ("host", call.host.is_some()),
+                ("session", call.session.is_some()),
+                ("cwd", call.cwd.is_some()),
+            ];
+            for (arg, present) in given {
+                if present && !allowed.contains(&arg) {
+                    self.error(
+                        &format!("{ptr}/{arg}"),
+                        format!("`{name}` takes no `{arg}`"),
+                        Some(if allowed.is_empty() {
+                            "no arguments".to_owned()
+                        } else {
+                            allowed.join(", ")
+                        }),
+                    );
+                }
+            }
+            for (arg, value) in [
+                ("host", &call.host),
+                ("session", &call.session),
+                ("cwd", &call.cwd),
+            ] {
+                if let Some(v) = value {
+                    self.template_string(&format!("{ptr}/{arg}"), v, ctx);
+                }
+            }
+            if name == "new_session" && call.host.is_none() {
+                self.error(
+                    ptr,
+                    "new_session needs a `host`",
+                    Some("\"host\": \"{{ $.input.<select id> }}\" or a host name".into()),
+                );
+            }
+            if call.host.is_some() && call.session.is_none() && name != "new_session" {
+                self.error(
+                    &format!("{ptr}/host"),
+                    format!("`host` without `session` has no effect on `{name}`"),
+                    Some("`session` with `host`, or neither (use the item)".into()),
+                );
+            }
+        } else if name == "new_session" {
+            self.error(
+                ptr,
+                "new_session needs a `host`",
+                Some(r#"{"name": "new_session", "host": "...", "cwd": "..."}"#.into()),
+            );
         }
         if name == "send_rpc" {
             match a.rpc() {
@@ -456,6 +529,31 @@ impl Checker {
                     NodeKind::Textarea(t)
                 }
             }
+            "select" => {
+                let t: SelectProps = self.props(p, &ty, &props)?;
+                if ctx == Ctx::Template {
+                    self.error(p, "select cannot be used inside a template", None);
+                }
+                self.path(&format!("{p}/options"), &t.options, ctx);
+                if let Some(d) = &t.default {
+                    self.template_string(&format!("{p}/default"), d, ctx);
+                }
+                NodeKind::Select(t)
+            }
+            "pressable" => {
+                let t: PressableProps = self.props(p, &ty, &props)?;
+                if let Some(s) = &t.selected {
+                    self.condition(&format!("{p}/selected"), s, ctx);
+                }
+                if self.action(&format!("{p}/action"), &t.action, ctx) {
+                    NodeKind::Pressable(t)
+                } else {
+                    NodeKind::Unsupported {
+                        type_name: ty.clone(),
+                        reason: format!("unknown action `{}`", t.action.name()),
+                    }
+                }
+            }
             "button" => {
                 let t: ButtonProps = self.props(p, &ty, &props)?;
                 self.template_string(&format!("{p}/label"), &t.label, ctx);
@@ -641,9 +739,12 @@ pub fn check(text: &str) -> Checked {
         ),
     }
     if let Some(l) = &layout {
-        let mut textareas = HashSet::new();
-        collect_textareas(l, &mut textareas);
-        check_inputs(&mut c, l, &textareas);
+        let mut inputs = Inputs::default();
+        collect_inputs(l, &mut inputs);
+        check_inputs(&mut c, l, &inputs);
+        for t in &templates {
+            check_inputs(&mut c, &t.layout, &inputs);
+        }
     }
     let has_errors = c.issues.iter().any(|i| i.severity == Severity::Error);
     Checked {
@@ -655,32 +756,97 @@ pub fn check(text: &str) -> Checked {
     }
 }
 
-fn collect_textareas(n: &Node, out: &mut HashSet<String>) {
-    if matches!(n.kind, NodeKind::Textarea(_)) {
-        out.insert(n.id.clone());
-    }
-    for c in &n.children {
-        collect_textareas(c, out);
+/// Ids of the main layout's input nodes (their values are `$.input.<id>`).
+#[derive(Default)]
+struct Inputs {
+    textareas: Vec<String>,
+    selects: Vec<String>,
+}
+
+impl Inputs {
+    fn all(&self) -> Vec<String> {
+        self.textareas
+            .iter()
+            .chain(&self.selects)
+            .cloned()
+            .collect()
     }
 }
 
-fn check_inputs(c: &mut Checker, n: &Node, textareas: &HashSet<String>) {
-    let ptr = &n.pointer;
-    if let NodeKind::Button(b) = &n.kind
-        && let Some(input) = b.action.input()
-        && !textareas.contains(input)
+fn collect_inputs(n: &Node, out: &mut Inputs) {
+    match n.kind {
+        NodeKind::Textarea(_) => out.textareas.push(n.id.clone()),
+        NodeKind::Select(_) => out.selects.push(n.id.clone()),
+        _ => {}
+    }
+    for c in &n.children {
+        collect_inputs(c, out);
+    }
+}
+
+/// `$.input.<id>` keys an interpolated string refers to.
+fn input_refs(template: &str) -> Vec<String> {
+    let Ok(pieces) = path::parse_template(template) else {
+        return Vec::new();
+    };
+    pieces
+        .into_iter()
+        .filter_map(|p| match p {
+            path::Piece::Path(p) if p.root == Root::Data && p.first_key() == Some("input") => {
+                match p.segments.get(1) {
+                    Some(path::Segment::Key(k)) => Some(k.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn check_action_inputs(c: &mut Checker, ptr: &str, a: &ActionSpec, inputs: &Inputs) {
+    if let Some(input) = a.input()
+        && !inputs.textareas.iter().any(|t| t == input)
     {
         c.error(
-            &format!("{ptr}/action/input"),
+            &format!("{ptr}/input"),
             format!("no textarea with id `{input}`"),
-            Some(format!(
-                "one of: {}",
-                textareas.iter().cloned().collect::<Vec<_>>().join(", ")
-            )),
+            Some(format!("one of: {}", inputs.textareas.join(", "))),
         );
     }
+    let Some(call) = a.call() else { return };
+    for (arg, value) in [
+        ("host", &call.host),
+        ("session", &call.session),
+        ("cwd", &call.cwd),
+    ] {
+        for key in value.as_deref().map(input_refs).unwrap_or_default() {
+            if !inputs.all().contains(&key) {
+                c.error(
+                    &format!("{ptr}/{arg}"),
+                    format!("no textarea or select with id `{key}`"),
+                    Some(format!("one of: {}", inputs.all().join(", "))),
+                );
+            }
+        }
+    }
+}
+
+fn check_inputs(c: &mut Checker, n: &Node, inputs: &Inputs) {
+    let ptr = &n.pointer;
+    match &n.kind {
+        NodeKind::Button(b) => check_action_inputs(c, &format!("{ptr}/action"), &b.action, inputs),
+        NodeKind::Pressable(b) => {
+            check_action_inputs(c, &format!("{ptr}/action"), &b.action, inputs)
+        }
+        NodeKind::Textarea(t) => {
+            if let Some(a) = &t.submit {
+                check_action_inputs(c, &format!("{ptr}/submit"), a, inputs);
+            }
+        }
+        _ => {}
+    }
     for ch in &n.children {
-        check_inputs(c, ch, textareas);
+        check_inputs(c, ch, inputs);
     }
 }
 
@@ -810,6 +976,22 @@ enum NodeSchema {
         #[serde(flatten)]
         props: BadgeProps,
     },
+    /// Drop-down choice (only in `layout`). Its value is `$.input.<id>`.
+    Select {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: SelectProps,
+    },
+    /// Clickable container, e.g. a session row in a template.
+    Pressable {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: PressableProps,
+        #[serde(default)]
+        children: Vec<NodeSchema>,
+    },
 }
 
 #[allow(dead_code)]
@@ -849,10 +1031,15 @@ pub struct DataModel {
     session: SessionData,
     /// The open session's transcript.
     current: CurrentData,
-    /// Text of each textarea, by node id.
+    /// Text of each textarea and the value of each select, by node id.
     input: std::collections::BTreeMap<String, String>,
-    /// Sessions across hosts (filled from M2 on; empty in M1).
-    sessions: Vec<Value>,
+    /// pi RPC sessions (namespace `pi-rpc`) on every host, newest first.
+    /// Polled every 5 s; the last list is kept when a poll fails.
+    sessions: Vec<SessionRowData>,
+    /// Hosts a session can be started on: `local`, then `babysit hosts`.
+    hosts: Vec<String>,
+    /// Session list and action status.
+    deck: DeckData,
     /// Definition load status.
     ui: UiData,
 }
@@ -860,14 +1047,69 @@ pub struct DataModel {
 #[allow(dead_code)]
 #[derive(JsonSchema)]
 struct SessionData {
-    /// `local`, an SSH destination, or `ts://<name>`.
+    /// A session is open.
+    open: bool,
+    /// The open session has not exited (connecting, live or reconnecting).
+    running: bool,
+    /// `local`, an SSH destination, or `ts://<name>` (empty when none is open).
     host: String,
-    /// babysit session id.
+    /// babysit session id (empty when none is open).
     id: String,
     /// Byte offset read so far.
     offset: u64,
-    /// connecting, live, exited.
+    /// none, connecting, live, reconnecting, exited.
     status: String,
+}
+
+/// A row of `$.sessions` (template kind `session`).
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct SessionRowData {
+    /// `host/id`.
+    key: String,
+    /// Always `session`.
+    kind: String,
+    host: String,
+    id: String,
+    /// Working directory, when babysit reports one (0.20.0 does not).
+    cwd: Option<String>,
+    /// babysit state: running, exited, killed, ...
+    state: String,
+    running: bool,
+    exit_code: Option<i64>,
+    /// RFC 3339 start time.
+    started_at: Option<String>,
+    /// Start time as `YYYY-MM-DD HH:MM` (UTC).
+    started: Option<String>,
+    /// This is the open session.
+    selected: bool,
+    /// The babysit list row as is.
+    raw: Value,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct DeckData {
+    /// The last list poll failed (the previous list is kept).
+    list_error: Option<String>,
+    /// `babysit hosts` failed (only `local` is offered).
+    hosts_error: Option<String>,
+    /// The first list poll has finished.
+    list_loaded: bool,
+    /// A started action is in progress (e.g. starting a session).
+    busy: Option<String>,
+    /// Result of the last session action.
+    notice: Option<NoticeData>,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct NoticeData {
+    /// info or error.
+    level: String,
+    /// `level` is error.
+    error: bool,
+    text: String,
 }
 
 #[allow(dead_code)]
@@ -942,9 +1184,9 @@ pub fn json_schema() -> Value {
     s["x-actions"] = json!({
         "send_prompt": "Send the input textarea's text as `prompt` (with streamingBehavior `steer` while streaming); clears it.",
         "abort": "Send `abort`.",
-        "open_session": "Open a session (M2).",
-        "new_session": "Start a new session (M2).",
-        "stop_session": "Kill the session (M2).",
+        "open_session": "Open a session: `session` (and `host`), or the template item's `host`/`id`. Closes the previously open session's connection (the session keeps running).",
+        "new_session": "Start `pi --mode rpc` under babysit on `host` (namespace pi-rpc, optional `cwd`), then open it.",
+        "stop_session": "Kill a session (`session`/`host`, the template item, or the open one) with babysit kill.",
         "send_rpc": "Send `rpc` (interpolated) as a pi RPC command.",
     });
     s["x-path-language"] = json!(
@@ -1020,6 +1262,64 @@ mod tests {
         assert_eq!(c.issues.len(), 2);
         assert_eq!(c.issues[0].pointer, "/layout/children/0/type");
         assert_eq!(c.issues[1].pointer, "/layout/children/1/action");
+    }
+
+    #[test]
+    fn session_primitives_and_action_arguments() {
+        let ok = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "host", "type": "select", "options": "$.hosts", "default": "local"},
+            {"id": "cwd", "type": "textarea", "submit": {"name": "new_session", "host": "{{ $.input.host }}", "cwd": "{{ $.input.cwd }}"}},
+            {"id": "stop", "type": "button", "label": "Stop", "action": "stop_session"},
+            {"id": "list", "type": "virtual_list", "items": "$.sessions", "follow_tail": false}
+        ]}, "templates": [
+            {"name": "row", "match": {"kind": "session"}, "layout": {"id": "r", "type": "pressable",
+             "action": "open_session", "selected": "item.selected", "direction": "row",
+             "children": [{"id": "t", "type": "text", "text": "{{ item.id }}"}]}}
+        ]}"#;
+        let c = check(ok);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+        let def = c.definition.unwrap();
+        assert!(matches!(def.layout.children[0].kind, NodeKind::Select(_)));
+        assert!(matches!(
+            def.templates[0].layout.kind,
+            NodeKind::Pressable(_)
+        ));
+        assert_eq!(def.templates[0].layout.children.len(), 1);
+
+        let bad = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "a", "type": "button", "label": "x", "action": "new_session"},
+            {"id": "b", "type": "button", "label": "x", "action": {"name": "new_session", "host": "{{ $.input.nope }}"}},
+            {"id": "c", "type": "button", "label": "x", "action": {"name": "abort", "cwd": "/"}},
+            {"id": "d", "type": "button", "label": "x", "action": {"name": "open_session", "host": "local"}},
+            {"id": "e", "type": "select", "options": "hosts"},
+            {"id": "f", "type": "pressable", "action": "open_session", "selected": "$.nope"},
+            {"id": "g", "type": "button", "label": "x", "action": {"name": "send_prompt", "input": "e"}}
+        ]}, "templates": [
+            {"name": "t", "match": {"kind": "*"}, "layout": {"id": "s", "type": "select", "options": "item.x"}}
+        ]}"#;
+        let c = check(bad);
+        assert!(!c.ok());
+        let p = pointers(bad);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        for want in [
+            "/layout/children/0/action",
+            "/layout/children/1/action/host",
+            "/layout/children/2/action/cwd",
+            "/layout/children/3/action/host",
+            "/layout/children/4/options",
+            "/layout/children/5/selected",
+            "/layout/children/6/action/input",
+            "/templates/0/layout",
+        ] {
+            assert!(p.contains(&e(want)), "{want} missing in {p:?}");
+        }
+        assert!(
+            c.issues
+                .iter()
+                .all(|i| i.expected.is_some() || i.message.contains("inside a template")),
+            "{:#?}",
+            c.issues
+        );
     }
 
     #[test]
