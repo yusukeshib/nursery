@@ -5,6 +5,7 @@ extern crate gpui_kit as gpui;
 
 mod deck;
 mod definition;
+mod interpret;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -13,17 +14,14 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
-use futures::StreamExt as _;
-use futures::channel::mpsc;
 use gpui_kit::*;
 use pi_deck_core::framing::Framer;
 use pi_deck_core::protocol::Line;
 use pi_deck_core::reducer::{Transcript, apply};
-use pi_deck_core::sync::run_session;
-use pi_deck_core::transport::{CliTransport, SessionRef};
+use pi_deck_core::transport::{CliTransport, SessionRef, SharedTransport, parse_list};
 use pi_deck_core::ui;
 
-use deck::{DeckView, SessionInfo};
+use deck::{Connection, DeckView};
 use definition::DefinitionStore;
 
 #[derive(Parser)]
@@ -33,10 +31,11 @@ use definition::DefinitionStore;
     about = "Native client for pi RPC sessions under babysit"
 )]
 struct Cli {
-    /// babysit host of the session: `local`, an SSH destination or `ts://<name>`.
-    #[arg(long, default_value = "local")]
+    /// babysit host of `--session`: `local`, an SSH destination or `ts://<name>`.
+    #[arg(long, default_value = "local", requires = "session")]
     host: String,
-    /// babysit session id of a running `pi --mode rpc`.
+    /// Open this babysit session (a running `pi --mode rpc`) right away.
+    /// Without it the deck opens with the session list only.
     #[arg(long)]
     session: Option<String>,
     /// UI definition file (default: ~/.config/pi-deck/ui.json; the built-in
@@ -75,6 +74,9 @@ enum UiCommand {
         /// Raw session output (`babysit log --raw`), JSONL.
         #[arg(long)]
         fixture: PathBuf,
+        /// Session list for `$.sessions` (`babysit list --all-hosts --json`).
+        #[arg(long)]
+        sessions: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
         #[arg(long, default_value_t = 900.)]
@@ -108,21 +110,18 @@ fn main() -> ExitCode {
                 UiCommand::Render {
                     file,
                     fixture,
+                    sessions,
                     out,
                     width,
                     height,
                 },
-        }) => ui_render(&file, &fixture, &out, width, height).map(|()| ExitCode::SUCCESS),
-        None => match cli.session {
-            Some(id) => {
-                run_window(cli.host, id, cli.ui);
-                Ok(ExitCode::SUCCESS)
-            }
-            None => {
-                eprintln!("pi-deck: --session ID is required (see --help)");
-                Ok(ExitCode::from(2))
-            }
-        },
+        }) => ui_render(&file, &fixture, sessions.as_deref(), &out, width, height)
+            .map(|()| ExitCode::SUCCESS),
+        None => {
+            let preselect = cli.session.map(|id| SessionRef::new(cli.host, id));
+            run_window(preselect, cli.ui);
+            Ok(ExitCode::SUCCESS)
+        }
     };
     match result {
         Ok(code) => code,
@@ -166,7 +165,7 @@ fn ui_check(file: &Path, as_json: bool) -> Result<ExitCode> {
     })
 }
 
-fn run_window(host: String, id: String, ui_path: Option<PathBuf>) {
+fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
     let store = DefinitionStore::load(
         ui_path.unwrap_or_else(definition::default_definition_path),
         true,
@@ -178,44 +177,28 @@ fn run_window(host: String, id: String, ui_path: Option<PathBuf>) {
             definition::status_path().display()
         );
     }
-    let (cmd_tx, cmd_rx) = mpsc::unbounded();
-    let (up_tx, mut up_rx) = mpsc::unbounded();
-    let session = SessionRef::new(host.clone(), id.clone());
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.on_window_closed(|cx, _| cx.quit()).detach();
-            // The session driver runs on GPUI's background executor; it is
-            // runtime-agnostic (async-process / async-io), no tokio.
-            let transport = CliTransport::new();
+            let cli = CliTransport::new();
             // Attach processes do not end with the app on their own.
-            let on_quit = transport.clone();
+            let on_quit = cli.clone();
             cx.on_app_quit(move |_| {
                 on_quit.kill_attached();
                 async {}
             })
             .detach();
-            cx.background_spawn(async move {
-                if let Err(e) = run_session(&transport, session, cmd_rx, up_tx).await {
-                    eprintln!("pi-deck: session driver: {e:#}");
-                }
-            })
-            .detach();
+            let transport = SharedTransport::new(cli);
 
-            let info = SessionInfo {
-                host: host.clone(),
-                id: id.clone(),
-                status: "connecting".into(),
-                offset: 0,
-            };
             let first = store.definition.clone();
             let first_errors = store.errors.clone();
-            let bounds = Bounds::centered(None, size(px(900.), px(820.)), cx);
+            let bounds = Bounds::centered(None, size(px(1200.), px(820.)), cx);
             let opening = gpui_kit::open_window(
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
-                        title: Some(format!("pi-deck — {id} on {host}").into()),
+                        title: Some("pi-deck".into()),
                         ..Default::default()
                     }),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -224,10 +207,12 @@ fn run_window(host: String, id: String, ui_path: Option<PathBuf>) {
                 cx,
                 move |window, cx| {
                     cx.new(|cx| {
-                        let mut v =
-                            DeckView::new(first, info, Transcript::new(), Some(cmd_tx), window, cx);
+                        let mut v = DeckView::new(first, Some(transport), window, cx);
                         if !first_errors.is_empty() {
                             v.set_ui_errors(first_errors, cx);
+                        }
+                        if let Some(session) = preselect {
+                            v.open_session(session, cx);
                         }
                         v
                     })
@@ -235,18 +220,6 @@ fn run_window(host: String, id: String, ui_path: Option<PathBuf>) {
             );
             cx.spawn(async move |cx| {
                 let (handle, view) = opening.await?;
-                // Session updates: apply everything available as one batch.
-                let updates_view = view.clone();
-                cx.spawn(async move |cx| {
-                    while let Some(u) = up_rx.next().await {
-                        let mut batch = vec![u];
-                        while let Ok(u) = up_rx.try_recv() {
-                            batch.push(u);
-                        }
-                        updates_view.update(cx, |v, cx| v.apply_updates(batch, cx));
-                    }
-                })
-                .detach();
                 // Hot reload of the definition file.
                 let mut store = store;
                 loop {
@@ -291,7 +264,14 @@ fn ready<T: 'static>(task: Task<T>) -> Result<T> {
     }
 }
 
-fn ui_render(file: &Path, fixture: &Path, out: &Path, width: f32, height: f32) -> Result<()> {
+fn ui_render(
+    file: &Path,
+    fixture: &Path,
+    sessions: Option<&Path>,
+    out: &Path,
+    width: f32,
+    height: f32,
+) -> Result<()> {
     let text =
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
     let checked = ui::check(&text);
@@ -308,7 +288,7 @@ fn ui_render(file: &Path, fixture: &Path, out: &Path, width: f32, height: f32) -
     for frame in framer.push(&bytes) {
         apply(&mut transcript, &Line::parse(&frame.bytes));
     }
-    let info = SessionInfo {
+    let connection = Connection {
         host: "fixture".into(),
         id: fixture
             .file_name()
@@ -316,6 +296,12 @@ fn ui_render(file: &Path, fixture: &Path, out: &Path, width: f32, height: f32) -
             .unwrap_or_default(),
         status: "fixture".into(),
         offset: framer.offset(),
+    };
+    let session_rows = match sessions {
+        Some(p) => Some(parse_list(
+            &std::fs::read(p).with_context(|| format!("reading {}", p.display()))?,
+        )?),
+        None => None,
     };
 
     let mut cx = HeadlessAppContext::with_platform(
@@ -337,7 +323,14 @@ fn ui_render(file: &Path, fixture: &Path, out: &Path, width: f32, height: f32) -
             },
             cx,
             move |window, cx| {
-                cx.new(|cx| DeckView::new(definition, info, transcript, None, window, cx))
+                cx.new(|cx| {
+                    let mut v = DeckView::new(definition, None, window, cx);
+                    v.show_transcript(connection, transcript, cx);
+                    if let Some(rows) = session_rows {
+                        v.set_sessions(Ok(rows), cx);
+                    }
+                    v
+                })
             },
         )
     });

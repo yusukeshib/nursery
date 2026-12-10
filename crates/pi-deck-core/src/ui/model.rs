@@ -244,6 +244,10 @@ pub struct TextareaProps {
     pub max_rows: Option<u32>,
     #[serde(default)]
     pub grow: bool,
+    /// Focus this textarea when the window opens and when a session is
+    /// opened (the first one in layout order wins).
+    #[serde(default)]
+    pub autofocus: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
