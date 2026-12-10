@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml selects the toolchain (with rustfmt and clippy).
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # System libraries GPUI needs on Linux (as in GPUI Kit's
+      # script/install-linux.sh).
+      - name: Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc g++ clang libfontconfig-dev libwayland-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev \
+            libssl-dev libzstd-dev libasound2-dev \
+            vulkan-validationlayers libvulkan1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # The core integration test drives a fake pi RPC server under local
+      # babysit.
+      - name: Install babysit
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/yusukeshib/babysit/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Core tests
+        env:
+          PI_DECK_REQUIRE_BABYSIT: "1"
+        run: |
+          babysit --version
+          cargo test -p pi-deck-core
+
+      - name: App check
+        run: cargo check -p pi-deck --all-targets

@@ -10,6 +10,11 @@ version.workspace = true
 name = "pi-deck"
 path = "src/main.rs"
 
+[features]
+# GPUI Kit's in-process driver for scripted checks of the real window (debug
+# builds only, started with GPUI_KIT_DRIVER=stdin|socket:<path>).
+driver = ["gpui-kit/driver"]
+
 [dependencies]
 pi-deck-core.workspace = true
 anyhow.workspace = true
