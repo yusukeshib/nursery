@@ -35,7 +35,9 @@ struct Cli {
     /// babysit host of `--session`: `local`, an SSH destination or `ts://<name>`.
     #[arg(long, default_value = "local", requires = "session")]
     host: String,
-    /// Open this babysit session (a running `pi --mode rpc`) right away.
+    /// Open this babysit session once the first session list arrives, with
+    /// the kind of its row (deck sessions get full control, others are
+    /// read-only; a session not in the list opens as a read-only process).
     /// Without it the deck opens with the session list only.
     #[arg(long)]
     session: Option<String>,

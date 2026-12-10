@@ -507,7 +507,9 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                     .into_any_element()
             })
             .size_full();
-            let mut d = div().relative().child(l);
+            // Clipped: items scrolled out of the list must not draw over (or
+            // take clicks from) the nodes around it.
+            let mut d = div().relative().overflow_hidden().child(l);
             if p.grow {
                 d = d.flex_1().min_h_0();
             }

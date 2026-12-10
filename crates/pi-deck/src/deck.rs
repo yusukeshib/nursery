@@ -224,6 +224,7 @@ pub struct DeckView {
 
 struct ListEntry {
     state: ListState,
+    follow_tail: bool,
     items: Rc<Vec<Value>>,
 }
 
@@ -1069,6 +1070,7 @@ impl DeckView {
                 }
                 ListEntry {
                     state,
+                    follow_tail,
                     items: Rc::new(Vec::new()),
                 }
             });
@@ -1244,8 +1246,18 @@ impl DeckView {
                 .zip(&new_items)
                 .take(common)
                 .all(|(a, b)| a.get("key") == b.get("key"));
-            if !same_prefix || new_items.len() < old.len() {
+            // Filling an empty list is a reset too: splicing into an empty
+            // list left long top-aligned lists scrolled into the middle.
+            if !same_prefix || new_items.len() < old.len() || old.is_empty() {
                 entry.state.reset(new_items.len());
+                if !entry.follow_tail {
+                    // Anchored at the first item: without an anchor a long
+                    // list filled at startup opened scrolled to the end.
+                    entry.state.scroll_to(ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.),
+                    });
+                }
             } else {
                 let changed: Vec<usize> = (0..common).filter(|&i| old[i] != new_items[i]).collect();
                 if new_items.len() > old.len() {

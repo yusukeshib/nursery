@@ -156,7 +156,7 @@ pub fn session_rows<'a>(
                 "host": s.host,
                 "id": s.id,
                 "namespace": s.namespace,
-                "command": one_line(&command_text(&s.cmd), 120),
+                "command": one_line(&command_text(&s.cmd), 60),
                 "cwd": s.cwd,
                 "state": s.state,
                 "running": s.is_running(),
