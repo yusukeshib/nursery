@@ -63,6 +63,14 @@ pub enum Update {
     State(ConnState),
     /// Stream offset after the bytes behind the preceding updates.
     Offset(u64),
+    /// A read-only view started reading at byte `start` of `output_bytes`
+    /// (see [`crate::tail`]). The connection is live from here on.
+    Tail {
+        start: u64,
+        output_bytes: u64,
+    },
+    /// A plain-text line of a process's Log view (escapes stripped).
+    LogLine(String),
 }
 
 impl Update {
@@ -88,7 +96,21 @@ impl Update {
                     t.push_notice(NoticeLevel::Error, e.clone());
                 }
             },
-            Update::Offset(_) => {}
+            Update::Tail {
+                start,
+                output_bytes,
+            } => t.push_notice(
+                NoticeLevel::Info,
+                if *start == 0 {
+                    format!("read-only: showing the whole output ({output_bytes} bytes)")
+                } else {
+                    format!(
+                        "read-only: showing the output from byte {start} of {output_bytes} \
+                         (earlier output is not shown)"
+                    )
+                },
+            ),
+            Update::Offset(_) | Update::LogLine(_) => {}
         }
     }
 }
@@ -215,6 +237,30 @@ impl SyncState {
 /// Retries of the first `status` before giving up.
 const STATUS_RETRIES: u32 = 4;
 
+/// The first `status` of a session, retried a few times (reported as
+/// notices).
+pub(crate) async fn status_with_retries<T: Transport>(
+    transport: &T,
+    session: &SessionRef,
+    updates: &UnboundedSender<Update>,
+) -> Result<SessionStatus> {
+    let mut attempt = 0u32;
+    loop {
+        match transport.status(session).await {
+            Ok(s) => return Ok(s),
+            Err(e) if attempt < STATUS_RETRIES => {
+                attempt += 1;
+                let _ = updates.unbounded_send(Update::Notice {
+                    level: NoticeLevel::Warning,
+                    text: format!("status failed (attempt {attempt}), retrying: {e:#}"),
+                });
+                async_io::Timer::after(Duration::from_secs(attempt as u64)).await;
+            }
+            Err(e) => return Err(e.context("status failed")),
+        }
+    }
+}
+
 /// Drives one session until `commands` closes or the session stops.
 ///
 /// Commands from `commands` are written to the session (ids assigned by
@@ -248,21 +294,7 @@ async fn drive<T: Transport>(
         level: NoticeLevel::Info,
         text: format!("connecting to {} on {}", session.id, session.host),
     });
-    let mut attempt = 0u32;
-    let status = loop {
-        match transport.status(&session).await {
-            Ok(s) => break s,
-            Err(e) if attempt < STATUS_RETRIES => {
-                attempt += 1;
-                send(Update::Notice {
-                    level: NoticeLevel::Warning,
-                    text: format!("status failed (attempt {attempt}), retrying: {e:#}"),
-                });
-                async_io::Timer::after(Duration::from_secs(attempt as u64)).await;
-            }
-            Err(e) => return Err(e.context("status failed")),
-        }
-    };
+    let status = status_with_retries(transport, &session, updates).await?;
     if !status.is_running() {
         send(Update::State(ConnState::Exited(status)));
         return Ok(());

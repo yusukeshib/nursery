@@ -28,7 +28,7 @@ pub const DEFAULT_DEFINITION: &str = include_str!("default.json");
 
 /// Top-level names under `$`.
 pub const DATA_ROOTS: &[&str] = &[
-    "session", "current", "input", "sessions", "hosts", "deck", "ui",
+    "session", "current", "input", "sessions", "hosts", "deck", "ui", "filter", "log", "screen",
 ];
 
 /// Primitive types known to this build.
@@ -66,6 +66,10 @@ const ACTION_ARGS: &[(&str, &[&str])] = &[
     ("open_session", &["host", "session"]),
     ("stop_session", &["host", "session"]),
     ("new_session", &["host", "cwd"]),
+    ("set_filter", &["field", "value"]),
+    ("toggle_filter", &["field", "value"]),
+    ("reset_filter", &[]),
+    ("set_view", &["value"]),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -284,6 +288,8 @@ impl Checker {
                 ("host", call.host.is_some()),
                 ("session", call.session.is_some()),
                 ("cwd", call.cwd.is_some()),
+                ("field", call.field.is_some()),
+                ("value", call.value.is_some()),
             ];
             for (arg, present) in given {
                 if present && !allowed.contains(&arg) {
@@ -302,6 +308,7 @@ impl Checker {
                 ("host", &call.host),
                 ("session", &call.session),
                 ("cwd", &call.cwd),
+                ("value", &call.value),
             ] {
                 if let Some(v) = value {
                     self.template_string(&format!("{ptr}/{arg}"), v, ctx);
@@ -328,6 +335,7 @@ impl Checker {
                 Some(r#"{"name": "new_session", "host": "...", "cwd": "..."}"#.into()),
             );
         }
+        self.filter_and_view_args(ptr, name, a.call());
         if name == "send_rpc" {
             match a.rpc() {
                 Some(Value::Object(o)) if o.get("type").is_some_and(Value::is_string) => {
@@ -341,6 +349,62 @@ impl Checker {
             }
         }
         true
+    }
+
+    /// `set_filter` / `toggle_filter` need a known literal `field` (and a
+    /// `value` where it matters); `set_view` needs a view.
+    fn filter_and_view_args(&mut self, ptr: &str, name: &str, call: Option<&ActionCall>) {
+        let field = call.and_then(|c| c.field.as_deref());
+        let value = call.and_then(|c| c.value.as_deref());
+        match name {
+            "set_filter" | "toggle_filter" => {
+                let fields = crate::filter::FILTER_FIELDS;
+                let Some(field) = field else {
+                    self.error(
+                        ptr,
+                        format!("{name} needs a `field`"),
+                        Some(fields.join(", ")),
+                    );
+                    return;
+                };
+                if !fields.contains(&field) {
+                    self.error(
+                        &format!("{ptr}/field"),
+                        format!("unknown filter field `{field}`"),
+                        Some(fields.join(", ")),
+                    );
+                    return;
+                }
+                let needs_value = match name {
+                    "set_filter" => true,
+                    _ => matches!(field, "kinds" | "hosts"),
+                };
+                if needs_value && value.is_none() {
+                    self.error(
+                        ptr,
+                        format!("{name} `{field}` needs a `value`"),
+                        Some("\"value\": \"...\" ({{ path }} interpolation)".into()),
+                    );
+                }
+                if name == "toggle_filter" && matches!(field, "query" | "namespace") {
+                    self.error(
+                        &format!("{ptr}/field"),
+                        format!("`{field}` is text and cannot be toggled"),
+                        Some("running_only, kinds, hosts (or set_filter)".into()),
+                    );
+                }
+            }
+            "set_view" => match value {
+                None => self.error(ptr, "set_view needs a `value`", Some(VIEWS.join(", "))),
+                Some(v) if !v.contains("{{") && !VIEWS.contains(&v) => self.error(
+                    &format!("{ptr}/value"),
+                    format!("unknown view `{v}`"),
+                    Some(VIEWS.join(", ")),
+                ),
+                Some(_) => {}
+            },
+            _ => {}
+        }
     }
 
     fn rpc_strings(&mut self, ptr: &str, v: &Value, ctx: Ctx) {
@@ -548,15 +612,21 @@ impl Checker {
                 if let Some(d) = &t.disabled {
                     self.condition(&format!("{p}/disabled"), d, ctx);
                 }
-                if let Some(a) = &t.submit
-                    && !self.action(&format!("{p}/submit"), a, ctx)
-                {
-                    NodeKind::Unsupported {
+                if let Some(v) = &t.value {
+                    self.template_string(&format!("{p}/value"), v, ctx);
+                }
+                let unknown = [("submit", &t.submit), ("change", &t.change)]
+                    .into_iter()
+                    .filter_map(|(k, a)| Some((k, a.as_ref()?)))
+                    .filter(|(k, a)| !self.action(&format!("{p}/{k}"), a, ctx))
+                    .map(|(_, a)| a.name().to_owned())
+                    .collect::<Vec<_>>();
+                match unknown.first() {
+                    Some(name) => NodeKind::Unsupported {
                         type_name: ty.clone(),
-                        reason: format!("unknown action `{}`", a.name()),
-                    }
-                } else {
-                    NodeKind::Textarea(t)
+                        reason: format!("unknown action `{name}`"),
+                    },
+                    None => NodeKind::Textarea(t),
                 }
             }
             "select" => {
@@ -568,7 +638,15 @@ impl Checker {
                 if let Some(d) = &t.default {
                     self.template_string(&format!("{p}/default"), d, ctx);
                 }
-                NodeKind::Select(t)
+                match &t.change {
+                    Some(a) if !self.action(&format!("{p}/change"), a, ctx) => {
+                        NodeKind::Unsupported {
+                            type_name: ty.clone(),
+                            reason: format!("unknown action `{}`", a.name()),
+                        }
+                    }
+                    _ => NodeKind::Select(t),
+                }
             }
             "pressable" => {
                 let t: PressableProps = self.props(p, &ty, &props)?;
@@ -848,6 +926,7 @@ fn check_action_inputs(c: &mut Checker, ptr: &str, a: &ActionSpec, inputs: &Inpu
         ("host", &call.host),
         ("session", &call.session),
         ("cwd", &call.cwd),
+        ("value", &call.value),
     ] {
         for key in value.as_deref().map(input_refs).unwrap_or_default() {
             if !inputs.all().contains(&key) {
@@ -871,6 +950,14 @@ fn check_inputs(c: &mut Checker, n: &Node, inputs: &Inputs) {
         NodeKind::Textarea(t) => {
             if let Some(a) = &t.submit {
                 check_action_inputs(c, &format!("{ptr}/submit"), a, inputs);
+            }
+            if let Some(a) = &t.change {
+                check_action_inputs(c, &format!("{ptr}/change"), a, inputs);
+            }
+        }
+        NodeKind::Select(s) => {
+            if let Some(a) = &s.change {
+                check_action_inputs(c, &format!("{ptr}/change"), a, inputs);
             }
         }
         _ => {}
@@ -1072,9 +1159,15 @@ pub struct DataModel {
     current: CurrentData,
     /// Text of each textarea and the value of each select, by node id.
     input: std::collections::BTreeMap<String, String>,
-    /// pi RPC sessions (namespace `pi-rpc`) on every host, newest first.
+    /// babysit sessions of every host that pass `$.filter`, newest first.
     /// Polled every 5 s; the last list is kept when a poll fails.
     sessions: Vec<SessionRowData>,
+    /// The session list filter (persisted in `~/.config/pi-deck/state.json`).
+    filter: FilterData,
+    /// The open process session's Log view.
+    log: LogData,
+    /// The open process session's Screen view.
+    screen: ScreenData,
     /// Hosts a session can be started on: `local`, then `babysit hosts`.
     hosts: Vec<String>,
     /// Session list and action status.
@@ -1098,6 +1191,28 @@ struct SessionData {
     exited: bool,
     /// Connected and pi is streaming (Abort makes sense).
     can_abort: bool,
+    /// The output stream is attached (any kind; `connected` also needs
+    /// `writable`).
+    live: bool,
+    /// deck, pi_rpc or process (empty when none is open).
+    kind: String,
+    /// pi-deck controls this session (kind deck): prompts, abort, dialogs.
+    writable: bool,
+    /// pi-deck only reads this session (kinds pi_rpc and process).
+    read_only: bool,
+    /// transcript (deck, pi_rpc), log or screen (process).
+    view: String,
+    /// One flag per view.
+    view_transcript: bool,
+    view_log: bool,
+    view_screen: bool,
+    /// The open session is a process (Log and Screen views).
+    is_process: bool,
+    /// Stop was clicked once for this read-only session; the next Stop
+    /// kills it.
+    stop_pending: bool,
+    /// `Stop session`, or `Click again to stop` while `stop_pending`.
+    stop_label: String,
     /// `local`, an SSH destination, or `ts://<name>` (empty when none is open).
     host: String,
     /// babysit session id (empty when none is open).
@@ -1126,8 +1241,20 @@ struct SessionRowData {
     key: String,
     /// Always `session`.
     kind: String,
+    /// deck (namespace pi-rpc), pi_rpc (another `pi --mode rpc`, e.g. a
+    /// pi-babysit subagent) or process (anything else).
+    session_kind: String,
+    /// One flag per kind.
+    deck: bool,
+    pi_rpc: bool,
+    process: bool,
+    /// pi-deck only reads this session (not deck).
+    read_only: bool,
     host: String,
     id: String,
+    namespace: Option<String>,
+    /// The command line on one line (an exec wrapper is left out).
+    command: String,
     /// Working directory, when babysit reports one (0.20.0 does not).
     cwd: Option<String>,
     /// babysit state: running, exited, killed, ...
@@ -1157,6 +1284,64 @@ struct DeckData {
     busy: Option<String>,
     /// Result of the last session action.
     notice: Option<NoticeData>,
+    /// A Stop waiting for its confirming click: `{host, id, kind}`.
+    confirm_stop: Option<Value>,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct FilterData {
+    /// Whitespace-separated terms matched against id, command and namespace.
+    query: String,
+    /// Hosts shown (empty: every host).
+    hosts: Vec<String>,
+    /// Kinds shown: deck, pi_rpc, process.
+    kinds: Vec<String>,
+    /// Only running sessions.
+    running_only: bool,
+    /// Namespace prefix (empty: any).
+    namespace: String,
+    /// One flag per kind in `kinds`.
+    kind_deck: bool,
+    kind_pi_rpc: bool,
+    kind_process: bool,
+    /// `all`, the one host shown, or `N hosts`.
+    host_choice: String,
+    /// Options for a host select: `all`, `local`, then every known host.
+    host_choices: Vec<String>,
+    /// The filter equals the default (deck + pi_rpc, running only).
+    is_default: bool,
+    /// Rows shown, rows listed, rows hidden by the filter.
+    shown: u64,
+    total: u64,
+    hidden: u64,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct LogData {
+    /// The last lines (`{key, kind: "log_line", text}`), escapes stripped.
+    lines: Vec<Value>,
+    count: u64,
+    /// Lines dropped from the front (at most 5000 are kept).
+    dropped: u64,
+    truncated: bool,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct ScreenData {
+    /// A screenshot has arrived.
+    loaded: bool,
+    /// The screen as text (trailing blank rows removed).
+    text: String,
+    cols: u64,
+    rows: u64,
+    seq: Option<u64>,
+    hash: Option<String>,
+    alternate: bool,
+    /// The last screenshot failed.
+    error: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -1323,10 +1508,14 @@ pub fn json_schema() -> Value {
     s["x-actions"] = json!({
         "send_prompt": "Send the input textarea's text as `prompt` (with streamingBehavior `steer` while streaming); clears it.",
         "abort": "Send `abort`.",
-        "open_session": "Open a session: `session` (and `host`), or the template item's `host`/`id`. Closes the previously open session's connection (the session keeps running).",
+        "open_session": "Open a session: `session` (and `host`), or the template item's `host`/`id`. Closes the previously open session's connection (the session keeps running). Deck sessions get full control; pi_rpc sessions a read-only transcript; processes read-only Log and Screen views.",
         "new_session": "Start `pi --mode rpc` under babysit on `host` (namespace pi-rpc, optional `cwd`), then open it.",
-        "stop_session": "Kill a session (`session`/`host`, the template item, or the open one) with babysit kill.",
-        "send_rpc": "Send `rpc` (interpolated) as a pi RPC command.",
+        "stop_session": "Kill a session (`session`/`host`, the template item, or the open one) with babysit kill. Sessions that are not deck sessions need a second, confirming Stop.",
+        "send_rpc": "Send `rpc` (interpolated) as a pi RPC command. Never sent to read-only sessions.",
+        "set_filter": "Set filter `field` (query, hosts, kinds, running_only, namespace) to `value`; lists are comma-separated, hosts `all` means every host. Persisted.",
+        "toggle_filter": "Flip `running_only`, or add/remove `value` in `kinds` or `hosts`. Persisted.",
+        "reset_filter": "Restore the default filter (deck + pi_rpc, running only).",
+        "set_view": "Switch the open session's view to `value`: transcript, log or screen (log and screen are for process sessions).",
     });
     s["x-path-language"] = json!(
         "`$` (data model) or `item` (template item), then `.key` / `[index]` segments. Conditions: `path` or `!path`. Strings interpolate `{{ path }}`."
@@ -1401,6 +1590,66 @@ mod tests {
         assert_eq!(c.issues.len(), 2);
         assert_eq!(c.issues[0].pointer, "/layout/children/0/type");
         assert_eq!(c.issues[1].pointer, "/layout/children/1/action");
+    }
+
+    #[test]
+    fn filter_controls_and_views() {
+        let ok = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "q", "type": "textarea", "value": "{{ $.filter.query }}",
+             "change": {"name": "set_filter", "field": "query", "value": "{{ $.input.q }}"}},
+            {"id": "h", "type": "select", "options": "$.filter.host_choices", "default": "{{ $.filter.host_choice }}",
+             "change": {"name": "set_filter", "field": "hosts", "value": "{{ $.input.h }}"}},
+            {"id": "k", "type": "pressable", "selected": "$.filter.kind_deck",
+             "action": {"name": "toggle_filter", "field": "kinds", "value": "deck"}},
+            {"id": "r", "type": "button", "label": "x", "action": {"name": "toggle_filter", "field": "running_only"}},
+            {"id": "z", "type": "button", "label": "x", "action": "reset_filter"},
+            {"id": "v", "type": "button", "label": "x", "action": {"name": "set_view", "value": "screen"}},
+            {"id": "l", "type": "virtual_list", "items": "$.log.lines"},
+            {"id": "s", "type": "text", "text": "{{ $.screen.text }}"}
+        ]}}"#;
+        let c = check(ok);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+
+        let bad = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "a", "type": "button", "label": "x", "action": {"name": "set_filter", "value": "x"}},
+            {"id": "b", "type": "button", "label": "x", "action": {"name": "set_filter", "field": "color", "value": "x"}},
+            {"id": "c", "type": "button", "label": "x", "action": {"name": "set_filter", "field": "query"}},
+            {"id": "d", "type": "button", "label": "x", "action": {"name": "toggle_filter", "field": "kinds"}},
+            {"id": "e", "type": "button", "label": "x", "action": {"name": "toggle_filter", "field": "query", "value": "x"}},
+            {"id": "f", "type": "button", "label": "x", "action": {"name": "set_view", "value": "movie"}},
+            {"id": "g", "type": "button", "label": "x", "action": "set_view"},
+            {"id": "h", "type": "button", "label": "x", "action": {"name": "reset_filter", "field": "query"}},
+            {"id": "i", "type": "textarea", "change": {"name": "set_filter", "field": "query", "value": "{{ $.input.nope }}"}},
+            {"id": "j", "type": "textarea", "value": "{{ $.filter"}
+        ]}}"#;
+        let c = check(bad);
+        assert!(!c.ok());
+        let p = pointers(bad);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        for ptr in [
+            "/layout/children/0/action",
+            "/layout/children/1/action/field",
+            "/layout/children/2/action",
+            "/layout/children/3/action",
+            "/layout/children/4/action/field",
+            "/layout/children/5/action/value",
+            "/layout/children/6/action",
+            "/layout/children/7/action/field",
+            "/layout/children/8/change/value",
+            "/layout/children/9/value",
+        ] {
+            assert!(p.contains(&e(ptr)), "{ptr}: {p:?}");
+        }
+        // An unknown action in `change` makes a placeholder.
+        let unknown = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "q", "type": "textarea", "change": "teleport"}
+        ]}}"#;
+        let c = check(unknown);
+        assert!(c.ok());
+        assert!(matches!(
+            c.definition.unwrap().layout.children[0].kind,
+            NodeKind::Unsupported { .. }
+        ));
     }
 
     #[test]

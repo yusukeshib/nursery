@@ -5,13 +5,20 @@
 //! - [`protocol`]: tolerant pi RPC record types and command builders.
 //! - [`sync`]: opening a session without lost or duplicated events.
 //! - [`reducer`]: pure transcript reducer.
-//! - [`sessions`]: the session list across hosts and new-session specs.
+//! - [`tail`]: read-only views of sessions pi-deck does not control.
+//! - [`screen`]: a session's rendered terminal screen.
+//! - [`sessions`]: the session list across hosts, session kinds and
+//!   new-session specs.
+//! - [`filter`]: session list filters and the persisted deck state.
 //! - [`ui`]: UI definition model, validation, bindings, templates, schema.
 
+pub mod filter;
 pub mod framing;
 pub mod protocol;
 pub mod reducer;
+pub mod screen;
 pub mod sessions;
 pub mod sync;
+pub mod tail;
 pub mod transport;
 pub mod ui;

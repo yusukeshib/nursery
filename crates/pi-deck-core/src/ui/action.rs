@@ -24,6 +24,19 @@ pub enum Action {
         cwd: Option<String>,
     },
     StopSession(SessionRef),
+    /// Set filter `field` to `value` (see [`crate::filter::Filter::set`]).
+    SetFilter {
+        field: String,
+        value: String,
+    },
+    /// Toggle filter `field` (or `value` in it).
+    ToggleFilter {
+        field: String,
+        value: Option<String>,
+    },
+    ResetFilter,
+    /// Switch the open session's view (transcript, log, screen).
+    SetView(String),
 }
 
 fn text(template: &Option<String>, scope: Scope<'_>) -> Option<String> {
@@ -81,6 +94,32 @@ pub fn resolve(
                 cwd: call.and_then(|c| text(&c.cwd, scope)),
             })
         }
+        "set_filter" | "toggle_filter" => {
+            let field = call
+                .and_then(|c| text(&c.field, scope))
+                .ok_or_else(|| format!("{}: no `field`", spec.name()))?;
+            // The value is not trimmed: a query may end in a space while
+            // the user types.
+            let value = call
+                .and_then(|c| c.value.as_deref())
+                .map(|t| path::interpolate(t, scope));
+            if spec.name() == "set_filter" {
+                Ok(Action::SetFilter {
+                    field,
+                    value: value.unwrap_or_default(),
+                })
+            } else {
+                Ok(Action::ToggleFilter {
+                    field,
+                    value: value.filter(|v| !v.trim().is_empty()),
+                })
+            }
+        }
+        "reset_filter" => Ok(Action::ResetFilter),
+        "set_view" => call
+            .and_then(|c| text(&c.value, scope))
+            .map(Action::SetView)
+            .ok_or_else(|| "set_view: no `value` (transcript, log, screen)".to_owned()),
         other => Err(format!("unknown action `{other}`")),
     }
 }
@@ -146,6 +185,67 @@ mod tests {
                 cwd: None
             })
         );
+    }
+
+    #[test]
+    fn filter_and_view_actions() {
+        let data = json!({"input": {"q": "abc ", "h": "ts://a"}});
+        let scope = Scope::new(&data);
+        let item = json!({"kind": "x", "k": "deck"});
+        assert_eq!(
+            resolve(
+                &spec(json!({"name": "set_filter", "field": "query", "value": "{{ $.input.q }}"})),
+                scope,
+                None
+            ),
+            Ok(Action::SetFilter {
+                field: "query".into(),
+                value: "abc ".into()
+            })
+        );
+        assert_eq!(
+            resolve(
+                &spec(json!({"name": "toggle_filter", "field": "kinds", "value": "{{ item.k }}"})),
+                scope.with_item(&item),
+                None
+            ),
+            Ok(Action::ToggleFilter {
+                field: "kinds".into(),
+                value: Some("deck".into())
+            })
+        );
+        assert_eq!(
+            resolve(
+                &spec(json!({"name": "toggle_filter", "field": "running_only"})),
+                scope,
+                None
+            ),
+            Ok(Action::ToggleFilter {
+                field: "running_only".into(),
+                value: None
+            })
+        );
+        assert!(
+            resolve(
+                &spec(json!({"name": "set_filter", "value": "x"})),
+                scope,
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(
+            resolve(&spec(json!("reset_filter")), scope, None),
+            Ok(Action::ResetFilter)
+        );
+        assert_eq!(
+            resolve(
+                &spec(json!({"name": "set_view", "value": "screen"})),
+                scope,
+                None
+            ),
+            Ok(Action::SetView("screen".into()))
+        );
+        assert!(resolve(&spec(json!("set_view")), scope, None).is_err());
     }
 
     #[test]

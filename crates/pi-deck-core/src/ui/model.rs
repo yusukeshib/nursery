@@ -154,6 +154,10 @@ pub struct SelectProps {
     pub placeholder: Option<String>,
     #[serde(default)]
     pub grow: bool,
+    /// Action run when the user picks a value (the new value is
+    /// `$.input.<id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<ActionSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -281,6 +285,14 @@ pub struct TextareaProps {
     /// `submit` does not run) while it holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<String>,
+    /// Initial text (`{{ path }}` interpolation), set when the textarea is
+    /// created, e.g. `{{ $.filter.query }}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Action run after every edit by the user (the text is
+    /// `$.input.<id>`), e.g. `set_filter`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<ActionSpec>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -332,7 +344,14 @@ pub const ACTIONS: &[&str] = &[
     "new_session",
     "stop_session",
     "send_rpc",
+    "set_filter",
+    "toggle_filter",
+    "reset_filter",
+    "set_view",
 ];
+
+/// Views of the open session `set_view` accepts.
+pub const VIEWS: &[&str] = &["transcript", "log", "screen"];
 
 /// An action: a name, or an object with arguments.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -340,14 +359,14 @@ pub const ACTIONS: &[&str] = &[
 pub enum ActionSpec {
     /// Just the action name.
     Name(String),
-    Full(ActionCall),
+    Full(Box<ActionCall>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ActionCall {
     /// One of: send_prompt, abort, open_session, new_session, stop_session,
-    /// send_rpc.
+    /// send_rpc, set_filter, toggle_filter, reset_filter, set_view.
     pub name: String,
     /// `send_prompt`: id of the textarea whose text is sent (and cleared).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,6 +390,16 @@ pub struct ActionCall {
     /// interpolation; empty means the host's default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// `set_filter` / `toggle_filter`: the filter field (query, hosts,
+    /// kinds, running_only, namespace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// `set_filter`: the new value (`{{ path }}` interpolation; lists are
+    /// comma-separated, `hosts` takes `all` for every host);
+    /// `toggle_filter`: the kind or host to add or remove; `set_view`:
+    /// transcript, log or screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
 }
 
 impl ActionSpec {
@@ -395,7 +424,7 @@ impl ActionSpec {
     pub fn call(&self) -> Option<&ActionCall> {
         match self {
             ActionSpec::Name(_) => None,
-            ActionSpec::Full(c) => Some(c),
+            ActionSpec::Full(c) => Some(c.as_ref()),
         }
     }
 }

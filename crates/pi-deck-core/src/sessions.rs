@@ -1,14 +1,96 @@
-//! The session list across hosts and new-session specs (plan decisions 7, 8).
+//! The session list across hosts, session kinds and new-session specs.
 //!
-//! Pure: the app polls [`crate::transport::Transport::list`] and turns the
-//! rows into the `$.sessions` data model with [`session_rows`].
+//! Pure: the app polls [`crate::transport::Transport::list`] (every session
+//! of every host), filters it ([`crate::filter`]) and turns the rows into the
+//! `$.sessions` data model with [`session_rows`].
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::reducer::one_line;
 use crate::transport::{RunSpec, SessionInfo, SessionRef};
 
-/// babysit namespace of pi RPC sessions.
+/// babysit namespace of the pi RPC sessions pi-deck starts (and controls).
 pub const NAMESPACE: &str = "pi-rpc";
+
+/// What a session is, from its list row. Decides how pi-deck opens it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    /// Namespace `pi-rpc`: started by pi-deck; full control.
+    Deck,
+    /// Another `pi --mode rpc` (e.g. a pi-babysit subagent under
+    /// `pi/<parent>`): read-only transcript.
+    PiRpc,
+    /// Anything else: read-only Log and Screen views.
+    Process,
+}
+
+impl SessionKind {
+    pub const ALL: [SessionKind; 3] = [SessionKind::Deck, SessionKind::PiRpc, SessionKind::Process];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionKind::Deck => "deck",
+            SessionKind::PiRpc => "pi_rpc",
+            SessionKind::Process => "process",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// pi-deck never writes to sessions of this kind.
+    pub fn is_read_only(self) -> bool {
+        self != SessionKind::Deck
+    }
+}
+
+/// Whether a command line runs `pi --mode rpc`: an argument whose base name
+/// is `pi`, followed later by `--mode rpc` (two arguments) or `--mode=rpc`.
+///
+/// Arguments are not split further, so a shell script that merely mentions
+/// `pi --mode rpc` inside one `-c` string (e.g. a `babysit run` call) is not
+/// a pi RPC session. pi-babysit wraps pi as
+/// `sh -c 'stty …; exec "$0" "$@"' pi --mode rpc …`, so pi is its own
+/// argument there.
+pub fn is_pi_rpc_command(cmd: &[String]) -> bool {
+    let Some(pi) = cmd.iter().position(|a| a.rsplit('/').next() == Some("pi")) else {
+        return false;
+    };
+    let rest = &cmd[pi + 1..];
+    rest.iter().any(|a| a == "--mode=rpc")
+        || rest.windows(2).any(|w| w[0] == "--mode" && w[1] == "rpc")
+}
+
+/// The kind of a list row.
+pub fn classify(s: &SessionInfo) -> SessionKind {
+    if s.namespace.as_deref() == Some(NAMESPACE) {
+        SessionKind::Deck
+    } else if is_pi_rpc_command(&s.cmd) {
+        SessionKind::PiRpc
+    } else {
+        SessionKind::Process
+    }
+}
+
+/// The command line as one string. An exec wrapper
+/// (`sh -c '…"$@"' prog args…`) is shown as `prog args…`.
+pub fn command_text(cmd: &[String]) -> String {
+    let shown = match cmd {
+        [sh, c, script, rest @ ..]
+            if !rest.is_empty()
+                && c == "-c"
+                && matches!(sh.rsplit('/').next(), Some("sh" | "bash" | "zsh"))
+                && script.contains("\"$@\"") =>
+        {
+            rest
+        }
+        all => all,
+    };
+    shown.join(" ")
+}
 
 /// How often the app polls the session list.
 pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -43,10 +125,15 @@ pub fn short_time(rfc3339: &str) -> String {
 /// The `$.sessions` rows, newest first. `selected` marks the open session.
 ///
 /// Each row: `key` (`host/id`), `kind` (`session`, for template matching),
-/// `host`, `id`, `cwd`, `state`, `running`, `exit_code`, `started_at`,
-/// `started` (short form), `selected` and `raw` (the babysit row).
-pub fn session_rows(list: &[SessionInfo], selected: Option<&SessionRef>) -> Vec<Value> {
-    let mut rows: Vec<&SessionInfo> = list.iter().collect();
+/// `session_kind` (`deck`, `pi_rpc`, `process`) with one flag per kind,
+/// `read_only`, `host`, `id`, `namespace`, `command` (one line), `cwd`,
+/// `state`, `running`, `exit_code`, `started_at`, `started` (short form),
+/// `selected` and `raw` (the babysit row).
+pub fn session_rows<'a>(
+    list: impl IntoIterator<Item = &'a SessionInfo>,
+    selected: Option<&SessionRef>,
+) -> Vec<Value> {
+    let mut rows: Vec<&SessionInfo> = list.into_iter().collect();
     // RFC 3339 UTC timestamps sort as strings; rows without one go last.
     rows.sort_by(|a, b| {
         b.started_at
@@ -57,11 +144,19 @@ pub fn session_rows(list: &[SessionInfo], selected: Option<&SessionRef>) -> Vec<
     rows.into_iter()
         .map(|s| {
             let is_selected = selected.is_some_and(|r| r.host == s.host && r.id == s.id);
+            let kind = classify(s);
             json!({
                 "key": format!("{}/{}", s.host, s.id),
                 "kind": "session",
+                "session_kind": kind.as_str(),
+                "deck": kind == SessionKind::Deck,
+                "pi_rpc": kind == SessionKind::PiRpc,
+                "process": kind == SessionKind::Process,
+                "read_only": kind.is_read_only(),
                 "host": s.host,
                 "id": s.id,
+                "namespace": s.namespace,
+                "command": one_line(&command_text(&s.cmd), 120),
                 "cwd": s.cwd,
                 "state": s.state,
                 "running": s.is_running(),
@@ -105,6 +200,116 @@ mod tests {
         assert_eq!(rows[1]["raw"]["alive"], false);
         assert_eq!(rows[2]["started"], Value::Null);
         assert_eq!(rows[2]["cwd"], Value::Null);
+    }
+
+    fn cmd(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn info(namespace: Option<&str>, args: &[&str]) -> SessionInfo {
+        SessionInfo::from_value(json!({"id": "x", "namespace": namespace, "cmd": args})).unwrap()
+    }
+
+    #[test]
+    fn classifies_deck_subagent_and_process_rows() {
+        let wrap = "stty -icanon -echo 2>/dev/null; exec \"$0\" \"$@\"";
+        // Deck: the namespace decides, whatever the command.
+        assert_eq!(
+            classify(&info(Some("pi-rpc"), &["pi", "--mode", "rpc"])),
+            SessionKind::Deck
+        );
+        assert_eq!(
+            classify(&info(Some("pi-rpc"), &["sleep", "1"])),
+            SessionKind::Deck
+        );
+        // pi-babysit subagent shape.
+        let sub = [
+            "sh",
+            "-c",
+            wrap,
+            "pi",
+            "--mode",
+            "rpc",
+            "--model",
+            "m",
+            "--append-system-prompt",
+            "x",
+        ];
+        assert_eq!(
+            classify(&info(Some("pi/01a2-parent"), &sub)),
+            SessionKind::PiRpc
+        );
+        assert_eq!(
+            command_text(&cmd(&sub)),
+            "pi --mode rpc --model m --append-system-prompt x"
+        );
+        // Other spellings of pi in RPC mode.
+        for args in [
+            &["pi", "--mode", "rpc"][..],
+            &["pi", "--mode", "rpc", "--no-session"],
+            &["/usr/local/bin/pi", "--model", "m", "--mode", "rpc"],
+            &["pi", "--mode=rpc"],
+        ] {
+            assert!(is_pi_rpc_command(&cmd(args)), "{args:?}");
+            assert_eq!(classify(&info(None, args)), SessionKind::PiRpc, "{args:?}");
+        }
+        // Plain processes, including scripts that only mention pi --mode rpc.
+        for args in [
+            &["sleep", "600"][..],
+            &["/bin/zsh", "-c", "babysit run -d -- pi --mode rpc"],
+            &["pi", "--mode", "json"],
+            &["pi"],
+            &["pip", "--mode", "rpc"],
+            &["--mode", "rpc", "pi"],
+            &[],
+        ] {
+            assert!(!is_pi_rpc_command(&cmd(args)), "{args:?}");
+            assert_eq!(
+                classify(&info(Some("pi/p"), args)),
+                SessionKind::Process,
+                "{args:?}"
+            );
+        }
+        // A plain shell -c is shown in full.
+        assert_eq!(
+            command_text(&cmd(&["/bin/zsh", "-c", "make test"])),
+            "/bin/zsh -c make test"
+        );
+        assert_eq!(SessionKind::parse("pi_rpc"), Some(SessionKind::PiRpc));
+        assert_eq!(SessionKind::parse("other"), None);
+        assert!(!SessionKind::Deck.is_read_only());
+        assert!(SessionKind::PiRpc.is_read_only() && SessionKind::Process.is_read_only());
+    }
+
+    /// Recorded `babysit list --all-hosts --json` (0.20.0), trimmed; commands
+    /// of other sessions replaced with neutral ones.
+    const ALL_KINDS: &[u8] = include_bytes!("../tests/fixtures/babysit-list-all-kinds.json");
+
+    #[test]
+    fn recorded_list_has_every_kind() {
+        let list = parse_list(ALL_KINDS).unwrap();
+        let rows = session_rows(&list, None);
+        let kind_of =
+            |id: &str| rows.iter().find(|r| r["id"] == id).unwrap()["session_kind"].clone();
+        assert_eq!(kind_of("d632eb0a"), "deck");
+        assert_eq!(kind_of("worker-2-f477e8"), "pi_rpc");
+        assert_eq!(kind_of("12b9-5a135d"), "process");
+        let sub = rows.iter().find(|r| r["id"] == "worker-2-f477e8").unwrap();
+        assert_eq!(sub["read_only"], true);
+        assert_eq!(sub["pi_rpc"], true);
+        assert!(sub["namespace"].as_str().unwrap().starts_with("pi/"));
+        assert!(
+            sub["command"]
+                .as_str()
+                .unwrap()
+                .starts_with("pi --mode rpc")
+        );
+        for k in SessionKind::ALL {
+            assert!(
+                rows.iter().any(|r| r["session_kind"] == k.as_str()),
+                "{k:?}"
+            );
+        }
     }
 
     #[test]
