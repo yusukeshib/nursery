@@ -1,0 +1,205 @@
+[
+  {
+    "alive": false,
+    "cmd": [
+      "pi",
+      "--mode",
+      "rpc"
+    ],
+    "exit_code": 129,
+    "host": "ts://yusuke-t4-3",
+    "id": "d632eb0a",
+    "last_change": "2026-12-10T20:58:00.622688215Z",
+    "namespace": "pi-rpc",
+    "note": null,
+    "started_at": "2026-12-10T20:55:29.716516669Z",
+    "state": "killed"
+  },
+  {
+    "alive": false,
+    "cmd": [
+      "pi",
+      "--mode",
+      "rpc"
+    ],
+    "exit_code": 129,
+    "host": "ts://yusuke-t4-3",
+    "id": "71f486cc",
+    "last_change": "2026-12-10T20:45:58.561382892Z",
+    "namespace": "pi-rpc",
+    "note": null,
+    "started_at": "2026-12-10T20:43:05.228419909Z",
+    "state": "killed"
+  },
+  {
+    "alive": true,
+    "cmd": [
+      "sh",
+      "-c",
+      "stty -icanon -echo 2>/dev/null; exec \"$0\" \"$@\"",
+      "pi",
+      "--mode",
+      "rpc",
+      "--model",
+      "anthropic/claude-opus-5-5",
+      "--append-system-prompt",
+      "<worker instructions>"
+    ],
+    "exit_code": null,
+    "host": "local",
+    "id": "worker-1-1b1802",
+    "last_change": "2026-12-10T21:05:46.308004Z",
+    "namespace": "pi/01a25df2-5b6e-70c4-80d5-806e9f2401f4",
+    "note": null,
+    "started_at": "2026-12-10T21:05:46.305151Z",
+    "state": "running"
+  },
+  {
+    "alive": true,
+    "cmd": [
+      "sh",
+      "-c",
+      "stty -icanon -echo 2>/dev/null; exec \"$0\" \"$@\"",
+      "pi",
+      "--mode",
+      "rpc",
+      "--model",
+      "anthropic/claude-opus-5-5",
+      "--append-system-prompt",
+      "<worker instructions>"
+    ],
+    "exit_code": null,
+    "host": "ts://yusuke-t4",
+    "id": "worker-2-f477e8",
+    "last_change": "2026-12-10T19:50:34.227161914Z",
+    "namespace": "pi/01a26050-3bf0-7333-b2bc-17f3a1cc6182",
+    "note": null,
+    "started_at": "2026-12-10T19:50:34.220758110Z",
+    "state": "running"
+  },
+  {
+    "alive": true,
+    "cmd": [
+      "sh",
+      "-c",
+      "stty -icanon -echo 2>/dev/null; exec \"$0\" \"$@\"",
+      "pi",
+      "--mode",
+      "rpc",
+      "--model",
+      "anthropic/claude-opus-5-5",
+      "--append-system-prompt",
+      "<worker instructions>"
+    ],
+    "exit_code": null,
+    "host": "ts://yusuke-t4",
+    "id": "worker-3-8085fc",
+    "last_change": "2026-12-10T19:50:09.025703930Z",
+    "namespace": "pi/01a26050-3bf0-7333-b2bc-17f3a1cc6182",
+    "note": null,
+    "started_at": "2026-12-10T19:50:09.022683006Z",
+    "state": "running"
+  },
+  {
+    "alive": false,
+    "cmd": [
+      "sh",
+      "-c",
+      "stty -icanon -echo 2>/dev/null; exec \"$0\" \"$@\"",
+      "pi",
+      "--mode",
+      "rpc",
+      "--model",
+      "anthropic/claude-opus-5-5",
+      "--append-system-prompt",
+      "<worker instructions>"
+    ],
+    "exit_code": null,
+    "host": "ts://yusuke-t4",
+    "id": "worker-4-d613aa",
+    "last_change": "2026-12-10T21:03:16.111122837Z",
+    "namespace": "pi/01a26050-3bf0-7333-b2bc-17f3a1cc6182",
+    "note": null,
+    "started_at": "2026-12-10T16:20:49.105114029Z",
+    "state": "killed"
+  },
+  {
+    "alive": true,
+    "cmd": [
+      "/bin/zsh",
+      "-c",
+      "babysit run -d --no-tty --namespace pi-rpc --json -- pi --mode rpc"
+    ],
+    "exit_code": null,
+    "host": "local",
+    "id": "12b9-5a135d",
+    "last_change": "2026-12-10T21:08:33.502322Z",
+    "namespace": "pi/01a261c6-c60f-77a3-975f-7f0a6e736a1b",
+    "note": null,
+    "started_at": "2026-12-10T21:08:33.500061Z",
+    "state": "running"
+  },
+  {
+    "alive": false,
+    "cmd": [
+      "sleep",
+      "600"
+    ],
+    "exit_code": 0,
+    "host": "local",
+    "id": "watch-all4-d685cb",
+    "last_change": "2026-12-10T21:08:30.285199Z",
+    "namespace": "pi/01a26142-2869-7325-9daf-366eaefde351",
+    "note": null,
+    "started_at": "2026-12-10T21:08:25.294710Z",
+    "state": "exited"
+  },
+  {
+    "alive": false,
+    "cmd": [
+      "/bin/zsh",
+      "-c",
+      "cargo build --release"
+    ],
+    "exit_code": 0,
+    "host": "local",
+    "id": "d1fd-7701ee",
+    "last_change": "2026-12-10T21:08:22.035047Z",
+    "namespace": "pi/01a26142-2869-7325-9daf-366eaefde351",
+    "note": null,
+    "started_at": "2026-12-10T21:07:41.820506Z",
+    "state": "exited"
+  },
+  {
+    "alive": false,
+    "cmd": [
+      "python3",
+      "-m",
+      "http.server"
+    ],
+    "exit_code": 0,
+    "host": "ts://yusuke-t4",
+    "id": "8827-7f3e05",
+    "last_change": "2026-12-10T21:05:54.125712580Z",
+    "namespace": "pi/01a26181-ef54-74be-a761-264ceb02aae8",
+    "note": null,
+    "started_at": "2026-12-10T21:05:54.095759051Z",
+    "state": "exited"
+  },
+  {
+    "alive": false,
+    "cmd": [
+      "/bin/zsh",
+      "-c",
+      "make test"
+    ],
+    "exit_code": 0,
+    "host": "ts://yusuke-t4",
+    "id": "df18-0ad15a",
+    "last_change": "2026-12-10T21:05:43.199481069Z",
+    "namespace": "pi/01a26181-ef54-74be-a761-264ceb02aae8",
+    "note": null,
+    "started_at": "2026-12-10T21:05:39.202963045Z",
+    "state": "exited"
+  }
+]
