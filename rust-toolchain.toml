@@ -1,0 +1,5 @@
+[toolchain]
+# Matches zed-industries/gpui; gpui-macros 0.3.0 needs Rust >= 1.100.
+channel = "1.100.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
