@@ -2,10 +2,19 @@
 //! model the definition binds to.
 //!
 //! One session driver at a time: opening a session drops the previous
-//! driver (its command channel and task), which ends `run_session` and kills
-//! its attach process. The session itself keeps running.
+//! driver (its command channel and task), which ends `run_session` (or
+//! `run_tail`) and kills its attach (or log) process. The session itself
+//! keeps running.
+//!
+//! How a session opens depends on its kind, taken from its list row:
+//! - `deck` (namespace `pi-rpc`): attach, sync and full control;
+//! - `pi_rpc` (another `pi --mode rpc`): read-only transcript from
+//!   `babysit log`; the driver has no command channel at all;
+//! - `process` (anything else, and sessions not in the list): read-only Log
+//!   view, and a Screen view refreshed from `babysit screenshot` while shown.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,10 +26,13 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::*;
+use pi_deck_core::filter::{DeckState, Filter};
 use pi_deck_core::protocol::{StreamingBehavior, command};
 use pi_deck_core::reducer::{NoticeLevel, Transcript};
-use pi_deck_core::sessions::{self, NAMESPACE, POLL_INTERVAL};
+use pi_deck_core::screen::Screen;
+use pi_deck_core::sessions::{self, POLL_INTERVAL, SessionKind, classify};
 use pi_deck_core::sync::{ConnState, Update, exit_text, run_session};
+use pi_deck_core::tail::{LogBuffer, TailMode, run_tail};
 use pi_deck_core::transport::{
     SessionInfo, SessionRef, SessionState, SharedTransport, Transport as _,
 };
@@ -34,20 +46,43 @@ use crate::interpret::{Env, render_node};
 /// State of a `select` node: its options are strings.
 pub type OptionSelect = SelectState<Vec<String>>;
 
+/// How often the Screen view takes a screenshot.
+const SCREEN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The open session's view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Transcript,
+    Log,
+    Screen,
+}
+
+impl View {
+    fn as_str(self) -> &'static str {
+        match self {
+            View::Transcript => "transcript",
+            View::Log => "log",
+            View::Screen => "screen",
+        }
+    }
+}
+
 /// The open session's connection, shown through `$.session`.
 #[derive(Debug, Clone)]
 pub struct Connection {
     pub host: String,
     pub id: String,
+    pub kind: SessionKind,
     pub state: ConnState,
     pub offset: u64,
 }
 
 impl Connection {
-    pub fn new(session: &SessionRef) -> Self {
+    pub fn new(session: &SessionRef, kind: SessionKind) -> Self {
         Self {
             host: session.host.clone(),
             id: session.id.clone(),
+            kind,
             state: ConnState::Connecting,
             offset: 0,
         }
@@ -55,12 +90,12 @@ impl Connection {
     fn session_ref(&self) -> SessionRef {
         SessionRef::new(self.host.clone(), self.id.clone())
     }
-    /// Synced and attached: commands go out now.
+    /// Synced and attached (deck) or reading (read-only kinds).
     pub fn is_live(&self) -> bool {
         self.state == ConnState::Live
     }
     /// `$.session` for bindings.
-    fn to_value(&self, streaming: bool) -> Value {
+    fn to_value(&self, streaming: bool, view: View, stop_pending: bool) -> Value {
         let (status, text) = match &self.state {
             ConnState::Connecting => ("connecting", "connecting…".to_owned()),
             ConnState::Live => ("live", "live".to_owned()),
@@ -81,14 +116,26 @@ impl Connection {
             _ => (None, None),
         };
         let live = self.is_live();
+        let writable = !self.kind.is_read_only();
         json!({
             "open": true,
             "running": status != "exited",
-            "connected": live,
+            "connected": live && writable,
+            "live": live,
             "connecting": status == "connecting",
             "reconnecting": status == "reconnecting",
             "exited": status == "exited",
-            "can_abort": live && streaming,
+            "can_abort": live && writable && streaming,
+            "kind": self.kind.as_str(),
+            "writable": writable,
+            "read_only": !writable,
+            "is_process": self.kind == SessionKind::Process,
+            "view": view.as_str(),
+            "view_transcript": view == View::Transcript,
+            "view_log": view == View::Log,
+            "view_screen": view == View::Screen,
+            "stop_pending": stop_pending,
+            "stop_label": stop_label(stop_pending),
             "host": self.host,
             "id": self.id,
             "status": status,
@@ -108,16 +155,27 @@ impl Connection {
     }
 }
 
+fn stop_label(pending: bool) -> &'static str {
+    if pending {
+        "Click again to stop"
+    } else {
+        "Stop session"
+    }
+}
+
 /// The running driver of the open session.
 struct Driver {
     session: SessionRef,
-    commands: UnboundedSender<Value>,
+    /// `None` for read-only kinds: nothing can be written to them.
+    commands: Option<UnboundedSender<Value>>,
     /// Set when `run_session` has returned (session exited, or an error).
     done: Arc<AtomicBool>,
     /// `run_session` on the background executor.
     run: Task<()>,
     /// Applies the driver's updates to the view.
     pump: Task<()>,
+    /// Screenshot poller while a process's Screen view is shown.
+    screen: Option<Task<()>>,
 }
 
 pub struct DeckView {
@@ -149,22 +207,57 @@ pub struct DeckView {
     focus_pending: bool,
     title: String,
     pollers: Vec<Task<()>>,
+    /// Session list filter, persisted to `state_path`.
+    filter: Filter,
+    /// `~/.config/pi-deck/state.json`; `None`: not persisted.
+    state_path: Option<PathBuf>,
+    /// A Stop of a read-only session waiting for its confirming click.
+    pending_stop: Option<SessionRef>,
+    /// A session to open once the first list tells its kind.
+    pending_open: Option<SessionRef>,
+    view: View,
+    log: LogBuffer,
+    screen: Option<Screen>,
+    screen_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
 struct ListEntry {
     state: ListState,
+    follow_tail: bool,
     items: Rc<Vec<Value>>,
 }
 
 impl DeckView {
-    /// A deck window. With a transport it polls the session list.
+    /// A deck window. With a transport it polls the session list. The
+    /// filter is loaded from and saved to `state_path`.
     pub fn new(
         definition: Definition,
         transport: Option<SharedTransport>,
+        state_path: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (state, state_error) = match &state_path {
+            None => (DeckState::default(), None),
+            Some(p) => match std::fs::read_to_string(p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (DeckState::default(), None),
+                Err(e) => (
+                    DeckState::default(),
+                    Some(format!("cannot read {}: {e}", p.display())),
+                ),
+                Ok(text) => match DeckState::parse(&text) {
+                    Ok(s) => (s, None),
+                    Err(e) => (
+                        DeckState::default(),
+                        Some(format!(
+                            "{} is invalid ({e}); default filter in use",
+                            p.display()
+                        )),
+                    ),
+                },
+            },
+        };
         let mut view = Self {
             definition: Rc::new(definition),
             ui_errors: Vec::new(),
@@ -189,8 +282,21 @@ impl DeckView {
             focus_pending: true,
             title: String::new(),
             pollers: Vec::new(),
+            filter: state.filter,
+            state_path,
+            pending_stop: None,
+            pending_open: None,
+            view: View::Transcript,
+            log: LogBuffer::default(),
+            screen: None,
+            screen_error: None,
             _subscriptions: Vec::new(),
         };
+        if let Some(e) = state_error {
+            view.set_notice("error", e);
+        }
+        // Data first: textareas take their initial `value` from it.
+        view.refresh_data();
         view.sync_widgets(window, cx);
         view.refresh_data();
         if let Some(t) = transport {
@@ -270,9 +376,7 @@ impl DeckView {
         let list = cx.spawn(async move |this, cx| {
             loop {
                 let t = transport.clone();
-                let r = cx
-                    .background_spawn(async move { t.list(NAMESPACE).await })
-                    .await;
+                let r = cx.background_spawn(async move { t.list().await }).await;
                 if this.update(cx, |v, cx| v.set_sessions(r, cx)).is_err() {
                     return;
                 }
@@ -310,7 +414,20 @@ impl DeckView {
             Err(e) => self.list_error = Some(format!("session list failed: {e:#}")),
         }
         self.list_loaded = true;
+        if let Some(s) = self.pending_open.take() {
+            self.open_session(s, cx);
+        }
         self.finish(cx);
+    }
+
+    /// Opens `session` with its kind from the session list, waiting for the
+    /// first list if it has not arrived yet (`--session` at startup).
+    pub fn open_when_listed(&mut self, session: SessionRef, cx: &mut Context<Self>) {
+        if self.list_loaded || self.transport.is_none() {
+            self.open_session(session, cx);
+        } else {
+            self.pending_open = Some(session);
+        }
     }
 
     fn set_hosts(&mut self, result: anyhow::Result<Vec<String>>, cx: &mut Context<Self>) {
@@ -333,9 +450,37 @@ impl DeckView {
 
     // -- The open session ---------------------------------------------------
 
-    /// Opens `session`, replacing the open one. Opening the open session
-    /// again only reconnects when its driver has stopped.
+    /// The kind of `session` from its list row. Sessions not in the list are
+    /// treated as processes (read-only), so pi-deck never writes to a
+    /// session it cannot classify.
+    fn kind_of(&self, session: &SessionRef) -> SessionKind {
+        self.sessions
+            .iter()
+            .find(|s| s.host == session.host && s.id == session.id)
+            .map(classify)
+            .or_else(|| {
+                self.connection
+                    .as_ref()
+                    .filter(|c| c.host == session.host && c.id == session.id)
+                    .map(|c| c.kind)
+            })
+            .unwrap_or(SessionKind::Process)
+    }
+
+    /// Opens `session` with the kind of its list row (see [`Self::kind_of`]).
     pub fn open_session(&mut self, session: SessionRef, cx: &mut Context<Self>) {
+        let kind = self.kind_of(&session);
+        self.open_session_as(session, kind, cx);
+    }
+
+    /// Opens `session` as `kind`, replacing the open one. Opening the open
+    /// session again only reconnects when its driver has stopped.
+    pub fn open_session_as(
+        &mut self,
+        session: SessionRef,
+        kind: SessionKind,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .driver
             .as_ref()
@@ -349,21 +494,47 @@ impl DeckView {
             return self.finish(cx);
         };
         self.transcript = Transcript::new();
+        self.log = LogBuffer::default();
+        self.screen = None;
+        self.screen_error = None;
+        self.view = match kind {
+            SessionKind::Process => View::Log,
+            _ => View::Transcript,
+        };
         self.expanded = Rc::new(HashMap::new());
-        self.connection = Some(Connection::new(&session));
-        let (cmd_tx, cmd_rx) = mpsc::unbounded();
+        self.connection = Some(Connection::new(&session, kind));
         let (up_tx, mut up_rx) = mpsc::unbounded();
         let target = session.clone();
         let done = Arc::new(AtomicBool::new(false));
         let done_flag = done.clone();
-        // The driver is runtime-agnostic (async-process / async-io): it runs
-        // on GPUI's background executor, no tokio.
-        let run = cx.background_spawn(async move {
-            if let Err(e) = run_session(&transport, target, cmd_rx, up_tx).await {
-                eprintln!("pi-deck: session driver: {e:#}");
+        // The drivers are runtime-agnostic (async-process / async-io): they
+        // run on GPUI's background executor, no tokio.
+        let (commands, run) = match kind {
+            SessionKind::Deck => {
+                let (cmd_tx, cmd_rx) = mpsc::unbounded();
+                let run = cx.background_spawn(async move {
+                    if let Err(e) = run_session(&transport, target, cmd_rx, up_tx).await {
+                        eprintln!("pi-deck: session driver: {e:#}");
+                    }
+                    done_flag.store(true, Ordering::SeqCst);
+                });
+                (Some(cmd_tx), run)
             }
-            done_flag.store(true, Ordering::SeqCst);
-        });
+            SessionKind::PiRpc | SessionKind::Process => {
+                let mode = if kind == SessionKind::PiRpc {
+                    TailMode::Transcript
+                } else {
+                    TailMode::Log
+                };
+                let run = cx.background_spawn(async move {
+                    if let Err(e) = run_tail(&transport, target, mode, up_tx).await {
+                        eprintln!("pi-deck: read-only driver: {e:#}");
+                    }
+                    done_flag.store(true, Ordering::SeqCst);
+                });
+                (None, run)
+            }
+        };
         let pump = cx.spawn(async move |this, cx| {
             while let Some(u) = up_rx.next().await {
                 // Apply everything available as one batch.
@@ -378,10 +549,11 @@ impl DeckView {
         });
         self.driver = Some(Driver {
             session,
-            commands: cmd_tx,
+            commands,
             done,
             run,
             pump,
+            screen: None,
         });
         self.focus_pending = true;
         self.finish(cx);
@@ -393,9 +565,11 @@ impl DeckView {
             commands,
             run,
             pump,
+            screen,
             ..
         }) = self.driver.take()
         {
+            drop(screen);
             // Closing the command channel makes `run_session` return; dropping
             // its task also cancels it while it waits elsewhere (status,
             // reconnect delay). Either way the attachment is dropped, which
@@ -414,9 +588,10 @@ impl DeckView {
         };
         for u in &updates {
             match u {
-                Update::Reset { .. } => conn.state = ConnState::Live,
+                Update::Reset { .. } | Update::Tail { .. } => conn.state = ConnState::Live,
                 Update::State(s) => conn.state = s.clone(),
                 Update::Offset(o) => conn.offset = *o,
+                Update::LogLine(text) => self.log.push(text.clone()),
                 _ => {}
             }
             u.apply_to(&mut self.transcript);
@@ -434,12 +609,22 @@ impl DeckView {
     /// reconnects, commands wait and go out once attached again. An
     /// `extension_ui_response` marks its dialog as answered.
     fn send(&mut self, cmd: Value) -> bool {
-        let sent = match &self.driver {
-            Some(d) => d.commands.unbounded_send(cmd.clone()).is_ok(),
-            None => false,
+        let ty = cmd.get("type").and_then(Value::as_str).unwrap_or("command");
+        let commands = match &self.driver {
+            Some(d) => match &d.commands {
+                Some(c) => Some(c),
+                None => {
+                    self.transcript.push_notice(
+                        NoticeLevel::Warning,
+                        format!("read-only session: {ty} not sent"),
+                    );
+                    return false;
+                }
+            },
+            None => None,
         };
+        let sent = commands.is_some_and(|c| c.unbounded_send(cmd.clone()).is_ok());
         if !sent {
-            let ty = cmd.get("type").and_then(Value::as_str).unwrap_or("command");
             self.transcript.push_notice(
                 NoticeLevel::Warning,
                 format!("not connected: {ty} not sent"),
@@ -519,7 +704,12 @@ impl DeckView {
             scope = scope.with_item(item);
         }
         let current = self.connection.as_ref().map(Connection::session_ref);
-        match action::resolve(spec, scope, current.as_ref()) {
+        let resolved = action::resolve(spec, scope, current.as_ref());
+        // Any other action cancels a Stop waiting for confirmation.
+        if !matches!(resolved, Ok(Action::StopSession(_))) && self.pending_stop.take().is_some() {
+            self.notice = None;
+        }
+        match resolved {
             Err(e) => self.set_notice("error", e),
             Ok(Action::SendPrompt { input }) => {
                 self.send_prompt(input.as_deref().or(default_input), window, cx)
@@ -533,8 +723,144 @@ impl DeckView {
             Ok(Action::OpenSession(s)) => self.open_session(s, cx),
             Ok(Action::NewSession { host, cwd }) => self.new_session(host, cwd, cx),
             Ok(Action::StopSession(s)) => self.stop_session(s, cx),
+            Ok(Action::SetFilter { field, value }) => {
+                self.change_filter(|f| f.set(&field, &value));
+            }
+            Ok(Action::ToggleFilter { field, value }) => {
+                self.change_filter(|f| f.toggle(&field, value.as_deref()));
+            }
+            Ok(Action::ResetFilter) => {
+                self.change_filter(|f| {
+                    *f = Filter::default();
+                    Ok(())
+                });
+                // Controls that show the filter take its values again.
+                self.refresh_data();
+                self.reapply_widget_values(window, cx);
+            }
+            Ok(Action::SetView(v)) => self.set_view(&v, cx),
         }
         self.finish(cx);
+    }
+
+    /// Changes the filter and saves it when it changed.
+    fn change_filter(&mut self, f: impl FnOnce(&mut Filter) -> Result<(), String>) {
+        let mut next = self.filter.clone();
+        if let Err(e) = f(&mut next) {
+            return self.set_notice("error", e);
+        }
+        if next == self.filter {
+            return;
+        }
+        self.filter = next;
+        self.save_state();
+    }
+
+    fn save_state(&mut self) {
+        let Some(path) = &self.state_path else {
+            return;
+        };
+        let state = DeckState {
+            filter: self.filter.clone(),
+        };
+        let result = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(path, state.to_json()));
+        if let Err(e) = result {
+            let text = format!("cannot save {}: {e}", path.display());
+            self.set_notice("error", text);
+        }
+    }
+
+    /// Sets textareas with a `value` and selects with a `default` to those
+    /// (after the data they bind to changed, e.g. a filter reset).
+    fn reapply_widget_values(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (mut textareas, mut selects) = (Vec::new(), Vec::new());
+        collect(
+            &self.definition.layout,
+            &mut textareas,
+            &mut selects,
+            &mut Vec::new(),
+        );
+        let scope = Scope::new(&self.data);
+        for (id, props) in textareas {
+            if let (Some(v), Some(state)) = (&props.value, self.inputs.get(&id)) {
+                let text = path::interpolate(v, scope);
+                state.update(cx, |s, cx| s.set_value(text, window, cx));
+            }
+        }
+        for (id, props) in selects {
+            if let (Some(d), Some(state)) = (&props.default, self.selects.get(&id)) {
+                let value = path::interpolate(d, scope);
+                state.update(cx, |s, cx| s.set_selected_value(&value, window, cx));
+            }
+        }
+    }
+
+    /// Switches the open session's view. Log and Screen exist for processes
+    /// only; the Screen view polls screenshots while shown.
+    fn set_view(&mut self, view: &str, cx: &mut Context<Self>) {
+        let Some(conn) = &self.connection else {
+            return self.set_notice("error", "set_view: no session is open");
+        };
+        let is_process = conn.kind == SessionKind::Process;
+        let view = match (view, is_process) {
+            ("transcript", false) => View::Transcript,
+            ("log", true) => View::Log,
+            ("screen", true) => View::Screen,
+            (v, _) => {
+                let kind = conn.kind.as_str();
+                return self.set_notice(
+                    "error",
+                    format!("set_view: no `{v}` view for {kind} sessions"),
+                );
+            }
+        };
+        self.view = view;
+        let poll = view == View::Screen;
+        let Some(driver) = self.driver.as_mut() else {
+            return;
+        };
+        if !poll {
+            driver.screen = None;
+            return;
+        }
+        if driver.screen.is_some() {
+            return;
+        }
+        let Some(transport) = self.transport.clone() else {
+            return;
+        };
+        let session = driver.session.clone();
+        driver.screen = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let (t, s) = (transport.clone(), session.clone());
+                let r = cx
+                    .background_spawn(async move { t.screenshot(&s).await })
+                    .await;
+                let failed = r.is_err();
+                let alive = this.update(cx, |v, cx| {
+                    match r {
+                        Ok(screen) => {
+                            v.screen = Some(screen);
+                            v.screen_error = None;
+                        }
+                        Err(e) => v.screen_error = Some(format!("screenshot failed: {e:#}")),
+                    }
+                    v.finish(cx);
+                });
+                if alive.is_err() {
+                    return;
+                }
+                let delay = if failed {
+                    SCREEN_INTERVAL * 3
+                } else {
+                    SCREEN_INTERVAL
+                };
+                cx.background_executor().timer(delay).await;
+            }
+        }));
     }
 
     fn send_prompt(&mut self, input: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
@@ -558,7 +884,7 @@ impl DeckView {
         if let Some(c) = &self.connection
             && !c.is_live()
         {
-            let status = c.to_value(false)["status_text"]
+            let status = c.to_value(false, self.view, false)["status_text"]
                 .as_str()
                 .unwrap_or("")
                 .to_owned();
@@ -597,7 +923,8 @@ impl DeckView {
                 match r {
                     Ok(s) => {
                         v.set_notice("info", format!("started {} on {}", s.id, s.host));
-                        v.open_session(s, cx);
+                        // Started in namespace pi-rpc: a deck session.
+                        v.open_session_as(s, SessionKind::Deck, cx);
                         v.request_refresh();
                     }
                     Err(e) => v.set_notice("error", format!("starting pi on {host} failed: {e:#}")),
@@ -609,7 +936,8 @@ impl DeckView {
     }
 
     /// Kills `session` (`babysit kill`). Only ever runs from an explicit
-    /// action.
+    /// action. A session that is not a deck session needs a second,
+    /// confirming Stop (no other action in between).
     fn stop_session(&mut self, session: SessionRef, cx: &mut Context<Self>) {
         let Some(transport) = self.transport.clone() else {
             return self.set_notice("error", "cannot stop sessions here (no transport)");
@@ -617,6 +945,21 @@ impl DeckView {
         if let Some(busy) = &self.busy {
             return self.set_notice("error", format!("busy: {busy}"));
         }
+        let kind = self.kind_of(&session);
+        if kind.is_read_only() && self.pending_stop.as_ref() != Some(&session) {
+            self.set_notice(
+                "error",
+                format!(
+                    "{} on {} is a {} session pi-deck did not start: click Stop again to kill it",
+                    session.id,
+                    session.host,
+                    kind.as_str()
+                ),
+            );
+            self.pending_stop = Some(session);
+            return;
+        }
+        self.pending_stop = None;
         self.busy = Some(format!("stopping {} on {}…", session.id, session.host));
         self.notice = None;
         cx.spawn(async move |this, cx| {
@@ -668,20 +1011,28 @@ impl DeckView {
             }
             let max_rows = props.max_rows.unwrap_or(8).max(1) as usize;
             let placeholder = props.placeholder.clone().unwrap_or_default();
+            let initial = props
+                .value
+                .as_deref()
+                .map(|v| path::interpolate(v, Scope::new(&self.data)));
             let state = cx.new(|cx| {
-                TextareaState::new(window, cx)
+                let s = TextareaState::new(window, cx)
                     .auto_grow(1, max_rows)
                     .placeholder(placeholder)
-                    .submit_on_enter(true)
+                    .submit_on_enter(true);
+                match initial {
+                    Some(v) => s.default_value(v),
+                    None => s,
+                }
             });
             let input_id = id.clone();
             self._subscriptions.push(cx.subscribe_in(
                 &state,
                 window,
-                move |view, _, event: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter { .. } = event {
-                        view.submit(&input_id, window, cx);
-                    }
+                move |view, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => view.submit(&input_id, window, cx),
+                    InputEvent::Change => view.input_changed(&input_id, window, cx),
+                    _ => {}
                 },
             ));
             inputs.insert(id, state);
@@ -693,8 +1044,16 @@ impl DeckView {
                 continue;
             }
             let state = cx.new(|cx| OptionSelect::new(Vec::new(), None, window, cx));
-            self._subscriptions
-                .push(cx.subscribe(&state, |_, _, _: &SelectEvent<Vec<String>>, cx| cx.notify()));
+            let select_id = id.clone();
+            self._subscriptions.push(cx.subscribe_in(
+                &state,
+                window,
+                move |view, _, event: &SelectEvent<Vec<String>>, window, cx| {
+                    let SelectEvent::Confirm(_) = event;
+                    view.select_changed(&select_id, window, cx);
+                    cx.notify();
+                },
+            ));
             select_states.insert(id, state);
         }
         self.selects = Rc::new(select_states);
@@ -711,6 +1070,7 @@ impl DeckView {
                 }
                 ListEntry {
                     state,
+                    follow_tail,
                     items: Rc::new(Vec::new()),
                 }
             });
@@ -760,6 +1120,42 @@ impl DeckView {
         }
     }
 
+    /// Runs a textarea's `change` action after the user edited it.
+    pub fn input_changed(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut textareas = Vec::new();
+        collect(
+            &self.definition.layout,
+            &mut textareas,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        if let Some(a) = textareas
+            .into_iter()
+            .find(|(i, _)| i == id)
+            .and_then(|(_, p)| p.change)
+        {
+            self.run_action(&a, Some(id), None, window, cx);
+        }
+    }
+
+    /// Runs a select's `change` action after the user picked a value.
+    pub fn select_changed(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut selects = Vec::new();
+        collect(
+            &self.definition.layout,
+            &mut Vec::new(),
+            &mut selects,
+            &mut Vec::new(),
+        );
+        if let Some(a) = selects
+            .into_iter()
+            .find(|(i, _)| i == id)
+            .and_then(|(_, p)| p.change)
+        {
+            self.run_action(&a, None, None, window, cx);
+        }
+    }
+
     fn input_values(&self, cx: &App) -> Value {
         let mut out: serde_json::Map<String, Value> = self
             .inputs
@@ -781,21 +1177,43 @@ impl DeckView {
             "error"
         };
         let current = self.connection.as_ref().map(Connection::session_ref);
+        let stop_pending = current.is_some() && self.pending_stop == current;
         let session = match &self.connection {
-            Some(c) => c.to_value(self.transcript.streaming),
+            Some(c) => c.to_value(self.transcript.streaming, self.view, stop_pending),
             None => json!({
-                "open": false, "running": false, "connected": false, "connecting": false,
-                "reconnecting": false, "exited": false, "can_abort": false,
+                "open": false, "running": false, "connected": false, "live": false,
+                "connecting": false, "reconnecting": false, "exited": false, "can_abort": false,
+                "kind": "", "writable": false, "read_only": false, "is_process": false,
+                "view": "transcript", "view_transcript": true, "view_log": false,
+                "view_screen": false, "stop_pending": false, "stop_label": stop_label(false),
                 "host": "", "id": "", "status": "none", "status_text": "", "offset": 0,
                 "reconnect_offset": null, "exit_state": null, "exit_code": null, "error": null,
             }),
         };
+        let shown = self.filter.apply(&self.sessions);
+        let filter = self
+            .filter
+            .to_value(&self.sessions, &self.hosts, shown.len());
+        let mut screen = self
+            .screen
+            .as_ref()
+            .map(Screen::to_value)
+            .unwrap_or_else(|| json!({"text": "", "cols": 0, "rows": 0, "seq": null, "hash": null, "alternate": false}));
+        screen["loaded"] = json!(self.screen.is_some());
+        screen["error"] = json!(self.screen_error);
+        let confirm_stop = self
+            .pending_stop
+            .as_ref()
+            .map(|s| json!({"host": s.host, "id": s.id, "kind": self.kind_of(s).as_str()}));
         let data = json!({
             "session": session,
             "current": self.transcript.to_value(),
             // Filled at render time from the input states.
             "input": {},
-            "sessions": sessions::session_rows(&self.sessions, current.as_ref()),
+            "sessions": sessions::session_rows(shown, current.as_ref()),
+            "filter": filter,
+            "log": self.log.to_value(),
+            "screen": screen,
             "hosts": self.host_options(),
             "deck": {
                 "list_error": self.list_error,
@@ -807,6 +1225,7 @@ impl DeckView {
                     "error": *level == "error",
                     "text": text,
                 })),
+                "confirm_stop": confirm_stop,
             },
             "ui": { "status": ui_status, "errors": self.ui_errors },
         });
@@ -827,8 +1246,18 @@ impl DeckView {
                 .zip(&new_items)
                 .take(common)
                 .all(|(a, b)| a.get("key") == b.get("key"));
-            if !same_prefix || new_items.len() < old.len() {
+            // Filling an empty list is a reset too: splicing into an empty
+            // list left long top-aligned lists scrolled into the middle.
+            if !same_prefix || new_items.len() < old.len() || old.is_empty() {
                 entry.state.reset(new_items.len());
+                if !entry.follow_tail {
+                    // Anchored at the first item: without an anchor a long
+                    // list filled at startup opened scrolled to the end.
+                    entry.state.scroll_to(ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.),
+                    });
+                }
             } else {
                 let changed: Vec<usize> = (0..common).filter(|&i| old[i] != new_items[i]).collect();
                 if new_items.len() > old.len() {

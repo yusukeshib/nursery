@@ -15,6 +15,8 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use futures::io::{AsyncRead, AsyncWrite};
 use serde_json::Value;
 
+use crate::screen::{Screen, parse_screenshot};
+
 /// A session on a host. `host` is `local`, an SSH destination or `ts://name`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionRef {
@@ -169,12 +171,26 @@ pub struct Attachment {
     pub guard: Box<dyn Send>,
 }
 
+/// A read-only byte stream of a session's raw output. It has no way to write
+/// to the session. Dropping it ends the stream only.
+pub struct LogStream {
+    pub reader: BoxReader,
+    /// Keeps the underlying connection (for the CLI: the log process) alive.
+    pub guard: Box<dyn Send>,
+}
+
 pub trait Transport: Send + Sync + 'static {
     fn status(&self, session: &SessionRef) -> impl Future<Output = Result<SessionStatus>> + Send;
     /// Streams the session output from byte `since` on, with stdin attached.
     fn attach(&self, session: &SessionRef, since: u64) -> Result<Attachment>;
-    /// Sessions in `namespace` on every known host (local included).
-    fn list(&self, namespace: &str) -> impl Future<Output = Result<Vec<SessionInfo>>> + Send;
+    /// Streams the session's raw output from byte `since` on and follows it
+    /// until the session exits. Read-only by construction: nothing is ever
+    /// written to the session.
+    fn log(&self, session: &SessionRef, since: u64) -> Result<LogStream>;
+    /// The session's current rendered terminal screen.
+    fn screenshot(&self, session: &SessionRef) -> impl Future<Output = Result<Screen>> + Send;
+    /// Every session on every known host (local included), any namespace.
+    fn list(&self) -> impl Future<Output = Result<Vec<SessionInfo>>> + Send;
     /// Remote hosts, as `--host` values (`local` is not included).
     fn hosts(&self) -> impl Future<Output = Result<Vec<String>>> + Send;
     fn run(&self, spec: &RunSpec) -> impl Future<Output = Result<SessionRef>> + Send;
@@ -187,7 +203,9 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 trait DynTransport: Send + Sync + 'static {
     fn dyn_status<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, SessionStatus>;
     fn dyn_attach(&self, session: &SessionRef, since: u64) -> Result<Attachment>;
-    fn dyn_list<'a>(&'a self, namespace: &'a str) -> BoxFuture<'a, Vec<SessionInfo>>;
+    fn dyn_log(&self, session: &SessionRef, since: u64) -> Result<LogStream>;
+    fn dyn_screenshot<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, Screen>;
+    fn dyn_list(&self) -> BoxFuture<'_, Vec<SessionInfo>>;
     fn dyn_hosts(&self) -> BoxFuture<'_, Vec<String>>;
     fn dyn_run<'a>(&'a self, spec: &'a RunSpec) -> BoxFuture<'a, SessionRef>;
     fn dyn_kill<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, ()>;
@@ -200,8 +218,14 @@ impl<T: Transport> DynTransport for T {
     fn dyn_attach(&self, session: &SessionRef, since: u64) -> Result<Attachment> {
         self.attach(session, since)
     }
-    fn dyn_list<'a>(&'a self, namespace: &'a str) -> BoxFuture<'a, Vec<SessionInfo>> {
-        Box::pin(self.list(namespace))
+    fn dyn_log(&self, session: &SessionRef, since: u64) -> Result<LogStream> {
+        self.log(session, since)
+    }
+    fn dyn_screenshot<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, Screen> {
+        Box::pin(self.screenshot(session))
+    }
+    fn dyn_list(&self) -> BoxFuture<'_, Vec<SessionInfo>> {
+        Box::pin(self.list())
     }
     fn dyn_hosts(&self) -> BoxFuture<'_, Vec<String>> {
         Box::pin(self.hosts())
@@ -237,8 +261,14 @@ impl Transport for SharedTransport {
     fn attach(&self, session: &SessionRef, since: u64) -> Result<Attachment> {
         self.0.dyn_attach(session, since)
     }
-    async fn list(&self, namespace: &str) -> Result<Vec<SessionInfo>> {
-        self.0.dyn_list(namespace).await
+    fn log(&self, session: &SessionRef, since: u64) -> Result<LogStream> {
+        self.0.dyn_log(session, since)
+    }
+    async fn screenshot(&self, session: &SessionRef) -> Result<Screen> {
+        self.0.dyn_screenshot(session).await
+    }
+    async fn list(&self) -> Result<Vec<SessionInfo>> {
+        self.0.dyn_list().await
     }
     async fn hosts(&self) -> Result<Vec<String>> {
         self.0.dyn_hosts().await
@@ -256,8 +286,9 @@ impl Transport for SharedTransport {
 ///
 /// Short calls (`status`, `list`, ...) are killed after [`CALL_TIMEOUT`]:
 /// babysit 0.20.0 can intermittently wait forever on its own exited
-/// `__tailnet-exec` helper. Clones share the set of live attach processes,
-/// so [`CliTransport::kill_attached`] can stop them when the app quits.
+/// `__tailnet-exec` helper. Clones share the set of live attach and log
+/// processes, so [`CliTransport::kill_attached`] can stop them when the app
+/// quits.
 #[derive(Debug, Clone)]
 pub struct CliTransport {
     program: String,
@@ -306,8 +337,8 @@ impl CliTransport {
         }
     }
 
-    /// Kills every attach process started through this transport (or a
-    /// clone). Sessions keep running.
+    /// Kills every attach and log process started through this transport (or
+    /// a clone). Sessions keep running.
     pub fn kill_attached(&self) {
         let children = self.attached.lock().map(|r| r.clone()).unwrap_or_default();
         for c in children {
@@ -436,10 +467,47 @@ impl Transport for CliTransport {
         })
     }
 
-    async fn list(&self, namespace: &str) -> Result<Vec<SessionInfo>> {
+    fn log(&self, session: &SessionRef, since: u64) -> Result<LogStream> {
+        let mut c = self.command(&session.host);
+        c.args([
+            "log",
+            "-s",
+            &session.id,
+            "--raw",
+            "--follow",
+            "--since",
+            &since.to_string(),
+        ])
+        // No stdin pipe at all: this connection cannot write to the session.
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+        let mut child =
+            spawn_clean(&mut c).with_context(|| format!("spawning {} log", self.program))?;
+        let reader = child.stdout.take().expect("piped stdout");
+        let child = Arc::new(Mutex::new(child));
+        if let Ok(mut r) = self.attached.lock() {
+            r.push(child.clone());
+        }
+        Ok(LogStream {
+            reader: Box::pin(reader),
+            guard: Box::new(AttachGuard {
+                child,
+                registry: self.attached.clone(),
+            }),
+        })
+    }
+
+    async fn screenshot(&self, session: &SessionRef) -> Result<Screen> {
+        let mut c = self.command(&session.host);
+        c.args(["screenshot", "-s", &session.id, "--format", "json"]);
+        parse_screenshot(&self.output(c).await?)
+    }
+
+    async fn list(&self) -> Result<Vec<SessionInfo>> {
         let mut c = async_process::Command::new(&self.program);
-        c.args(["list", "--all-hosts", "--json", "--namespace", namespace])
-            .kill_on_drop(true);
+        c.args(["list", "--all-hosts", "--json"]).kill_on_drop(true);
         parse_list(&self.output(c).await?)
     }
 

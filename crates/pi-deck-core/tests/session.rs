@@ -20,9 +20,10 @@ use futures::io::AsyncRead;
 use futures::{StreamExt, pin_mut};
 use pi_deck_core::protocol::command;
 use pi_deck_core::reducer::{ItemBody, Transcript};
+use pi_deck_core::screen::Screen;
 use pi_deck_core::sync::{ConnState, Update, run_session};
 use pi_deck_core::transport::{
-    Attachment, CliTransport, RunSpec, SessionInfo, SessionRef, SessionStatus, Transport,
+    Attachment, CliTransport, LogStream, RunSpec, SessionInfo, SessionRef, SessionStatus, Transport,
 };
 
 /// Wraps the CLI transport; the first attach (when armed) ends in the middle
@@ -78,8 +79,14 @@ impl Transport for CuttingTransport {
         }
         Ok(a)
     }
-    async fn list(&self, ns: &str) -> Result<Vec<SessionInfo>> {
-        self.inner.list(ns).await
+    fn log(&self, s: &SessionRef, since: u64) -> Result<LogStream> {
+        self.inner.log(s, since)
+    }
+    async fn screenshot(&self, s: &SessionRef) -> Result<Screen> {
+        self.inner.screenshot(s).await
+    }
+    async fn list(&self) -> Result<Vec<SessionInfo>> {
+        self.inner.list().await
     }
     async fn hosts(&self) -> Result<Vec<String>> {
         self.inner.hosts().await

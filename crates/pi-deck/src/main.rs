@@ -35,7 +35,9 @@ struct Cli {
     /// babysit host of `--session`: `local`, an SSH destination or `ts://<name>`.
     #[arg(long, default_value = "local", requires = "session")]
     host: String,
-    /// Open this babysit session (a running `pi --mode rpc`) right away.
+    /// Open this babysit session once the first session list arrives, with
+    /// the kind of its row (deck sessions get full control, others are
+    /// read-only; a session not in the list opens as a read-only process).
     /// Without it the deck opens with the session list only.
     #[arg(long)]
     session: Option<String>,
@@ -208,12 +210,13 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                 cx,
                 move |window, cx| {
                     cx.new(|cx| {
-                        let mut v = DeckView::new(first, Some(transport), window, cx);
+                        let state = definition::config_dir().join("state.json");
+                        let mut v = DeckView::new(first, Some(transport), Some(state), window, cx);
                         if !first_errors.is_empty() {
                             v.set_ui_errors(first_errors, cx);
                         }
                         if let Some(session) = preselect {
-                            v.open_session(session, cx);
+                            v.open_when_listed(session, cx);
                         }
                         v
                     })
@@ -295,6 +298,7 @@ fn ui_render(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
+        kind: pi_deck_core::sessions::SessionKind::Deck,
         state: ConnState::Live,
         offset: framer.offset(),
     };
@@ -325,7 +329,7 @@ fn ui_render(
             cx,
             move |window, cx| {
                 cx.new(|cx| {
-                    let mut v = DeckView::new(definition, None, window, cx);
+                    let mut v = DeckView::new(definition, None, None, window, cx);
                     v.show_transcript(connection, transcript, cx);
                     if let Some(rows) = session_rows {
                         v.set_sessions(Ok(rows), cx);

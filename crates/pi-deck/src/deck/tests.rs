@@ -7,11 +7,12 @@ use anyhow::Result;
 use futures::io::{AsyncRead, AsyncWrite};
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use pi_deck_core::protocol::Line;
+use pi_deck_core::screen::{Screen, parse_screenshot};
 use pi_deck_core::sync::ConnState;
 use pi_deck_core::sync::Update;
 use pi_deck_core::transport::{
-    Attachment, RunSpec, SessionInfo, SessionRef, SessionState, SessionStatus, SharedTransport,
-    Transport, parse_list,
+    Attachment, LogStream, RunSpec, SessionInfo, SessionRef, SessionState, SessionStatus,
+    SharedTransport, Transport, parse_list,
 };
 use pi_deck_core::ui::path::{self, Scope};
 use pi_deck_core::ui::{ActionSpec, Node, NodeKind};
@@ -21,10 +22,15 @@ use super::DeckView;
 
 const LIST_FIXTURE: &[u8] =
     include_bytes!("../../../pi-deck-core/tests/fixtures/babysit-list-all-hosts.json");
+const ALL_KINDS: &[u8] =
+    include_bytes!("../../../pi-deck-core/tests/fixtures/babysit-list-all-kinds.json");
 
 #[derive(Default)]
 struct Log {
     attaches: Vec<SessionRef>,
+    /// `log` calls: session and offset.
+    logs: Vec<(SessionRef, u64)>,
+    screenshots: Vec<SessionRef>,
     runs: Vec<RunSpec>,
     kills: Vec<SessionRef>,
     lists: usize,
@@ -43,12 +49,30 @@ struct Fake {
 }
 
 impl Fake {
+    /// The recorded deck list plus running deck sessions `local/s1` and
+    /// `local/s2`.
     fn new() -> Self {
+        let mut rows = parse_list(LIST_FIXTURE).unwrap();
+        for id in ["s1", "s2"] {
+            rows.push(
+                SessionInfo::from_value(json!({"id": id, "host": "local", "namespace": "pi-rpc",
+                    "state": "running", "started_at": "2020-01-01T00:00:00Z",
+                    "cmd": ["pi", "--mode", "rpc"]}))
+                .unwrap(),
+            );
+        }
+        Self::with_rows(rows)
+    }
+    fn with_rows(rows: Vec<SessionInfo>) -> Self {
         Self {
             log: Arc::default(),
             open: Arc::default(),
-            rows: Arc::new(Mutex::new(parse_list(LIST_FIXTURE).unwrap())),
+            rows: Arc::new(Mutex::new(rows)),
         }
+    }
+    /// Every kind (recorded all-hosts list).
+    fn all_kinds() -> Self {
+        Self::with_rows(parse_list(ALL_KINDS).unwrap())
     }
     fn log<R>(&self, f: impl FnOnce(&Log) -> R) -> R {
         f(&self.log.lock().unwrap())
@@ -139,8 +163,22 @@ impl Transport for Fake {
             guard: Box::new(OpenGuard(self.open.clone())),
         })
     }
-    async fn list(&self, namespace: &str) -> Result<Vec<SessionInfo>> {
-        assert_eq!(namespace, "pi-rpc");
+    fn log(&self, session: &SessionRef, since: u64) -> Result<LogStream> {
+        self.log.lock().unwrap().logs.push((session.clone(), since));
+        self.open.fetch_add(1, Ordering::SeqCst);
+        Ok(LogStream {
+            reader: Box::pin(Silent),
+            guard: Box::new(OpenGuard(self.open.clone())),
+        })
+    }
+    async fn screenshot(&self, session: &SessionRef) -> Result<Screen> {
+        self.log.lock().unwrap().screenshots.push(session.clone());
+        parse_screenshot(
+            br#"{"cols":10,"rows":2,"screen_seq":3,"screen_hash":"h",
+                "cells":[{"char":"o","col":0,"row":0},{"char":"k","col":1,"row":0}]}"#,
+        )
+    }
+    async fn list(&self) -> Result<Vec<SessionInfo>> {
         self.log.lock().unwrap().lists += 1;
         Ok(self.rows.lock().unwrap().clone())
     }
@@ -173,10 +211,24 @@ fn deck<'a>(
     cx: &'a mut TestAppContext,
     fake: &Fake,
 ) -> (Entity<DeckView>, &'a mut VisualTestContext) {
+    deck_with_state(cx, fake, None)
+}
+
+fn deck_with_state<'a>(
+    cx: &'a mut TestAppContext,
+    fake: &Fake,
+    state: Option<std::path::PathBuf>,
+) -> (Entity<DeckView>, &'a mut VisualTestContext) {
     cx.update(gpui_kit::init);
     let transport = SharedTransport::new(fake.clone());
     let (view, cx) = cx.add_window_view(|window, cx| {
-        DeckView::new(crate::definition::builtin(), Some(transport), window, cx)
+        DeckView::new(
+            crate::definition::builtin(),
+            Some(transport),
+            state,
+            window,
+            cx,
+        )
     });
     cx.run_until_parked();
     (view, cx)
@@ -210,13 +262,30 @@ fn line(v: Value) -> Update {
     Update::Line(Line::parse(v.to_string().as_bytes()))
 }
 
+/// Shows every session (all kinds, stopped ones too).
+fn show_all(cx: &mut VisualTestContext, view: &Entity<DeckView>) {
+    action(
+        cx,
+        view,
+        json!({"name": "set_filter", "field": "kinds", "value": "deck,pi_rpc,process"}),
+        None,
+    );
+    action(
+        cx,
+        view,
+        json!({"name": "set_filter", "field": "running_only", "value": "false"}),
+        None,
+    );
+}
+
 #[gpui_kit::test]
 fn polls_sessions_and_hosts(cx: &mut TestAppContext) {
     let fake = Fake::new();
     let (view, cx) = deck(cx, &fake);
+    show_all(cx, &view);
     let d = data(cx, &view);
     let rows = d["sessions"].as_array().unwrap();
-    assert_eq!(rows.len(), parse_list(LIST_FIXTURE).unwrap().len());
+    assert_eq!(rows.len(), parse_list(LIST_FIXTURE).unwrap().len() + 2);
     assert!(rows.iter().all(|r| r["kind"] == "session"));
     assert!(rows.iter().any(|r| r["host"] == "local"));
     assert!(rows.iter().any(|r| r["host"] == "ts://yusuke-t4-3"));
@@ -333,6 +402,7 @@ fn open_switch_and_back_keeps_one_driver(cx: &mut TestAppContext) {
 fn reopening_a_stopped_session_runs_a_new_driver(cx: &mut TestAppContext) {
     let fake = Fake::new();
     let (view, cx) = deck(cx, &fake);
+    show_all(cx, &view);
     let d = data(cx, &view);
     let stopped = d["sessions"]
         .as_array()
@@ -394,6 +464,7 @@ fn new_session_runs_pi_and_opens_it(cx: &mut TestAppContext) {
 fn stop_session_kills_item_or_open_session(cx: &mut TestAppContext) {
     let fake = Fake::new();
     let (view, cx) = deck(cx, &fake);
+    show_all(cx, &view);
     let d = data(cx, &view);
     let running = d["sessions"]
         .as_array()
@@ -734,4 +805,335 @@ fn collapsible_state_is_per_session(cx: &mut TestAppContext) {
         None,
     );
     view.read_with(cx, |v, _| assert!(v.expanded.is_empty()));
+}
+
+fn row_by_kind(d: &Value, kind: &str, running: bool) -> Value {
+    d["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["session_kind"] == kind && r["running"] == running)
+        .cloned()
+        .unwrap_or_else(|| panic!("no {kind} row (running: {running})"))
+}
+
+fn item_ref(r: &Value) -> SessionRef {
+    SessionRef::new(r["host"].as_str().unwrap(), r["id"].as_str().unwrap())
+}
+
+#[gpui_kit::test]
+fn default_filter_shows_running_pi_rpc_sessions(cx: &mut TestAppContext) {
+    let fake = Fake::all_kinds();
+    let (view, cx) = deck(cx, &fake);
+    let d = data(cx, &view);
+    let rows = d["sessions"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert!(
+        rows.iter()
+            .all(|r| r["running"] == true && r["session_kind"] != "process")
+    );
+    assert!(rows.iter().any(|r| r["host"] != "local"), "across hosts");
+    assert_eq!(d["filter"]["is_default"], true);
+    assert_eq!(d["filter"]["total"], parse_list(ALL_KINDS).unwrap().len());
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.list_item_count("sessions"), rows.len())
+    });
+}
+
+#[gpui_kit::test]
+fn read_only_kinds_never_attach_or_write(cx: &mut TestAppContext) {
+    let fake = Fake::all_kinds();
+    let (view, cx) = deck(cx, &fake);
+    show_all(cx, &view);
+    let d = data(cx, &view);
+
+    // A pi RPC session that is not ours: read-only transcript from `log`.
+    let sub = row_by_kind(&d, "pi_rpc", true);
+    action(cx, &view, json!("open_session"), Some(sub.clone()));
+    assert_eq!(fake.log(|l| l.logs.clone()), [(item_ref(&sub), 0)]);
+    let d = data(cx, &view);
+    assert_eq!(d["session"]["kind"], "pi_rpc");
+    assert_eq!(d["session"]["read_only"], true);
+    assert_eq!(d["session"]["view"], "transcript");
+    apply(
+        cx,
+        &view,
+        vec![
+            Update::Tail {
+                start: 0,
+                output_bytes: 10,
+            },
+            line(json!({"type": "agent_start"})),
+            line(json!({"type": "message_update", "assistantMessageEvent":
+                {"type": "text_delta", "contentIndex": 0, "delta": "working"}})),
+            line(
+                json!({"type": "extension_ui_request", "id": "req-1", "method": "confirm", "title": "ok?"}),
+            ),
+        ],
+    );
+    let d = data(cx, &view);
+    assert_eq!(d["session"]["live"], true);
+    assert_eq!(
+        d["session"]["connected"], false,
+        "never connected for writing"
+    );
+    assert_eq!(d["session"]["can_abort"], false);
+    assert!(
+        d["current"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["text"] == "working")
+    );
+    // The composer is hidden and every writing action is refused.
+    assert!(disabled(cx, &view, "input"));
+    set_input(cx, &view, "hello");
+    submit(cx, &view);
+    for a in [
+        json!({"name": "send_prompt", "input": "input"}),
+        json!("abort"),
+        json!({"name": "send_rpc", "rpc": {"type": "get_state"}}),
+        json!({"name": "send_rpc", "rpc": {"type": "extension_ui_response", "id": "req-1", "cancelled": true}}),
+    ] {
+        action(cx, &view, a, None);
+    }
+
+    // A plain process: Log view from `log`, Screen view from screenshots.
+    let proc_row = row_by_kind(&data(cx, &view), "process", true);
+    action(cx, &view, json!("open_session"), Some(proc_row.clone()));
+    assert_eq!(
+        fake.open.load(Ordering::SeqCst),
+        1,
+        "the previous log stream ended"
+    );
+    let d = data(cx, &view);
+    assert_eq!(d["session"]["kind"], "process");
+    assert_eq!(d["session"]["view_log"], true);
+    apply(
+        cx,
+        &view,
+        vec![
+            Update::Tail {
+                start: 0,
+                output_bytes: 4,
+            },
+            Update::LogLine("one".into()),
+            Update::LogLine("two".into()),
+        ],
+    );
+    let d = data(cx, &view);
+    assert_eq!(d["log"]["count"], 2);
+    assert_eq!(d["log"]["lines"][1]["text"], "two");
+    view.read_with(cx, |v, _| assert_eq!(v.list_item_count("log"), 2));
+    action(
+        cx,
+        &view,
+        json!({"name": "set_view", "value": "screen"}),
+        None,
+    );
+    let d = data(cx, &view);
+    assert_eq!(d["session"]["view_screen"], true);
+    assert_eq!(d["screen"]["loaded"], true);
+    assert_eq!(d["screen"]["text"], "ok");
+    assert_eq!(fake.log(|l| l.screenshots.len()), 1);
+    action(cx, &view, json!({"name": "set_view", "value": "log"}), None);
+    view.read_with(cx, |v, _| {
+        assert!(v.driver.as_ref().unwrap().screen.is_none())
+    });
+    // No transcript view for processes.
+    action(
+        cx,
+        &view,
+        json!({"name": "set_view", "value": "transcript"}),
+        None,
+    );
+    assert_eq!(data(cx, &view)["session"]["view"], "log");
+    action(cx, &view, json!("abort"), None);
+
+    // A session not in the list opens read-only too.
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "local", "session": "unknown"}),
+        None,
+    );
+    assert_eq!(data(cx, &view)["session"]["kind"], "process");
+
+    // Nothing ever attached or wrote.
+    assert_eq!(fake.log(|l| l.attaches.len()), 0);
+    assert!(fake.log(|l| l.writes.is_empty()));
+    assert_eq!(fake.log(|l| l.logs.len()), 3);
+}
+
+#[gpui_kit::test]
+fn stop_needs_a_confirming_click_unless_deck(cx: &mut TestAppContext) {
+    let fake = Fake::all_kinds();
+    let (view, cx) = deck(cx, &fake);
+    show_all(cx, &view);
+    let d = data(cx, &view);
+    let sub = row_by_kind(&d, "pi_rpc", true);
+    let sub_ref = item_ref(&sub);
+    action(cx, &view, json!("open_session"), Some(sub));
+
+    action(cx, &view, json!("stop_session"), None);
+    assert!(fake.log(|l| l.kills.is_empty()), "first click only asks");
+    let d = data(cx, &view);
+    assert_eq!(d["session"]["stop_pending"], true);
+    assert_eq!(d["session"]["stop_label"], "Click again to stop");
+    assert_eq!(d["deck"]["confirm_stop"]["kind"], "pi_rpc");
+    // Another action in between cancels it.
+    action(
+        cx,
+        &view,
+        json!({"name": "set_filter", "field": "query", "value": ""}),
+        None,
+    );
+    let d = data(cx, &view);
+    assert_eq!(d["session"]["stop_pending"], false);
+    assert_eq!(d["deck"]["confirm_stop"], Value::Null);
+    action(cx, &view, json!("stop_session"), None);
+    assert!(fake.log(|l| l.kills.is_empty()));
+    // The confirming click kills it.
+    action(cx, &view, json!("stop_session"), None);
+    assert_eq!(
+        fake.log(|l| l.kills.clone()),
+        std::slice::from_ref(&sub_ref)
+    );
+    assert_eq!(data(cx, &view)["session"]["stop_pending"], false);
+
+    // A process row (item scope) also needs two clicks.
+    let proc_row = row_by_kind(&data(cx, &view), "process", true);
+    action(cx, &view, json!("stop_session"), Some(proc_row.clone()));
+    assert_eq!(fake.log(|l| l.kills.len()), 1);
+    action(cx, &view, json!("stop_session"), Some(proc_row.clone()));
+    assert_eq!(
+        fake.log(|l| l.kills.last().cloned()),
+        Some(item_ref(&proc_row))
+    );
+
+    // A session not in the list needs confirming too.
+    action(
+        cx,
+        &view,
+        json!({"name": "stop_session", "host": "local", "session": "unknown"}),
+        None,
+    );
+    assert_eq!(fake.log(|l| l.kills.len()), 2);
+}
+
+#[gpui_kit::test]
+fn stop_on_a_deck_session_is_immediate(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake);
+    open_s1(cx, &view);
+    action(cx, &view, json!("stop_session"), None);
+    assert_eq!(
+        fake.log(|l| l.kills.clone()),
+        [SessionRef::new("local", "s1")]
+    );
+}
+
+fn scratch_state(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("pi-deck-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir.join("state.json")
+}
+
+#[gpui_kit::test]
+fn filter_changes_are_persisted(cx: &mut TestAppContext) {
+    let path = scratch_state("save");
+    let fake = Fake::all_kinds();
+    let (view, cx) = deck_with_state(cx, &fake, Some(path.clone()));
+    assert!(!path.exists(), "nothing written until the filter changes");
+    // Typing into the query textarea runs its `change` action.
+    let q = view.read_with(cx, |v, _| v.inputs["filter-query"].clone());
+    cx.update(|window, cx| q.update(cx, |s, cx| s.set_value("worker", window, cx)));
+    cx.update(|window, cx| view.update(cx, |v, cx| v.input_changed("filter-query", window, cx)));
+    action(
+        cx,
+        &view,
+        json!({"name": "toggle_filter", "field": "kinds", "value": "process"}),
+        None,
+    );
+    let d = data(cx, &view);
+    assert_eq!(d["filter"]["query"], "worker");
+    assert_eq!(d["filter"]["kind_process"], true);
+    assert!(
+        d["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["id"].as_str().unwrap().contains("worker"))
+    );
+    let saved =
+        pi_deck_core::filter::DeckState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved.filter.query, "worker");
+    assert!(
+        saved
+            .filter
+            .kinds
+            .contains(&pi_deck_core::sessions::SessionKind::Process)
+    );
+
+    // Reset restores the default and the controls show it.
+    action(cx, &view, json!("reset_filter"), None);
+    assert_eq!(data(cx, &view)["filter"]["is_default"], true);
+    assert_eq!(
+        view.read_with(cx, |v, cx| v.inputs["filter-query"]
+            .read(cx)
+            .value()
+            .to_string()),
+        ""
+    );
+    let saved =
+        pi_deck_core::filter::DeckState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved, Default::default());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[gpui_kit::test]
+fn saved_filter_is_loaded(cx: &mut TestAppContext) {
+    let path = scratch_state("load");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        r#"{"filter": {"query": "make", "kinds": ["process"], "running_only": false, "hosts": ["ts://yusuke-t4"]}}"#,
+    )
+    .unwrap();
+    let fake = Fake::all_kinds();
+    let (view, cx) = deck_with_state(cx, &fake, Some(path.clone()));
+    let d = data(cx, &view);
+    assert_eq!(d["filter"]["query"], "make");
+    assert_eq!(d["filter"]["host_choice"], "ts://yusuke-t4");
+    let rows = d["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!(rows[0]["command"], "/bin/zsh -c make test");
+    // The controls start from the saved values.
+    assert_eq!(
+        view.read_with(cx, |v, cx| v.inputs["filter-query"]
+            .read(cx)
+            .value()
+            .to_string()),
+        "make"
+    );
+    assert_eq!(
+        view.read_with(cx, |v, cx| v.input_values(cx))["filter-host"],
+        "ts://yusuke-t4"
+    );
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[gpui_kit::test]
+fn invalid_state_file_falls_back_to_defaults(cx: &mut TestAppContext) {
+    let path = scratch_state("invalid");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "{ nope").unwrap();
+    let fake = Fake::all_kinds();
+    let (view, cx) = deck_with_state(cx, &fake, Some(path.clone()));
+    let d = data(cx, &view);
+    assert_eq!(d["filter"]["is_default"], true);
+    assert_eq!(d["deck"]["notice"]["level"], "error");
+    // Not overwritten until the filter changes.
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ nope");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
