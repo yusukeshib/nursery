@@ -49,10 +49,10 @@ jobs:
 
       - name: Core tests
         env:
-          PI_DECK_REQUIRE_BABYSIT: "1"
+          NURSERY_REQUIRE_BABYSIT: "1"
         run: |
           babysit --version
-          cargo test -p pi-deck-core
+          cargo test -p nursery-core
 
       - name: App check
-        run: cargo check -p pi-deck --all-targets
+        run: cargo check -p nursery --all-targets

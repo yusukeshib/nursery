@@ -195,7 +195,7 @@
             "background": "muted",
             "visible": "$.session.read_only",
             "children": [
-              { "id": "read-only-text", "type": "text", "text": "Read-only {{ $.session.kind }} session: pi-deck shows its output and never writes to it.", "size": "sm", "color": "muted" }
+              { "id": "read-only-text", "type": "text", "text": "Read-only {{ $.session.kind }} session: nursery shows its output and never writes to it.", "size": "sm", "color": "muted" }
             ]
           },
           {
@@ -504,7 +504,7 @@
                 "action": { "name": "send_rpc", "rpc": { "type": "extension_ui_response", "id": "{{ item.request_id }}", "cancelled": true } },
                 "disabled": "!item.pending"
               },
-              { "id": "ext-waiting", "type": "text", "text": "pi waits for an answer; pi-deck can only cancel dialogs for now.", "size": "xs", "color": "muted", "visible": "item.pending" },
+              { "id": "ext-waiting", "type": "text", "text": "pi waits for an answer; nursery can only cancel dialogs for now.", "size": "xs", "color": "muted", "visible": "item.pending" },
               { "id": "ext-response", "type": "badge", "text": "{{ item.response }}", "tone": "muted", "visible": "item.response" }
             ]
           },

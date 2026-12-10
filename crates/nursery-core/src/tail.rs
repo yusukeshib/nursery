@@ -1,4 +1,4 @@
-//! Read-only views of sessions pi-deck does not control.
+//! Read-only views of sessions nursery does not control.
 //!
 //! `pi_rpc` sessions (e.g. pi-babysit subagents) show their transcript and
 //! plain processes their log, both read with `babysit log --raw --follow
@@ -259,7 +259,7 @@ async fn drive_tail<T: Transport>(
     send(Update::Notice {
         level: NoticeLevel::Info,
         text: format!(
-            "reading {} on {} (read-only: pi-deck never writes to it)",
+            "reading {} on {} (read-only: nursery never writes to it)",
             session.id, session.host
         ),
     });

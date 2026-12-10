@@ -156,7 +156,7 @@ impl Checked {
     pub fn errors(&self) -> impl Iterator<Item = &Issue> {
         self.issues.iter().filter(|i| i.severity == Severity::Error)
     }
-    /// Machine-readable report (`pi-deck ui check --json`).
+    /// Machine-readable report (`nursery ui check --json`).
     pub fn to_json(&self) -> Value {
         json!({
             "ok": self.ok(),
@@ -1133,7 +1133,7 @@ struct TemplateSchema {
     layout: NodeSchema,
 }
 
-/// A pi-deck UI definition file (`~/.config/pi-deck/ui.json`).
+/// A nursery UI definition file (`~/.config/nursery/ui.json`).
 #[allow(dead_code)]
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1162,7 +1162,7 @@ pub struct DataModel {
     /// babysit sessions of every host that pass `$.filter`, newest first.
     /// Polled every 5 s; the last list is kept when a poll fails.
     sessions: Vec<SessionRowData>,
-    /// The session list filter (persisted in `~/.config/pi-deck/state.json`).
+    /// The session list filter (persisted in `~/.config/nursery/state.json`).
     filter: FilterData,
     /// The open process session's Log view.
     log: LogData,
@@ -1196,9 +1196,9 @@ struct SessionData {
     live: bool,
     /// deck, pi_rpc or process (empty when none is open).
     kind: String,
-    /// pi-deck controls this session (kind deck): prompts, abort, dialogs.
+    /// nursery controls this session (kind deck): prompts, abort, dialogs.
     writable: bool,
-    /// pi-deck only reads this session (kinds pi_rpc and process).
+    /// nursery only reads this session (kinds pi_rpc and process).
     read_only: bool,
     /// transcript (deck, pi_rpc), log or screen (process).
     view: String,
@@ -1248,7 +1248,7 @@ struct SessionRowData {
     deck: bool,
     pi_rpc: bool,
     process: bool,
-    /// pi-deck only reads this session (not deck).
+    /// nursery only reads this session (not deck).
     read_only: bool,
     host: String,
     id: String,
@@ -1481,7 +1481,7 @@ struct ItemData {
     input_placeholder: Option<String>,
     prefill: Option<String>,
     timeout_ms: Option<u64>,
-    /// extension_ui: how pi-deck answered (`cancelled`, ...), null while
+    /// extension_ui: how nursery answered (`cancelled`, ...), null while
     /// pending.
     response: Option<String>,
     pending: Option<bool>,
