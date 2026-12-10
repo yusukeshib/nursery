@@ -2,16 +2,23 @@
 //!
 //! Nothing that arrives is silently dropped: records without a dedicated
 //! item become [`ItemBody::Raw`], non-JSON lines become [`ItemBody::Text`].
-//! Records that only change state (run lifecycle, extension status widgets)
-//! update [`Transcript`] fields instead of adding items.
+//! Records that only change state (run lifecycle, the steering / follow-up
+//! queue, extension status and widgets) update [`Transcript`] fields instead
+//! of adding items.
+//!
+//! Tool calls: a tool item ([`ItemBody::Tool`]) is created as soon as the
+//! assistant starts streaming a tool-call block (`toolcall_start`), or from
+//! the final message's tool-call blocks, and is then followed by
+//! `tool_execution_*` events and the `toolResult` message, all correlated by
+//! `toolCallId`. The assistant message keeps its tool-call blocks too.
 
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
 use crate::protocol::{
-    AssistantEvent, Content, ContentBlock, ExtensionUiRequest, Kind, Line, Message, Record,
-    ToolExecution,
+    AssistantEvent, Content, ContentBlock, ExtensionUiRequest, Kind, Line, Message, QueueUpdate,
+    Record, ToolExecution,
 };
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -21,11 +28,37 @@ pub struct Transcript {
     pub streaming: bool,
     /// Last `get_state` data.
     pub state: Option<Value>,
-    /// Latest extension `setStatus` / `setWidget` / `setTitle` values, by key.
-    pub extension_status: BTreeMap<String, Value>,
+    /// Extension `setStatus` / `setWidget` / `setTitle` state.
+    pub extension: ExtensionState,
+    /// Pending steering and follow-up messages (`queue_update`).
+    pub queue: Queue,
     /// Index of the message between its `message_start` and `message_end`.
     in_flight: Option<usize>,
     next_key: u64,
+}
+
+/// What extensions set through fire-and-forget UI requests.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExtensionState {
+    /// `setStatus` texts by `statusKey`.
+    pub statuses: BTreeMap<String, String>,
+    /// `setWidget` lines by `widgetKey`.
+    pub widgets: BTreeMap<String, Widget>,
+    /// Last `setTitle`.
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Widget {
+    pub lines: Vec<String>,
+    /// `widgetPlacement: "belowEditor"` (default is above the editor).
+    pub below: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Queue {
+    pub steering: Vec<String>,
+    pub follow_up: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,24 +83,27 @@ pub enum ItemBody {
         stop_reason: Option<String>,
         error: Option<String>,
     },
-    /// Any other message role (system, toolResult without execution events,
-    /// bashExecution, custom, ...).
+    /// Any other message role (system, bashExecution, custom, ...).
     Message {
         role: String,
         text: String,
         raw: Value,
     },
-    ToolExecution {
-        tool_call_id: String,
-        tool_name: String,
-        args: Value,
-        partial: Option<Value>,
-        result: Option<Value>,
-        is_error: bool,
-        done: bool,
+    /// A tool call and its execution.
+    Tool(Box<ToolItem>),
+    /// An extension dialog (`select`, `confirm`, `input`, `editor`). pi
+    /// waits for an `extension_ui_response` with `request_id`.
+    ExtensionDialog {
+        request_id: String,
+        method: String,
+        raw: Value,
+        /// How we answered (`cancelled`, ...), once we have.
+        response: Option<String>,
     },
+    /// Records shown as JSON. Consecutive unknown records of the same type
+    /// are grouped: `records` holds all of them, in order.
     Raw {
-        record: Value,
+        records: Vec<Value>,
         reason: String,
     },
     Text {
@@ -77,6 +113,45 @@ pub enum ItemBody {
         level: NoticeLevel,
         text: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolItem {
+    /// Empty while unknown (a tool-call block seen mid-stream without its
+    /// `toolcall_start`).
+    pub tool_call_id: String,
+    pub tool_name: String,
+    /// Key of the assistant item and content index of the tool-call block
+    /// this item was created from.
+    pub block: Option<(u64, usize)>,
+    /// Argument JSON text as streamed (`toolcall_delta`).
+    pub args_stream: String,
+    /// Final arguments (`toolcall_end`, the final message, or the execution
+    /// events); `Null` while only streamed text is known.
+    pub args: Value,
+    pub phase: ToolPhase,
+    pub partial: Option<Value>,
+    pub result: Option<Value>,
+    pub is_error: bool,
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolPhase {
+    /// The assistant is streaming the arguments.
+    Streaming,
+    /// Arguments complete, execution not started.
+    Pending,
+    Running,
+    Done,
+    /// The run ended (abort, exit) before the tool finished or started.
+    Interrupted,
+}
+
+impl ToolPhase {
+    pub fn is_finished(self) -> bool {
+        matches!(self, ToolPhase::Done | ToolPhase::Interrupted)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +184,16 @@ pub enum Block {
     Other(Value),
 }
 
+/// A streamed change to a tool-call block, applied to its tool item.
+struct ToolBlockChange {
+    block: (u64, usize),
+    id: String,
+    name: String,
+    delta: String,
+    /// `toolcall_end`: the final arguments.
+    final_args: Option<Value>,
+}
+
 impl Transcript {
     pub fn new() -> Self {
         Self::default()
@@ -128,6 +213,31 @@ impl Transcript {
         });
     }
 
+    fn push_raw(&mut self, record: Value, reason: impl Into<String>) {
+        self.push(ItemBody::Raw {
+            records: vec![record],
+            reason: reason.into(),
+        });
+    }
+
+    /// Records of an unknown type join the previous item when it holds
+    /// unknown records of the same type.
+    fn push_unknown(&mut self, record: Value) {
+        const REASON: &str = "unknown record type";
+        let ty = record.get("type").cloned();
+        if let Some(Item {
+            body: ItemBody::Raw { records, reason },
+            ..
+        }) = self.items.last_mut()
+            && reason == REASON
+            && records.last().and_then(|r| r.get("type")).cloned() == ty
+        {
+            records.push(record);
+            return;
+        }
+        self.push_raw(record, REASON);
+    }
+
     /// Rebuilds the transcript from a `get_messages` response. Notices stay.
     pub fn reset_from_messages(&mut self, messages: &[Value]) {
         self.items
@@ -137,12 +247,26 @@ impl Transcript {
             let record = Record::from_value(json!({"type": "message_end", "message": m}));
             match &record.kind {
                 Kind::MessageEnd(msg) => self.message_end(msg, m),
-                _ => {
-                    self.push(ItemBody::Raw {
-                        record: m.clone(),
-                        reason: "unparsable message".into(),
-                    });
-                }
+                _ => self.push_raw(m.clone(), "unparsable message"),
+            }
+        }
+        // Tool calls without a result in the history were interrupted, except
+        // those of the last assistant message while a run is still active.
+        let live = if self.streaming {
+            self.items
+                .iter()
+                .rev()
+                .find(|i| matches!(i.body, ItemBody::Assistant { .. }))
+                .map(|i| i.key)
+        } else {
+            None
+        };
+        for item in &mut self.items {
+            if let ItemBody::Tool(t) = &mut item.body
+                && !t.phase.is_finished()
+                && (live.is_none() || t.block.map(|b| b.0) != live)
+            {
+                t.phase = ToolPhase::Interrupted;
             }
         }
     }
@@ -152,6 +276,56 @@ impl Transcript {
             self.streaming = s;
         }
         self.state = Some(state);
+    }
+
+    /// The run is over (`agent_settled`, or the session ended): nothing
+    /// streams any more and unfinished tools are marked interrupted.
+    pub fn settle(&mut self) {
+        self.streaming = false;
+        self.in_flight = None;
+        for item in &mut self.items {
+            match &mut item.body {
+                ItemBody::Tool(t) if !t.phase.is_finished() => t.phase = ToolPhase::Interrupted,
+                ItemBody::Assistant { streaming, .. } => *streaming = false,
+                _ => {}
+            }
+        }
+    }
+
+    /// The session is gone: settle, and nothing is queued any more.
+    pub fn session_ended(&mut self) {
+        self.settle();
+        self.queue = Queue::default();
+    }
+
+    /// Records that we answered an extension dialog. Returns false when no
+    /// such dialog is shown.
+    pub fn extension_ui_responded(&mut self, request_id: &str, response: &Value) -> bool {
+        let how = if response.get("cancelled").and_then(Value::as_bool) == Some(true) {
+            "cancelled".to_owned()
+        } else if let Some(c) = response.get("confirmed").and_then(Value::as_bool) {
+            format!("confirmed: {c}")
+        } else if let Some(v) = response.get("value") {
+            format!(
+                "answered: {}",
+                v.as_str().map_or_else(|| v.to_string(), str::to_owned)
+            )
+        } else {
+            "answered".to_owned()
+        };
+        for item in self.items.iter_mut().rev() {
+            if let ItemBody::ExtensionDialog {
+                request_id: id,
+                response,
+                ..
+            } = &mut item.body
+                && id == request_id
+            {
+                *response = Some(how);
+                return true;
+            }
+        }
+        false
     }
 
     fn message_start(&mut self, msg: &Message, raw: &Value) {
@@ -164,27 +338,17 @@ impl Transcript {
         if msg.role == "toolResult"
             && let Some(id) = raw.get("toolCallId").and_then(Value::as_str)
         {
-            let tool_name = raw
-                .get("toolName")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
+            let tool_name = raw.get("toolName").and_then(Value::as_str).unwrap_or("");
             let result = json!({"content": raw.get("content").cloned().unwrap_or(Value::Null),
                 "details": raw.get("details").cloned().unwrap_or(Value::Null)});
             let is_error = raw.get("isError").and_then(Value::as_bool).unwrap_or(false);
             self.drop_in_flight_if_role("toolResult");
-            let idx = self.tool_index(id, &tool_name, None);
-            if let ItemBody::ToolExecution {
-                result: r,
-                is_error: e,
-                done,
-                ..
-            } = &mut self.items[idx].body
-            {
-                *r = Some(result);
-                *e = is_error;
-                *done = true;
+            let t = self.tool_mut(id, tool_name, None);
+            if t.result.is_none() {
+                t.result = Some(result);
+                t.is_error = is_error;
             }
+            t.phase = ToolPhase::Done;
             return;
         }
         let body = message_body(msg, raw, false);
@@ -202,10 +366,33 @@ impl Transcript {
             }),
             _ => None,
         };
-        match target {
-            Some(i) => self.items[i].body = body,
-            None => {
-                self.push(body);
+        let idx = match target {
+            Some(i) => {
+                self.items[i].body = body;
+                i
+            }
+            None => self.push(body),
+        };
+        if msg.role == "assistant"
+            && let Content::Blocks(blocks) = &msg.content
+        {
+            let akey = self.items[idx].key;
+            for (ci, b) in blocks.iter().enumerate() {
+                if let ContentBlock::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } = b
+                {
+                    let t = self.tool_mut(id, name, Some((akey, ci)));
+                    t.tool_call_id = id.clone();
+                    t.tool_name = name.clone();
+                    t.block = Some((akey, ci));
+                    t.args = arguments.clone();
+                    if t.phase == ToolPhase::Streaming {
+                        t.phase = ToolPhase::Pending;
+                    }
+                }
             }
         }
     }
@@ -240,6 +427,7 @@ impl Transcript {
 
     fn message_update(&mut self, ev: &AssistantEvent) {
         let idx = self.streaming_assistant();
+        let akey = self.items[idx].key;
         let ItemBody::Assistant { blocks, .. } = &mut self.items[idx].body else {
             unreachable!()
         };
@@ -257,6 +445,7 @@ impl Transcript {
                 blocks[ci] = make;
             }
         };
+        let mut tool_change = None;
         match ev.kind.as_str() {
             "text_start" | "text_delta" | "text_end" => {
                 ensure(blocks, Block::Text(String::new()));
@@ -297,6 +486,7 @@ impl Transcript {
                     if let Some(v) = &ev.tool_name {
                         *name = v.clone();
                     }
+                    let mut final_args = None;
                     match &ev.tool_call {
                         Some(tc) if ev.kind == "toolcall_end" => {
                             if let ContentBlock::ToolCall {
@@ -308,62 +498,111 @@ impl Transcript {
                                 *id = i;
                                 *name = n;
                                 *arguments = a.to_string();
+                                final_args = Some(a);
                             }
                         }
                         _ => arguments.push_str(delta),
                     }
+                    tool_change = Some(ToolBlockChange {
+                        block: (akey, ci),
+                        id: id.clone(),
+                        name: name.clone(),
+                        delta: if final_args.is_none() {
+                            delta.to_owned()
+                        } else {
+                            String::new()
+                        },
+                        final_args,
+                    });
                 }
             }
             _ => {}
         }
-    }
-
-    fn tool_index(&mut self, id: &str, tool_name: &str, args: Option<&Value>) -> usize {
-        if let Some(i) = self.items.iter().rposition(
-            |i| matches!(&i.body, ItemBody::ToolExecution { tool_call_id, .. } if tool_call_id == id),
-        ) {
-            return i;
+        if let Some(c) = tool_change {
+            let t = self.tool_mut(&c.id, &c.name, Some(c.block));
+            t.block = Some(c.block);
+            if !c.id.is_empty() {
+                t.tool_call_id = c.id;
+            }
+            if !c.name.is_empty() {
+                t.tool_name = c.name;
+            }
+            match c.final_args {
+                Some(args) => {
+                    t.args = args;
+                    if t.phase == ToolPhase::Streaming {
+                        t.phase = ToolPhase::Pending;
+                    }
+                }
+                None => t.args_stream.push_str(&c.delta),
+            }
         }
-        self.push(ItemBody::ToolExecution {
-            tool_call_id: id.to_owned(),
-            tool_name: tool_name.to_owned(),
-            args: args.cloned().unwrap_or(Value::Null),
-            partial: None,
-            result: None,
-            is_error: false,
-            done: false,
-        })
     }
 
-    fn tool_event(&mut self, t: &ToolExecution, phase: ToolPhase) {
-        let idx = self.tool_index(
-            &t.tool_call_id,
-            t.tool_name.as_deref().unwrap_or(""),
-            t.args.as_ref(),
-        );
-        let ItemBody::ToolExecution {
-            partial,
-            result,
-            is_error,
-            done,
-            ..
-        } = &mut self.items[idx].body
-        else {
-            unreachable!()
+    /// The tool item for `id` (or for the tool-call `block`), created when
+    /// there is none yet.
+    fn tool_mut(
+        &mut self,
+        id: &str,
+        tool_name: &str,
+        block: Option<(u64, usize)>,
+    ) -> &mut ToolItem {
+        let found = self.items.iter().rposition(|i| match &i.body {
+            ItemBody::Tool(t) => {
+                (!id.is_empty() && t.tool_call_id == id) || (block.is_some() && t.block == block)
+            }
+            _ => false,
+        });
+        let idx = match found {
+            Some(i) => i,
+            None => self.push(ItemBody::Tool(Box::new(ToolItem {
+                tool_call_id: id.to_owned(),
+                tool_name: tool_name.to_owned(),
+                block,
+                args_stream: String::new(),
+                args: Value::Null,
+                phase: ToolPhase::Streaming,
+                partial: None,
+                result: None,
+                is_error: false,
+                duration_ms: None,
+            }))),
         };
+        match &mut self.items[idx].body {
+            ItemBody::Tool(t) => t,
+            _ => unreachable!(),
+        }
+    }
+
+    fn tool_event(&mut self, x: &ToolExecution, phase: ExecPhase) {
+        let t = self.tool_mut(&x.tool_call_id, x.tool_name.as_deref().unwrap_or(""), None);
+        if t.tool_name.is_empty()
+            && let Some(n) = &x.tool_name
+        {
+            t.tool_name = n.clone();
+        }
+        if let Some(a) = &x.args
+            && !a.is_null()
+        {
+            t.args = a.clone();
+        }
         match phase {
-            ToolPhase::Start => {}
-            ToolPhase::Update => *partial = t.partial_result.clone(),
-            ToolPhase::End => {
-                *result = t.result.clone();
-                *is_error = t.is_error.unwrap_or(false);
-                *done = true;
+            ExecPhase::Start => t.phase = ToolPhase::Running,
+            ExecPhase::Update => {
+                t.phase = ToolPhase::Running;
+                t.partial = x.partial_result.clone();
+            }
+            ExecPhase::End => {
+                t.result = x.result.clone();
+                t.is_error = x.is_error.unwrap_or(false);
+                t.duration_ms = x.duration_ms;
+                t.phase = ToolPhase::Done;
             }
         }
     }
 
     fn extension_ui(&mut self, req: &ExtensionUiRequest, raw: &Value) {
-        let s = |k: &str| req.extra.get(k).and_then(Value::as_str);
+        let s = |k: &str| req.str(k);
         match req.method.as_str() {
             "notify" => {
                 let level = match s("notifyType") {
@@ -373,42 +612,132 @@ impl Transcript {
                 };
                 self.push_notice(level, s("message").unwrap_or_default());
             }
-            "setStatus" | "setWidget" | "setTitle" => {
-                let key = match req.method.as_str() {
-                    "setStatus" => format!("status:{}", s("statusKey").unwrap_or("")),
-                    "setWidget" => format!("widget:{}", s("widgetKey").unwrap_or("")),
-                    _ => "title".to_owned(),
-                };
-                self.extension_status.insert(key, raw.clone());
+            "setStatus" => {
+                let key = s("statusKey").unwrap_or("").to_owned();
+                match s("statusText") {
+                    Some(text) => {
+                        self.extension.statuses.insert(key, text.to_owned());
+                    }
+                    None => {
+                        self.extension.statuses.remove(&key);
+                    }
+                }
             }
-            _ => {
-                let reason = if req.is_dialog() {
-                    "extension dialog (not supported yet)"
-                } else {
-                    "extension UI request"
-                };
-                self.push(ItemBody::Raw {
-                    record: raw.clone(),
-                    reason: reason.into(),
+            "setWidget" => {
+                let key = s("widgetKey").unwrap_or("").to_owned();
+                match req.extra.get("widgetLines").and_then(Value::as_array) {
+                    Some(lines) => {
+                        let lines = lines
+                            .iter()
+                            .map(|l| l.as_str().map_or_else(|| l.to_string(), str::to_owned))
+                            .collect();
+                        let below = s("widgetPlacement") == Some("belowEditor");
+                        self.extension.widgets.insert(key, Widget { lines, below });
+                    }
+                    None => {
+                        self.extension.widgets.remove(&key);
+                    }
+                }
+            }
+            "setTitle" => {
+                let title = s("title").unwrap_or_default().to_owned();
+                self.push_notice(
+                    NoticeLevel::Info,
+                    format!("extension set the title: {title}"),
+                );
+                self.extension.title = Some(title);
+            }
+            "set_editor_text" => {
+                self.push_notice(
+                    NoticeLevel::Info,
+                    format!(
+                        "extension set the editor text: {}",
+                        s("text").unwrap_or_default()
+                    ),
+                );
+            }
+            _ if req.is_dialog() => {
+                self.push(ItemBody::ExtensionDialog {
+                    request_id: req.id.clone(),
+                    method: req.method.clone(),
+                    raw: raw.clone(),
+                    response: None,
                 });
             }
+            _ => self.push_raw(raw.clone(), "unknown extension UI method"),
         }
+    }
+
+    fn queue_update(&mut self, q: &QueueUpdate) {
+        self.queue = Queue {
+            steering: q.steering.clone(),
+            follow_up: q.follow_up.clone(),
+        };
     }
 
     /// JSON view of the transcript for UI bindings (`$.current`).
     pub fn to_value(&self) -> Value {
+        let ext = &self.extension;
+        let statuses: Vec<Value> = ext
+            .statuses
+            .iter()
+            .map(|(k, v)| json!({"key": k, "text": v}))
+            .collect();
+        let widgets: Vec<Value> = ext
+            .widgets
+            .iter()
+            .map(|(k, w)| {
+                json!({"key": k, "lines": w.lines,
+                    "placement": if w.below { "belowEditor" } else { "aboveEditor" }})
+            })
+            .collect();
+        let widget_text = |below: bool| {
+            ext.widgets
+                .values()
+                .filter(|w| w.below == below)
+                .flat_map(|w| w.lines.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let status_text = ext
+            .statuses
+            .values()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let above = widget_text(false);
+        let below = widget_text(true);
+        let lines = |q: &[String]| {
+            q.iter()
+                .map(|m| one_line(m, 200))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         json!({
             "items": self.items.iter().map(Item::to_value).collect::<Vec<_>>(),
             "streaming": self.streaming,
             "state": self.state.clone().unwrap_or(Value::Null),
-            "extension_status": Value::Object(
-                self.extension_status.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-            ),
+            "extension": {
+                "statuses": statuses,
+                "status_text": status_text,
+                "widgets": widgets,
+                "widgets_above_text": above,
+                "widgets_below_text": below,
+                "title": ext.title,
+                "visible": !status_text.is_empty() || !above.is_empty(),
+            },
+            "queue": {
+                "steering": self.queue.steering,
+                "follow_up": self.queue.follow_up,
+                "steering_text": lines(&self.queue.steering),
+                "follow_up_text": lines(&self.queue.follow_up),
+                "pending": !self.queue.steering.is_empty() || !self.queue.follow_up.is_empty(),
+            },
         })
     }
 }
 
-enum ToolPhase {
+enum ExecPhase {
     Start,
     Update,
     End,
@@ -504,7 +833,7 @@ pub fn apply(t: &mut Transcript, line: &Line) {
         }
         Kind::AgentStart => t.streaming = true,
         Kind::AgentSettled { aborted } => {
-            t.streaming = false;
+            t.settle();
             if *aborted {
                 t.push_notice(NoticeLevel::Info, "aborted");
             }
@@ -512,28 +841,178 @@ pub fn apply(t: &mut Transcript, line: &Line) {
         Kind::AgentEnd | Kind::TurnStart | Kind::TurnEnd => {}
         Kind::MessageStart(m) => {
             if m.role == "toolResult" {
-                return; // shown through its tool execution item
+                return; // shown through its tool item
             }
             t.message_start(m, &record.raw["message"]);
         }
         Kind::MessageUpdate(ev) => t.message_update(ev),
         Kind::MessageEnd(m) => t.message_end(m, &record.raw["message"]),
-        Kind::ToolExecutionStart(x) => t.tool_event(x, ToolPhase::Start),
-        Kind::ToolExecutionUpdate(x) => t.tool_event(x, ToolPhase::Update),
-        Kind::ToolExecutionEnd(x) => t.tool_event(x, ToolPhase::End),
+        Kind::ToolExecutionStart(x) => t.tool_event(x, ExecPhase::Start),
+        Kind::ToolExecutionUpdate(x) => t.tool_event(x, ExecPhase::Update),
+        Kind::ToolExecutionEnd(x) => t.tool_event(x, ExecPhase::End),
         Kind::ExtensionUiRequest(req) => t.extension_ui(req, &record.raw),
-        Kind::Unknown => {
-            t.push(ItemBody::Raw {
-                record: record.raw.clone(),
-                reason: "unknown record type".into(),
-            });
-        }
+        Kind::QueueUpdate(q) => t.queue_update(q),
+        Kind::Unknown => t.push_unknown(record.raw.clone()),
         Kind::Malformed { error } => {
-            t.push(ItemBody::Raw {
-                record: record.raw.clone(),
-                reason: format!("could not parse: {error}"),
-            });
+            t.push_raw(record.raw.clone(), format!("could not parse: {error}"))
         }
+    }
+}
+
+/// The first non-empty line of `s`, trimmed, at most `max` characters
+/// (`…` marks a cut or further lines).
+pub fn one_line(s: &str, max: usize) -> String {
+    let mut lines = s.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or("");
+    let more = lines.next().is_some();
+    let mut out: String = first.chars().take(max).collect();
+    if first.chars().count() > max || more {
+        out.push('…');
+    }
+    out
+}
+
+/// At most `max_lines` lines of `s`, with a note on what was left out.
+fn cap_lines(s: &str, max_lines: usize, max_chars: usize) -> String {
+    let total = s.lines().count();
+    let mut out = String::new();
+    let mut shown = 0;
+    for l in s.lines() {
+        if shown == max_lines || out.len() + l.len() > max_chars {
+            break;
+        }
+        if shown > 0 {
+            out.push('\n');
+        }
+        out.push_str(l);
+        shown += 1;
+    }
+    if shown < total {
+        out.push_str(&format!("\n… ({} more lines)", total - shown));
+    }
+    out
+}
+
+/// A one-line description of a tool call from its arguments.
+fn tool_summary(args: &Value, stream: &str) -> String {
+    const KEYS: &[&str] = &[
+        "command",
+        "path",
+        "file_path",
+        "pattern",
+        "query",
+        "url",
+        "description",
+    ];
+    let s = match args {
+        Value::Object(o) => KEYS
+            .iter()
+            .find_map(|k| o.get(*k).and_then(Value::as_str))
+            .or_else(|| o.values().find_map(Value::as_str))
+            .map(str::to_owned)
+            .unwrap_or_else(|| args.to_string()),
+        Value::Null => stream.to_owned(),
+        other => other.to_string(),
+    };
+    one_line(&s, 120)
+}
+
+fn format_duration(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.1} s", ms as f64 / 1000.)
+    }
+}
+
+/// Text of a tool result's `content` blocks.
+fn result_content_text(r: &Value) -> String {
+    let Some(c) = r.get("content") else {
+        return String::new();
+    };
+    match c {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a
+            .iter()
+            .cloned()
+            .map(ContentBlock::from_value)
+            .map(|b| match b {
+                ContentBlock::Text { text } => text,
+                ContentBlock::Image { mime_type } => format!("[image {mime_type}]"),
+                other => block_value(&other).to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => other.to_string(),
+    }
+}
+
+impl ToolItem {
+    fn status(&self) -> &'static str {
+        match self.phase {
+            ToolPhase::Streaming => "streaming",
+            ToolPhase::Pending => "pending",
+            ToolPhase::Running => "running",
+            ToolPhase::Done if self.is_error => "error",
+            ToolPhase::Done => "done",
+            ToolPhase::Interrupted => "interrupted",
+        }
+    }
+
+    fn to_value(&self, m: &mut Map<String, Value>) {
+        let mut put = |k: &str, v: Value| {
+            m.insert(k.into(), v);
+        };
+        let args_text = if self.args.is_null() {
+            self.args_stream.clone()
+        } else {
+            serde_json::to_string_pretty(&self.args).unwrap_or_default()
+        };
+        let result_text = self
+            .result
+            .as_ref()
+            .or(self.partial.as_ref())
+            .map(result_content_text)
+            .unwrap_or_default();
+        let duration = self.duration_ms.map(format_duration);
+        let status = self.status();
+        let status_text = match self.phase {
+            ToolPhase::Streaming => "preparing…".to_owned(),
+            ToolPhase::Pending => "waiting…".to_owned(),
+            ToolPhase::Running => "running…".to_owned(),
+            ToolPhase::Interrupted => "interrupted".to_owned(),
+            ToolPhase::Done => match (&duration, self.is_error) {
+                (Some(d), true) => format!("error · {d}"),
+                (Some(d), false) => d.clone(),
+                (None, true) => "error".to_owned(),
+                (None, false) => "done".to_owned(),
+            },
+        };
+        put("kind", json!("tool"));
+        put("tool_call_id", json!(self.tool_call_id));
+        put("tool_name", json!(self.tool_name));
+        put("args", self.args.clone());
+        put("args_text", json!(cap_lines(&args_text, 200, 20_000)));
+        put(
+            "summary",
+            json!(tool_summary(&self.args, &self.args_stream)),
+        );
+        put("status", json!(status));
+        put("status_text", json!(status_text));
+        put("running", json!(!self.phase.is_finished()));
+        put("done", json!(self.phase.is_finished()));
+        put("interrupted", json!(self.phase == ToolPhase::Interrupted));
+        put(
+            "succeeded",
+            json!(self.phase == ToolPhase::Done && !self.is_error),
+        );
+        put("partial", self.partial.clone().unwrap_or(Value::Null));
+        put("result", self.result.clone().unwrap_or(Value::Null));
+        put("result_text", json!(cap_lines(&result_text, 200, 20_000)));
+        put("result_preview", json!(one_line(&result_text, 120)));
+        put("is_error", json!(self.is_error));
+        put("duration_ms", json!(self.duration_ms));
+        put("duration", json!(duration));
     }
 }
 
@@ -597,50 +1076,51 @@ impl Item {
                 put(&mut m, "text", json!(text));
                 put(&mut m, "record", raw.clone());
             }
-            ItemBody::ToolExecution {
-                tool_call_id,
-                tool_name,
-                args,
-                partial,
-                result,
-                is_error,
-                done,
+            ItemBody::Tool(t) => t.to_value(&mut m),
+            ItemBody::ExtensionDialog {
+                request_id,
+                method,
+                raw,
+                response,
             } => {
-                put(&mut m, "kind", json!("tool"));
-                put(&mut m, "tool_call_id", json!(tool_call_id));
-                put(&mut m, "tool_name", json!(tool_name));
-                put(&mut m, "args", args.clone());
-                put(&mut m, "partial", partial.clone().unwrap_or(Value::Null));
-                put(&mut m, "result", result.clone().unwrap_or(Value::Null));
-                let result_text = result
-                    .as_ref()
-                    .or(partial.as_ref())
-                    .and_then(|r| r.get("content"))
-                    .map(|c| {
-                        Content::Blocks(
-                            c.as_array()
-                                .cloned()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(ContentBlock::from_value)
-                                .collect(),
-                        )
-                        .text()
+                let s = |k: &str| raw.get(k).cloned().unwrap_or(Value::Null);
+                let options = raw
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .map(|o| o.as_str().map_or_else(|| o.to_string(), str::to_owned))
+                            .collect::<Vec<_>>()
+                            .join(" · ")
                     })
                     .unwrap_or_default();
-                put(&mut m, "result_text", json!(result_text));
-                put(&mut m, "is_error", json!(is_error));
-                put(&mut m, "done", json!(done));
+                put(&mut m, "kind", json!("extension_ui"));
+                put(&mut m, "request_id", json!(request_id));
+                put(&mut m, "method", json!(method));
+                put(&mut m, "title", s("title"));
+                put(&mut m, "message", s("message"));
+                put(&mut m, "options", s("options"));
+                put(&mut m, "options_text", json!(options));
+                put(&mut m, "input_placeholder", s("placeholder"));
+                put(&mut m, "prefill", s("prefill"));
+                put(&mut m, "timeout_ms", s("timeout"));
+                put(&mut m, "response", json!(response));
+                put(&mut m, "pending", json!(response.is_none()));
+                put(&mut m, "record", raw.clone());
             }
-            ItemBody::Raw { record, reason } => {
+            ItemBody::Raw { records, reason } => {
+                let last = records.last().cloned().unwrap_or(Value::Null);
                 put(&mut m, "kind", json!("raw"));
                 put(
                     &mut m,
                     "type",
-                    record.get("type").cloned().unwrap_or(Value::Null),
+                    last.get("type").cloned().unwrap_or(Value::Null),
                 );
                 put(&mut m, "reason", json!(reason));
-                put(&mut m, "record", record.clone());
+                put(&mut m, "count", json!(records.len()));
+                put(&mut m, "grouped", json!(records.len() > 1));
+                put(&mut m, "records", json!(records));
+                put(&mut m, "record", last);
             }
             ItemBody::Text { text } => {
                 put(&mut m, "kind", json!("text"));
@@ -649,6 +1129,8 @@ impl Item {
             ItemBody::Notice { level, text } => {
                 put(&mut m, "kind", json!("notice"));
                 put(&mut m, "level", json!(level.as_str()));
+                put(&mut m, "is_warning", json!(*level == NoticeLevel::Warning));
+                put(&mut m, "is_error", json!(*level == NoticeLevel::Error));
                 put(&mut m, "text", json!(text));
             }
         }
@@ -672,171 +1154,4 @@ impl Block {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::framing::Framer;
-
-    const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/pi-session.jsonl");
-
-    fn fixture_lines() -> Vec<Line> {
-        let mut f = Framer::new(0);
-        f.push(FIXTURE)
-            .into_iter()
-            .map(|fr| Line::parse(&fr.bytes))
-            .collect()
-    }
-
-    fn assistants(t: &Transcript) -> Vec<(String, String)> {
-        t.items
-            .iter()
-            .filter(|i| matches!(i.body, ItemBody::Assistant { .. }))
-            .map(|i| {
-                let v = i.to_value();
-                (
-                    v["text"].as_str().unwrap().to_owned(),
-                    v["thinking"].as_str().unwrap().to_owned(),
-                )
-            })
-            .collect()
-    }
-
-    #[test]
-    fn fixture_full_stream() {
-        let mut t = Transcript::new();
-        for l in fixture_lines() {
-            apply(&mut t, &l);
-        }
-        assert!(!t.streaming);
-        let users: Vec<_> = t
-            .items
-            .iter()
-            .filter_map(|i| match &i.body {
-                ItemBody::User { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(users.len(), 3);
-        assert_eq!(users[0], "say hi in one word");
-        let a = assistants(&t);
-        assert_eq!(a[0].0, "Hi");
-        assert_eq!(a.last().unwrap().0, "No");
-        assert!(a.last().unwrap().1.contains("17 times"));
-        // The bash prompt produced one tool execution with output.
-        let tools: Vec<_> = t
-            .items
-            .iter()
-            .filter(|i| matches!(i.body, ItemBody::ToolExecution { done: true, .. }))
-            .collect();
-        assert_eq!(tools.len(), 1);
-        assert!(
-            tools[0].to_value()["result_text"]
-                .as_str()
-                .unwrap()
-                .contains("hi")
-        );
-        // No streaming assistant left open.
-        assert!(t.items.iter().all(|i| !matches!(
-            i.body,
-            ItemBody::Assistant {
-                streaming: true,
-                ..
-            }
-        )));
-        assert!(t.state.is_some());
-        assert!(t.extension_status.contains_key("widget:process-uptime"));
-    }
-
-    #[test]
-    fn streaming_text_accumulates_before_end() {
-        let mut t = Transcript::new();
-        let lines = fixture_lines();
-        // Stop right after the thinking deltas, before thinking_end.
-        let cut = lines
-            .iter()
-            .position(|l| matches!(l, Line::Json(r) if r.raw["assistantMessageEvent"]["type"] == "thinking_end"))
-            .unwrap();
-        for l in &lines[..cut] {
-            apply(&mut t, l);
-        }
-        let last = t
-            .items
-            .iter()
-            .rev()
-            .find(|i| matches!(i.body, ItemBody::Assistant { .. }))
-            .unwrap();
-        let v = last.to_value();
-        assert_eq!(v["streaming"], true);
-        assert!(
-            v["thinking"]
-                .as_str()
-                .unwrap()
-                .starts_with("I'm checking whether 391")
-        );
-        assert!(t.streaming);
-    }
-
-    #[test]
-    fn get_messages_snapshot_matches_stream() {
-        let lines = fixture_lines();
-        let messages = lines
-            .iter()
-            .find_map(|l| match l {
-                Line::Json(r) if r.raw["command"] == "get_messages" => {
-                    Some(r.raw["data"]["messages"].as_array().unwrap().clone())
-                }
-                _ => None,
-            })
-            .unwrap();
-        let mut snap = Transcript::new();
-        snap.reset_from_messages(&messages);
-        let mut live = Transcript::new();
-        for l in &lines {
-            apply(&mut live, l);
-        }
-        assert_eq!(assistants(&snap), assistants(&live));
-    }
-
-    #[test]
-    fn placeholder_for_in_flight_stream_is_replaced_by_end() {
-        let lines = fixture_lines();
-        // Start in the middle of the last assistant message (after a few deltas).
-        let start = lines
-            .iter()
-            .position(|l| matches!(l, Line::Json(r) if r.raw["assistantMessageEvent"]["type"] == "thinking_delta"))
-            .unwrap()
-            + 2;
-        let mut t = Transcript::new();
-        for l in &lines[start..] {
-            apply(&mut t, l);
-        }
-        let a: Vec<_> = t
-            .items
-            .iter()
-            .filter(|i| matches!(i.body, ItemBody::Assistant { .. }))
-            .collect();
-        assert_eq!(a.len(), 1);
-        let v = a[0].to_value();
-        assert_eq!(v["placeholder"], false);
-        assert_eq!(v["streaming"], false);
-        assert_eq!(v["text"], "No");
-        assert!(v["thinking"].as_str().unwrap().starts_with("I'm checking"));
-    }
-
-    #[test]
-    fn unknown_malformed_and_text_lines_are_shown() {
-        let mut t = Transcript::new();
-        for raw in [
-            &b"{\"type\":\"future_event\",\"x\":1}"[..],
-            b"{\"type\":\"message_end\",\"message\":\"oops\"}",
-            b"Warning: something on stderr",
-        ] {
-            apply(&mut t, &Line::parse(raw));
-        }
-        let kinds: Vec<_> = t
-            .items
-            .iter()
-            .map(|i| i.to_value()["kind"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(kinds, vec!["raw", "raw", "text"]);
-    }
-}
+mod tests;

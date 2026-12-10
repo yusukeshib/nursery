@@ -7,12 +7,14 @@ use anyhow::Result;
 use futures::io::{AsyncRead, AsyncWrite};
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use pi_deck_core::protocol::Line;
+use pi_deck_core::sync::ConnState;
 use pi_deck_core::sync::Update;
 use pi_deck_core::transport::{
     Attachment, RunSpec, SessionInfo, SessionRef, SessionState, SessionStatus, SharedTransport,
     Transport, parse_list,
 };
-use pi_deck_core::ui::ActionSpec;
+use pi_deck_core::ui::path::{self, Scope};
+use pi_deck_core::ui::{ActionSpec, Node, NodeKind};
 use serde_json::{Value, json};
 
 use super::DeckView;
@@ -489,4 +491,247 @@ fn feeding_records_updates_the_view_model(cx: &mut TestAppContext) {
             d["current"]["items"].as_array().unwrap().len()
         );
     });
+}
+
+fn find_node<'a>(n: &'a Node, id: &str) -> Option<&'a Node> {
+    if n.id == id {
+        return Some(n);
+    }
+    n.children.iter().find_map(|c| find_node(c, id))
+}
+
+/// A node of the built-in definition (layout or templates).
+fn builtin_node(id: &str) -> Node {
+    let def = crate::definition::builtin();
+    find_node(&def.layout, id)
+        .or_else(|| def.templates.iter().find_map(|t| find_node(&t.layout, id)))
+        .cloned()
+        .unwrap_or_else(|| panic!("no node {id}"))
+}
+
+/// Evaluates a `disabled` condition of the built-in layout against the
+/// view's data.
+fn disabled(cx: &mut VisualTestContext, view: &Entity<DeckView>, id: &str) -> bool {
+    let node = builtin_node(id);
+    let cond = match &node.kind {
+        NodeKind::Textarea(p) => p.disabled.clone(),
+        NodeKind::Button(p) => p.disabled.clone(),
+        other => panic!("{id} is {other:?}"),
+    }
+    .unwrap_or_else(|| panic!("{id} has no disabled condition"));
+    let d = data(cx, view);
+    path::condition(&cond, Scope::new(&d))
+}
+
+fn writes_of(fake: &Fake, ty: &str) -> Vec<Value> {
+    fake.log(|l| {
+        l.writes
+            .iter()
+            .filter(|(_, v)| v["type"] == ty)
+            .map(|(_, v)| v.clone())
+            .collect()
+    })
+}
+
+fn open_s1(cx: &mut VisualTestContext, view: &Entity<DeckView>) {
+    action(
+        cx,
+        view,
+        json!({"name": "open_session", "host": "local", "session": "s1"}),
+        None,
+    );
+}
+
+fn apply(cx: &mut VisualTestContext, view: &Entity<DeckView>, updates: Vec<Update>) {
+    view.update(cx, |v, cx| v.apply_updates(updates, cx));
+    cx.run_until_parked();
+}
+
+fn set_input(cx: &mut VisualTestContext, view: &Entity<DeckView>, text: &str) {
+    let state = view.read_with(cx, |v, _| v.inputs["input"].clone());
+    cx.update(|window, cx| state.update(cx, |s, cx| s.set_value(text, window, cx)));
+}
+
+fn input_text(cx: &mut VisualTestContext, view: &Entity<DeckView>) -> String {
+    view.read_with(cx, |v, cx| v.inputs["input"].read(cx).value().to_string())
+}
+
+fn submit(cx: &mut VisualTestContext, view: &Entity<DeckView>) {
+    cx.update(|window, cx| view.update(cx, |v, cx| v.submit("input", window, cx)));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn cancel_answers_an_extension_dialog(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake);
+    open_s1(cx, &view);
+    apply(
+        cx,
+        &view,
+        vec![
+            Update::Reset { messages: vec![] },
+            line(
+                json!({"type": "extension_ui_request", "id": "req-7", "method": "confirm",
+                "title": "Clear session?", "message": "All messages will be lost.", "timeout": 60000}),
+            ),
+        ],
+    );
+    let d = data(cx, &view);
+    let item = d["current"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "extension_ui")
+        .cloned()
+        .expect("dialog item");
+    assert_eq!(item["pending"], true);
+    // The default template's Cancel button, run with its item.
+    let cancel = builtin_node("ext-cancel");
+    let NodeKind::Button(button) = &cancel.kind else {
+        panic!("ext-cancel is not a button")
+    };
+    let cond = button.disabled.clone().unwrap();
+    assert!(!path::condition(&cond, Scope::new(&d).with_item(&item)));
+    action(
+        cx,
+        &view,
+        serde_json::to_value(&button.action).unwrap(),
+        Some(item),
+    );
+    // Exactly the documented response, with the request's id (not a pd-<n>).
+    assert_eq!(
+        writes_of(&fake, "extension_ui_response"),
+        [json!({"type": "extension_ui_response", "id": "req-7", "cancelled": true})]
+    );
+    let d = data(cx, &view);
+    let item = d["current"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "extension_ui")
+        .cloned()
+        .unwrap();
+    assert_eq!(item["response"], "cancelled");
+    assert_eq!(item["pending"], false);
+    assert!(path::condition(&cond, Scope::new(&d).with_item(&item)));
+}
+
+#[gpui_kit::test]
+fn composer_is_disabled_while_not_connected(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake);
+    open_s1(cx, &view);
+    // Connecting: the fake attachment never answers get_messages.
+    let d = data(cx, &view);
+    assert_eq!(d["session"]["status"], "connecting");
+    assert_eq!(d["session"]["connected"], false);
+    for id in ["input", "send", "steer", "abort"] {
+        assert!(disabled(cx, &view, id), "{id} enabled while connecting");
+    }
+    // Enter does nothing and the text stays.
+    set_input(cx, &view, "hello");
+    submit(cx, &view);
+    assert!(writes_of(&fake, "prompt").is_empty());
+    assert_eq!(input_text(cx, &view), "hello");
+
+    // Synced: enabled; Enter sends and clears.
+    apply(cx, &view, vec![Update::Reset { messages: vec![] }]);
+    assert_eq!(data(cx, &view)["session"]["connected"], true);
+    for id in ["input", "send"] {
+        assert!(!disabled(cx, &view, id), "{id} disabled while live");
+    }
+    assert!(disabled(cx, &view, "abort"), "nothing to abort");
+    submit(cx, &view);
+    assert_eq!(
+        writes_of(&fake, "prompt"),
+        [json!({"type": "prompt", "message": "hello", "id": "pd-3"})]
+    );
+    assert_eq!(input_text(cx, &view), "");
+    apply(cx, &view, vec![line(json!({"type": "agent_start"}))]);
+    assert!(!disabled(cx, &view, "abort"));
+    assert!(!disabled(cx, &view, "steer"));
+
+    // Reconnecting: disabled again, with the offset in the status.
+    apply(
+        cx,
+        &view,
+        vec![Update::State(ConnState::Reconnecting { offset: 4242 })],
+    );
+    let d = data(cx, &view);
+    assert_eq!(d["session"]["status"], "reconnecting");
+    assert_eq!(d["session"]["reconnect_offset"], 4242);
+    assert_eq!(d["session"]["status_text"], "reconnecting from offset 4242");
+    for id in ["input", "steer", "abort"] {
+        assert!(disabled(cx, &view, id), "{id} enabled while reconnecting");
+    }
+    set_input(cx, &view, "later");
+    // Even if a disabled button's action runs, the prompt is not sent.
+    action(
+        cx,
+        &view,
+        json!({"name": "send_prompt", "input": "input"}),
+        None,
+    );
+    assert_eq!(writes_of(&fake, "prompt").len(), 1);
+    assert_eq!(input_text(cx, &view), "later");
+
+    // Live again, then the session exits.
+    apply(cx, &view, vec![Update::State(ConnState::Live)]);
+    assert!(!disabled(cx, &view, "input"));
+    apply(
+        cx,
+        &view,
+        vec![Update::State(ConnState::Exited(SessionStatus {
+            state: SessionState::Stopped("killed".into()),
+            output_bytes: 0,
+            exit_code: Some(143),
+        }))],
+    );
+    let d = data(cx, &view);
+    assert_eq!(d["session"]["status"], "exited");
+    assert_eq!(d["session"]["exited"], true);
+    assert_eq!(d["session"]["running"], false);
+    assert_eq!(d["session"]["exit_code"], 143);
+    assert_eq!(d["session"]["status_text"], "session killed, exit code 143");
+    assert_eq!(d["current"]["streaming"], false);
+    assert!(disabled(cx, &view, "input"));
+
+    // A driver error.
+    apply(
+        cx,
+        &view,
+        vec![Update::State(ConnState::Error(
+            "attach failed: boom".into(),
+        ))],
+    );
+    let d = data(cx, &view);
+    assert_eq!(d["session"]["status"], "error");
+    assert_eq!(d["session"]["error"], "attach failed: boom");
+    assert!(disabled(cx, &view, "input"));
+}
+
+#[gpui_kit::test]
+fn collapsible_state_is_per_session(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake);
+    open_s1(cx, &view);
+    view.update(cx, |v, cx| {
+        v.set_expanded(
+            "transcript-3-tool".into(),
+            true,
+            Some(("transcript".into(), 99)),
+            cx,
+        )
+    });
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.expanded.get("transcript-3-tool"), Some(&true))
+    });
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "local", "session": "s2"}),
+        None,
+    );
+    view.read_with(cx, |v, _| assert!(v.expanded.is_empty()));
 }

@@ -5,17 +5,19 @@ use std::rc::Rc;
 
 use gpui_kit::component::bubble::{Bubble, BubbleVariant};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::message::MessageAlignment;
 use gpui_kit::component::select::Select;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _};
+use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::*;
 use pi_deck_core::ui::path::{self, Scope};
 use pi_deck_core::ui::{
-    ActionSpec, Align, BubbleSide, ButtonVariant, ContainerProps, Direction, Justify, Node,
-    NodeKind, Template, TextSize, Tone, Weight, select_template,
+    ActionSpec, Align, BubbleSide, ButtonVariant, CollapsibleProps, ContainerProps, Direction,
+    Justify, Node, NodeKind, Template, TextSize, Tone, Weight, markdown, select_template,
 };
 use serde_json::Value;
 
@@ -36,6 +38,10 @@ pub struct Env {
     pub selects: Rc<HashMap<String, Entity<OptionSelect>>>,
     pub templates: Rc<Vec<Template>>,
     pub lists: Rc<HashMap<String, ListSnapshot>>,
+    /// Collapsibles the user toggled: element id → open.
+    pub expanded: Rc<HashMap<SharedString, bool>>,
+    /// The virtual list and index of the item being rendered.
+    pub list_item: Option<(SharedString, usize)>,
 }
 
 impl Env {
@@ -128,9 +134,18 @@ fn container(base: Div, props: &ContainerProps, cx: &App) -> Div {
     d
 }
 
+/// Whether `node` is shown (its `visible` condition holds, if any).
+fn shown(node: &Node, env: &Env) -> bool {
+    node.visible
+        .as_ref()
+        .is_none_or(|cond| path::condition(cond, env.scope()))
+}
+
+/// The visible children (hidden ones take no space, not even a gap).
 fn children(node: &Node, env: &Env, cx: &App) -> Vec<AnyElement> {
     node.children
         .iter()
+        .filter(|c| shown(c, env))
         .map(|c| render_node(c, env, cx))
         .collect()
 }
@@ -168,6 +183,100 @@ fn raw_json(v: &Value, max_lines: Option<u32>, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// A collapsible block: `header` always, `body` while open. Clicking the
+/// header toggles the open state kept by the view under `key`.
+fn collapsible(
+    key: SharedString,
+    open: bool,
+    props: &CollapsibleProps,
+    header: AnyElement,
+    body: impl FnOnce() -> Vec<AnyElement>,
+    env: &Env,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let icon = if open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    let mut head = div()
+        .id(SharedString::from(format!("{key}-toggle")))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .cursor_pointer()
+        .child(Icon::new(icon).xsmall().text_color(theme.muted_foreground))
+        .child(div().flex_1().min_w_0().child(header));
+    if let Some(view) = env.view.clone() {
+        let list_item = env.list_item.clone();
+        head = head.on_click(move |_: &ClickEvent, _window: &mut Window, cx: &mut App| {
+            let _ = view.update(cx, |v, cx| {
+                v.set_expanded(key.clone(), !open, list_item.clone(), cx)
+            });
+        });
+    }
+    let mut c = Collapsible::new().open(open).child(head.test_support());
+    if open {
+        for b in body() {
+            c = c.content(b);
+        }
+    }
+    if let Some(g) = props.gap {
+        c = c.gap(px(g));
+    }
+    if let Some(p) = props.padding {
+        c = c.p(px(p));
+    }
+    if props.border {
+        let color = props
+            .tone
+            .map_or(theme.border, |t| tone_color(t, cx).opacity(0.6));
+        c = c.border_1().border_color(color).rounded(px(6.));
+    }
+    if let Some(bg) = props.background {
+        c = c.bg(tone_background(bg, cx));
+    }
+    c.into_any_element()
+}
+
+/// Items without a template: a collapsed raw-JSON row.
+fn untemplated(item: &Value, env: &Env, cx: &App) -> AnyElement {
+    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("item");
+    let key = env.element_id("untemplated");
+    let open = env.expanded.get(&key).copied().unwrap_or(false);
+    let t = cx.theme();
+    let header = div()
+        .flex()
+        .flex_row()
+        .gap(px(6.))
+        .items_center()
+        .child(Tag::warning().child(kind.to_owned()))
+        .child(
+            div()
+                .text_sm()
+                .text_color(t.muted_foreground)
+                .child("no template"),
+        )
+        .into_any_element();
+    let props = CollapsibleProps {
+        gap: Some(4.),
+        padding: Some(6.),
+        border: true,
+        ..Default::default()
+    };
+    collapsible(
+        key,
+        open,
+        &props,
+        header,
+        || vec![raw_json(item, Some(40), cx)],
+        env,
+        cx,
+    )
+}
+
 /// Element-id fragment for a list item: its `key` (strings without quotes).
 fn item_key(item: &Value) -> String {
     match item.get("key") {
@@ -178,9 +287,7 @@ fn item_key(item: &Value) -> String {
 }
 
 pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
-    if let Some(cond) = &node.visible
-        && !path::condition(cond, env.scope())
-    {
+    if !shown(node, env) {
         return div().into_any_element();
     }
     let theme = cx.theme();
@@ -279,9 +386,43 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             }
             d.into_any_element()
         }
-        NodeKind::Markdown(p) => TextView::markdown(env.element_id(&node.id), env.text(&p.text))
-            .selectable(true)
-            .into_any_element(),
+        NodeKind::Markdown(p) => {
+            let text = env.text(&p.text);
+            let text = if p.breaks {
+                markdown::hard_breaks(&text)
+            } else {
+                text
+            };
+            TextView::markdown(env.element_id(&node.id), text)
+                .selectable(true)
+                .into_any_element()
+        }
+        NodeKind::Collapsible(p) => {
+            let key = env.element_id(&node.id);
+            let open = env.expanded.get(&key).copied().unwrap_or_else(|| {
+                p.open
+                    .as_ref()
+                    .is_some_and(|c| path::condition(c, env.scope()))
+            });
+            let mut kids = node.children.iter();
+            let header = match kids.next() {
+                Some(h) => render_node(h, env, cx),
+                None => div().into_any_element(),
+            };
+            collapsible(
+                key,
+                open,
+                p,
+                header,
+                || {
+                    kids.filter(|c| shown(c, env))
+                        .map(|c| render_node(c, env, cx))
+                        .collect()
+                },
+                env,
+                cx,
+            )
+        }
         NodeKind::Badge(p) => {
             let tag = match p.tone {
                 Some(Tone::Accent) => Tag::primary(),
@@ -296,7 +437,11 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
         NodeKind::RawJson(p) => raw_json(path::eval(&p.value, env.scope()), p.max_lines, cx),
         NodeKind::Textarea(p) => match (env.item.is_none(), env.inputs.get(&node.id)) {
             (true, Some(state)) => {
-                let mut d = div().child(Textarea::new(state));
+                let disabled = p
+                    .disabled
+                    .as_ref()
+                    .is_some_and(|d| path::condition(d, env.scope()));
+                let mut d = div().child(Textarea::new(state).disabled(disabled));
                 if p.grow {
                     d = d.flex_1().min_w_0();
                 }
@@ -341,16 +486,18 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             let item_env = env.clone();
             let gap = p.gap.unwrap_or(0.);
             let padding = p.padding.unwrap_or(0.);
+            let list_id: SharedString = node.id.clone().into();
             let l = list(state, move |ix, _window, cx| {
                 let Some(item) = items.get(ix) else {
                     return div().into_any_element();
                 };
                 let mut env = item_env.clone();
-                env.prefix = format!("item-{}-", item_key(item)).into();
+                env.prefix = format!("{list_id}-{}-", item_key(item)).into();
                 env.item = Some(Rc::new(item.clone()));
+                env.list_item = Some((list_id.clone(), ix));
                 let body = match select_template(&env.templates, item, &env.data) {
                     Some(t) => render_node(&t.layout, &env, cx),
-                    None => raw_json(item, Some(20), cx),
+                    None => untemplated(item, &env, cx),
                 };
                 div()
                     .px(px(padding))

@@ -20,7 +20,7 @@ use futures::io::AsyncRead;
 use futures::{StreamExt, pin_mut};
 use pi_deck_core::protocol::command;
 use pi_deck_core::reducer::{ItemBody, Transcript};
-use pi_deck_core::sync::{Update, run_session};
+use pi_deck_core::sync::{ConnState, Update, run_session};
 use pi_deck_core::transport::{
     Attachment, CliTransport, RunSpec, SessionInfo, SessionRef, SessionStatus, Transport,
 };
@@ -240,10 +240,10 @@ fn open_sync_and_resume_by_offset() {
                 .expect("synced from get_messages");
             assert_eq!(reset, 2, "snapshot has the first exchange");
             assert!(
-                second.updates.iter().any(|u| matches!(
-                    u,
-                    Update::Notice { text, .. } if text.starts_with("reconnecting from offset")
-                )),
+                second
+                    .updates
+                    .iter()
+                    .any(|u| matches!(u, Update::State(ConnState::Reconnecting { .. }))),
                 "reconnected: {:#?}",
                 second.updates
             );

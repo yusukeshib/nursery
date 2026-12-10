@@ -1,0 +1,590 @@
+use super::*;
+use crate::framing::Framer;
+
+const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/pi-session.jsonl");
+/// Recorded on yusuke-t4-3 (pi 1.9.0): a shell tool call with output, a read
+/// of a missing file (tool error), a steering message sent during a tool
+/// call (`queue_update`), and a run aborted during a tool execution.
+const TOOLS_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/pi-session-tools.jsonl");
+
+fn lines_of(bytes: &[u8]) -> Vec<Line> {
+    let mut f = Framer::new(0);
+    f.push(bytes)
+        .into_iter()
+        .map(|fr| Line::parse(&fr.bytes))
+        .collect()
+}
+
+fn fixture_lines() -> Vec<Line> {
+    lines_of(FIXTURE)
+}
+
+fn line(v: Value) -> Line {
+    Line::parse(v.to_string().as_bytes())
+}
+
+fn replay(lines: &[Line]) -> Transcript {
+    let mut t = Transcript::new();
+    for l in lines {
+        apply(&mut t, l);
+    }
+    t
+}
+
+fn assistants(t: &Transcript) -> Vec<(String, String)> {
+    t.items
+        .iter()
+        .filter(|i| matches!(i.body, ItemBody::Assistant { .. }))
+        .map(|i| {
+            let v = i.to_value();
+            (
+                v["text"].as_str().unwrap().to_owned(),
+                v["thinking"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn tools(t: &Transcript) -> Vec<Value> {
+    t.items
+        .iter()
+        .filter(|i| matches!(i.body, ItemBody::Tool(_)))
+        .map(Item::to_value)
+        .collect()
+}
+
+fn kinds(t: &Transcript) -> Vec<String> {
+    t.items
+        .iter()
+        .map(|i| i.to_value()["kind"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn fixture_full_stream() {
+    let t = replay(&fixture_lines());
+    assert!(!t.streaming);
+    let users: Vec<_> = t
+        .items
+        .iter()
+        .filter_map(|i| match &i.body {
+            ItemBody::User { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users.len(), 3);
+    assert_eq!(users[0], "say hi in one word");
+    let a = assistants(&t);
+    assert_eq!(a[0].0, "Hi");
+    assert_eq!(a.last().unwrap().0, "No");
+    assert!(a.last().unwrap().1.contains("17 times"));
+    // The bash prompt produced one tool item with output, args and duration.
+    let tools = tools(&t);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["status"], "done");
+    assert_eq!(tools[0]["tool_name"], "babysit_run");
+    assert_eq!(tools[0]["summary"], "echo hi");
+    assert_eq!(tools[0]["duration_ms"], 107);
+    assert!(tools[0]["result_text"].as_str().unwrap().contains("hi"));
+    // No streaming assistant left open.
+    assert!(t.items.iter().all(|i| !matches!(
+        i.body,
+        ItemBody::Assistant {
+            streaming: true,
+            ..
+        }
+    )));
+    assert!(t.state.is_some());
+    assert_eq!(
+        t.extension.widgets["process-uptime"],
+        Widget {
+            lines: vec!["Uptime: 0h 01m".into()],
+            below: true
+        }
+    );
+    // setStatus without statusText clears (nothing was set).
+    assert!(t.extension.statuses.is_empty());
+}
+
+fn get_messages(lines: &[Line]) -> Vec<Value> {
+    lines
+        .iter()
+        .find_map(|l| match l {
+            Line::Json(r) if r.raw["command"] == "get_messages" => {
+                Some(r.raw["data"]["messages"].as_array().unwrap().clone())
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn tools_fixture_tool_calls_errors_steering_and_abort() {
+    let lines = lines_of(TOOLS_FIXTURE);
+    let t = replay(&lines);
+    assert!(!t.streaming);
+    let tools = tools(&t);
+    let summary: Vec<_> = tools
+        .iter()
+        .map(|v| {
+            (
+                v["tool_name"].as_str().unwrap(),
+                v["summary"].as_str().unwrap(),
+                v["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("babysit_run", "echo hi; echo there", "done"),
+            ("read", "/nonexistent/pi-deck-missing.txt", "error"),
+            ("babysit_run", "sleep 6; echo slept", "done"),
+            ("babysit_run", "sleep 40; echo late", "error"),
+        ]
+    );
+    // Shell output, with the duration from tool_execution_end.
+    assert!(
+        tools[0]["result_text"]
+            .as_str()
+            .unwrap()
+            .ends_with("hi\nthere")
+    );
+    assert_eq!(tools[0]["duration_ms"], 114);
+    assert_eq!(tools[0]["succeeded"], true);
+    // The missing file.
+    assert_eq!(tools[1]["is_error"], true);
+    assert!(
+        tools[1]["result_text"]
+            .as_str()
+            .unwrap()
+            .starts_with("ENOENT")
+    );
+    assert_eq!(tools[1]["status_text"], "error · 2 ms");
+    assert_eq!(tools[1]["args"]["path"], "/nonexistent/pi-deck-missing.txt");
+    // The aborted tool reports an error result.
+    assert!(
+        tools[3]["result_text"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted")
+    );
+
+    // The aborted assistant message and the notice after it.
+    let last_assistant = t
+        .items
+        .iter()
+        .rev()
+        .find(|i| matches!(i.body, ItemBody::Assistant { .. }))
+        .unwrap()
+        .to_value();
+    assert_eq!(last_assistant["stop_reason"], "aborted");
+    assert_eq!(last_assistant["error"], "This operation was aborted");
+    assert_eq!(last_assistant["has_content"], true);
+    let notices: Vec<_> = t
+        .items
+        .iter()
+        .map(Item::to_value)
+        .filter(|v| v["kind"] == "notice" && v["text"] == "aborted")
+        .collect();
+    assert_eq!(notices.len(), 1);
+
+    // The steering message became a user message; the queue is empty again.
+    assert!(t.items.iter().any(|i| matches!(
+        &i.body,
+        ItemBody::User { text } if text == "Also end your reply with the word STEERED."
+    )));
+    assert_eq!(t.queue, Queue::default());
+    // Nothing unknown in a normal session.
+    assert!(
+        !kinds(&t).iter().any(|k| k == "raw" || k == "text"),
+        "{:?}",
+        kinds(&t)
+    );
+    // Every item is ordered: each tool directly follows its assistant
+    // message (possibly after notices).
+    for (i, item) in t.items.iter().enumerate() {
+        if let ItemBody::Tool(tool) = &item.body {
+            let owner = t.items[..i]
+                .iter()
+                .rev()
+                .find(|i| !matches!(i.body, ItemBody::Notice { .. } | ItemBody::Tool(_)))
+                .unwrap();
+            assert!(matches!(owner.body, ItemBody::Assistant { .. }));
+            assert_eq!(tool.block.map(|b| b.0), Some(owner.key));
+        }
+    }
+}
+
+#[test]
+fn tools_fixture_queue_while_steering() {
+    let lines = lines_of(TOOLS_FIXTURE);
+    let cut = lines
+        .iter()
+        .position(|l| matches!(l, Line::Json(r) if r.raw["type"] == "queue_update"))
+        .unwrap();
+    let t = replay(&lines[..=cut]);
+    let q = &t.to_value()["queue"];
+    assert_eq!(q["pending"], true);
+    assert_eq!(
+        q["steering_text"],
+        "Also end your reply with the word STEERED."
+    );
+    assert_eq!(tools(&t).pop().unwrap()["status"], "running");
+    assert!(t.streaming);
+}
+
+#[test]
+fn tools_fixture_snapshot_matches_stream() {
+    let lines = lines_of(TOOLS_FIXTURE);
+    let mut snap = Transcript::new();
+    snap.reset_from_messages(&get_messages(&lines));
+    let live = replay(&lines);
+    assert_eq!(assistants(&snap), assistants(&live));
+    // The snapshot has no execution events: no durations, and the result is
+    // rebuilt from the toolResult message; otherwise equal.
+    let strip = |v: Vec<Value>| -> Vec<Value> {
+        v.into_iter()
+            .map(|mut t| {
+                let o = t.as_object_mut().unwrap();
+                for k in ["key", "duration_ms", "duration", "status_text", "result"] {
+                    o.remove(k);
+                }
+                t
+            })
+            .collect()
+    };
+    assert_eq!(strip(tools(&snap)), strip(tools(&live)));
+}
+
+#[test]
+fn tool_item_follows_the_streamed_tool_call() {
+    let lines = fixture_lines();
+    let at = |ty: &str| {
+        lines
+            .iter()
+            .position(|l| matches!(l, Line::Json(r) if r.raw["assistantMessageEvent"]["type"] == ty || r.raw["type"] == ty))
+            .unwrap()
+    };
+    // Mid-way through the argument deltas: one tool item, streaming.
+    let mid = at("toolcall_delta") + 3;
+    let t = replay(&lines[..mid]);
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "streaming");
+    assert_eq!(tool["tool_name"], "babysit_run");
+    assert_eq!(tool["args"], Value::Null);
+    assert!(tool["args_text"].as_str().unwrap().starts_with('{'));
+    // After toolcall_end: final args, waiting for execution.
+    let t = replay(&lines[..=at("toolcall_end")]);
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "pending");
+    assert_eq!(tool["args"]["command"], "echo hi");
+    // Running after tool_execution_start; the assistant item stays before it.
+    let t = replay(&lines[..=at("tool_execution_start")]);
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "running");
+    assert_eq!(tool["running"], true);
+    let k = kinds(&t);
+    let tpos = k.iter().position(|k| k == "tool").unwrap();
+    assert_eq!(k[..tpos].iter().filter(|k| *k == "assistant").count(), 2);
+}
+
+#[test]
+fn streaming_text_accumulates_before_end() {
+    let lines = fixture_lines();
+    // Stop right after the thinking deltas, before thinking_end.
+    let cut = lines
+        .iter()
+        .position(|l| matches!(l, Line::Json(r) if r.raw["assistantMessageEvent"]["type"] == "thinking_end"))
+        .unwrap();
+    let t = replay(&lines[..cut]);
+    let last = t
+        .items
+        .iter()
+        .rev()
+        .find(|i| matches!(i.body, ItemBody::Assistant { .. }))
+        .unwrap();
+    let v = last.to_value();
+    assert_eq!(v["streaming"], true);
+    assert!(
+        v["thinking"]
+            .as_str()
+            .unwrap()
+            .starts_with("I'm checking whether 391")
+    );
+    assert!(t.streaming);
+}
+
+#[test]
+fn get_messages_snapshot_matches_stream() {
+    let lines = fixture_lines();
+    let messages = lines
+        .iter()
+        .find_map(|l| match l {
+            Line::Json(r) if r.raw["command"] == "get_messages" => {
+                Some(r.raw["data"]["messages"].as_array().unwrap().clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let mut snap = Transcript::new();
+    snap.reset_from_messages(&messages);
+    let live = replay(&lines);
+    assert_eq!(assistants(&snap), assistants(&live));
+    // The snapshot's tool item has the arguments and the result too.
+    let strip = |v: Vec<Value>| -> Vec<Value> {
+        v.into_iter()
+            .map(|mut t| {
+                let o = t.as_object_mut().unwrap();
+                for k in ["key", "duration_ms", "duration", "status_text", "result"] {
+                    o.remove(k);
+                }
+                t
+            })
+            .collect()
+    };
+    assert_eq!(strip(tools(&snap)), strip(tools(&live)));
+}
+
+#[test]
+fn placeholder_for_in_flight_stream_is_replaced_by_end() {
+    let lines = fixture_lines();
+    // Start in the middle of the last assistant message (after a few deltas).
+    let start = lines
+        .iter()
+        .position(|l| matches!(l, Line::Json(r) if r.raw["assistantMessageEvent"]["type"] == "thinking_delta"))
+        .unwrap()
+        + 2;
+    let t = replay(&lines[start..]);
+    let a: Vec<_> = t
+        .items
+        .iter()
+        .filter(|i| matches!(i.body, ItemBody::Assistant { .. }))
+        .collect();
+    assert_eq!(a.len(), 1);
+    let v = a[0].to_value();
+    assert_eq!(v["placeholder"], false);
+    assert_eq!(v["streaming"], false);
+    assert_eq!(v["text"], "No");
+    assert!(v["thinking"].as_str().unwrap().starts_with("I'm checking"));
+}
+
+#[test]
+fn tool_call_joined_mid_stream_gets_its_id_at_the_end() {
+    let lines = fixture_lines();
+    let start = lines
+        .iter()
+        .position(|l| matches!(l, Line::Json(r) if r.raw["assistantMessageEvent"]["type"] == "toolcall_delta"))
+        .unwrap()
+        + 2;
+    let t = replay(&lines[start..]);
+    let tools = tools(&t);
+    assert_eq!(tools.len(), 1, "{tools:#?}");
+    assert_eq!(tools[0]["status"], "done");
+    assert_eq!(tools[0]["args"]["command"], "echo hi");
+    assert!(
+        tools[0]["tool_call_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("toolu_")
+    );
+}
+
+#[test]
+fn unknown_malformed_and_text_lines_are_shown() {
+    let mut t = Transcript::new();
+    for raw in [
+        &b"{\"type\":\"future_event\",\"x\":1}"[..],
+        b"{\"type\":\"future_event\",\"x\":2}",
+        b"{\"type\":\"other_event\"}",
+        b"{\"type\":\"message_end\",\"message\":\"oops\"}",
+        b"Warning: something on stderr",
+        b"{\"type\":\"future_event\",\"x\":3}",
+    ] {
+        apply(&mut t, &Line::parse(raw));
+    }
+    assert_eq!(kinds(&t), vec!["raw", "raw", "raw", "text", "raw"]);
+    // Consecutive unknown records of one type are grouped; none is lost.
+    let first = t.items[0].to_value();
+    assert_eq!(first["type"], "future_event");
+    assert_eq!(first["count"], 2);
+    assert_eq!(first["grouped"], true);
+    assert_eq!(first["records"][0]["x"], 1);
+    assert_eq!(first["record"]["x"], 2);
+    assert_eq!(t.items[1].to_value()["count"], 1);
+    let malformed = t.items[2].to_value();
+    assert!(
+        malformed["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("could not parse")
+    );
+    assert_eq!(t.items[4].to_value()["count"], 1);
+}
+
+#[test]
+fn extension_dialogs_and_fire_and_forget_requests() {
+    let mut t = Transcript::new();
+    for v in [
+        json!({"type": "extension_ui_request", "id": "d1", "method": "select",
+            "title": "Allow dangerous command?", "options": ["Allow", "Block"], "timeout": 10000}),
+        json!({"type": "extension_ui_request", "id": "d2", "method": "confirm",
+            "title": "Clear session?", "message": "All messages will be lost."}),
+        json!({"type": "extension_ui_request", "id": "n1", "method": "notify",
+            "message": "Command blocked", "notifyType": "warning"}),
+        json!({"type": "extension_ui_request", "id": "s1", "method": "setStatus",
+            "statusKey": "ext", "statusText": "Turn 3 running..."}),
+        json!({"type": "extension_ui_request", "id": "s2", "method": "setStatus",
+            "statusKey": "other", "statusText": "ok"}),
+        json!({"type": "extension_ui_request", "id": "w1", "method": "setWidget",
+            "widgetKey": "w", "widgetLines": ["--- W ---", "Line 1"]}),
+        json!({"type": "extension_ui_request", "id": "t1", "method": "setTitle", "title": "pi - proj"}),
+        json!({"type": "extension_ui_request", "id": "e1", "method": "set_editor_text", "text": "prefilled"}),
+        json!({"type": "extension_ui_request", "id": "x1", "method": "hologram"}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    assert_eq!(
+        kinds(&t),
+        vec![
+            "extension_ui",
+            "extension_ui",
+            "notice",
+            "notice",
+            "notice",
+            "raw"
+        ]
+    );
+    let select = t.items[0].to_value();
+    assert_eq!(select["request_id"], "d1");
+    assert_eq!(select["method"], "select");
+    assert_eq!(select["title"], "Allow dangerous command?");
+    assert_eq!(select["options_text"], "Allow · Block");
+    assert_eq!(select["timeout_ms"], 10000);
+    assert_eq!(select["pending"], true);
+    assert_eq!(
+        t.items[1].to_value()["message"],
+        "All messages will be lost."
+    );
+    assert_eq!(t.items[2].to_value()["level"], "warning");
+    assert!(
+        t.items[3].to_value()["text"]
+            .as_str()
+            .unwrap()
+            .contains("pi - proj")
+    );
+    assert!(
+        t.items[4].to_value()["text"]
+            .as_str()
+            .unwrap()
+            .contains("prefilled")
+    );
+
+    let v = t.to_value();
+    assert_eq!(v["extension"]["status_text"], "Turn 3 running... · ok");
+    assert_eq!(v["extension"]["widgets_above_text"], "--- W ---\nLine 1");
+    assert_eq!(v["extension"]["title"], "pi - proj");
+    assert_eq!(v["extension"]["visible"], true);
+
+    // Clearing.
+    for v in [
+        json!({"type": "extension_ui_request", "id": "s3", "method": "setStatus", "statusKey": "ext"}),
+        json!({"type": "extension_ui_request", "id": "w2", "method": "setWidget", "widgetKey": "w"}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    assert_eq!(t.to_value()["extension"]["status_text"], "ok");
+    assert_eq!(t.to_value()["extension"]["widgets_above_text"], "");
+
+    // Answering a dialog marks it.
+    assert!(t.extension_ui_responded("d1", &crate::protocol::command::extension_ui_cancel("d1")));
+    assert!(!t.extension_ui_responded("nope", &json!({"cancelled": true})));
+    let select = t.items[0].to_value();
+    assert_eq!(select["response"], "cancelled");
+    assert_eq!(select["pending"], false);
+}
+
+#[test]
+fn queue_updates_replace_the_queue() {
+    let mut t = Transcript::new();
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "queue_update", "steering": ["go left", "and\nthen right"], "followUp": ["sum up"]}),
+        ),
+    );
+    assert!(t.items.is_empty(), "queue updates are state, not items");
+    let q = &t.to_value()["queue"];
+    assert_eq!(q["pending"], true);
+    assert_eq!(q["steering_text"], "go left\nand…");
+    assert_eq!(q["follow_up"], json!(["sum up"]));
+    apply(
+        &mut t,
+        &line(json!({"type": "queue_update", "steering": [], "followUp": []})),
+    );
+    assert_eq!(t.to_value()["queue"]["pending"], false);
+    // A malformed queue update is shown raw.
+    apply(
+        &mut t,
+        &line(json!({"type": "queue_update", "steering": 3})),
+    );
+    assert_eq!(kinds(&t), vec!["raw"]);
+}
+
+#[test]
+fn settle_interrupts_unfinished_tools() {
+    let mut t = Transcript::new();
+    for v in [
+        json!({"type": "agent_start"}),
+        json!({"type": "tool_execution_start", "toolCallId": "c1", "toolName": "bash",
+            "args": {"command": "sleep 40"}}),
+        json!({"type": "tool_execution_update", "toolCallId": "c1", "toolName": "bash",
+            "partialResult": {"content": [{"type": "text", "text": "partial"}]}}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "running");
+    assert_eq!(tool["result_text"], "partial");
+    apply(
+        &mut t,
+        &line(json!({"type": "agent_settled", "aborted": true})),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "interrupted");
+    assert_eq!(tool["done"], true);
+    assert!(!t.streaming);
+}
+
+#[test]
+fn snapshot_marks_unanswered_history_tools_interrupted() {
+    let messages = vec![
+        json!({"role": "user", "content": "x"}),
+        json!({"role": "assistant", "content": [
+            {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {"command": "a"}}]}),
+        json!({"role": "user", "content": "y"}),
+        json!({"role": "assistant", "content": [
+            {"type": "toolCall", "id": "c2", "name": "bash", "arguments": {"command": "b"}}]}),
+    ];
+    let mut t = Transcript::new();
+    t.set_state(json!({"isStreaming": true}));
+    t.reset_from_messages(&messages);
+    let st: Vec<_> = tools(&t).iter().map(|v| v["status"].clone()).collect();
+    assert_eq!(st, [json!("interrupted"), json!("pending")]);
+    let mut t = Transcript::new();
+    t.reset_from_messages(&messages);
+    let st: Vec<_> = tools(&t).iter().map(|v| v["status"].clone()).collect();
+    assert_eq!(st, [json!("interrupted"), json!("interrupted")]);
+}
+
+#[test]
+fn one_line_and_caps() {
+    assert_eq!(one_line("\n  first  \nsecond", 10), "first…");
+    assert_eq!(one_line("abcdef", 3), "abc…");
+    assert_eq!(one_line("abc", 3), "abc");
+    let long: String = (0..300).map(|i| format!("l{i}\n")).collect();
+    let capped = cap_lines(&long, 200, 100_000);
+    assert!(capped.ends_with("… (100 more lines)"));
+    assert_eq!(format_duration(107), "107 ms");
+    assert_eq!(format_duration(6012), "6.0 s");
+}

@@ -10,6 +10,7 @@
 //! Everything here is pure; the app interprets the checked [`Definition`].
 
 pub mod action;
+pub mod markdown;
 pub mod model;
 pub mod path;
 
@@ -45,9 +46,17 @@ pub const PRIMITIVES: &[&str] = &[
     "badge",
     "select",
     "pressable",
+    "collapsible",
 ];
 
-const CONTAINERS: &[&str] = &["row", "column", "scroll", "bubble", "pressable"];
+const CONTAINERS: &[&str] = &[
+    "row",
+    "column",
+    "scroll",
+    "bubble",
+    "pressable",
+    "collapsible",
+];
 
 /// Which action takes which arguments (besides `name`).
 const ACTION_ARGS: &[(&str, &[&str])] = &[
@@ -99,6 +108,7 @@ pub enum NodeKind {
     Badge(BadgeProps),
     Select(SelectProps),
     Pressable(PressableProps),
+    Collapsible(CollapsibleProps),
     /// Unknown primitive or action: renders as a placeholder.
     Unsupported {
         type_name: String,
@@ -516,8 +526,28 @@ impl Checker {
                 self.path(&format!("{p}/value"), &t.value, ctx);
                 NodeKind::RawJson(t)
             }
+            "collapsible" => {
+                let t: CollapsibleProps = self.props(p, &ty, &props)?;
+                if let Some(o) = &t.open {
+                    self.condition(&format!("{p}/open"), o, ctx);
+                }
+                if !obj
+                    .get("children")
+                    .is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty()))
+                {
+                    self.error(
+                        p,
+                        "collapsible needs children: the header first, then the body",
+                        Some("\"children\": [<header>, <body>...]".into()),
+                    );
+                }
+                NodeKind::Collapsible(t)
+            }
             "textarea" => {
                 let t: TextareaProps = self.props(p, &ty, &props)?;
+                if let Some(d) = &t.disabled {
+                    self.condition(&format!("{p}/disabled"), d, ctx);
+                }
                 if let Some(a) = &t.submit
                     && !self.action(&format!("{p}/submit"), a, ctx)
                 {
@@ -992,6 +1022,15 @@ enum NodeSchema {
         #[serde(default)]
         children: Vec<NodeSchema>,
     },
+    /// Expandable block: the first child is the header (click toggles), the
+    /// others are the body.
+    Collapsible {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: CollapsibleProps,
+        children: Vec<NodeSchema>,
+    },
 }
 
 #[allow(dead_code)]
@@ -1051,14 +1090,32 @@ struct SessionData {
     open: bool,
     /// The open session has not exited (connecting, live or reconnecting).
     running: bool,
+    /// Synced and attached: commands can be sent (status `live`).
+    connected: bool,
+    /// Status flags, one per status, for conditions.
+    connecting: bool,
+    reconnecting: bool,
+    exited: bool,
+    /// Connected and pi is streaming (Abort makes sense).
+    can_abort: bool,
     /// `local`, an SSH destination, or `ts://<name>` (empty when none is open).
     host: String,
     /// babysit session id (empty when none is open).
     id: String,
     /// Byte offset read so far.
     offset: u64,
-    /// none, connecting, live, reconnecting, exited.
+    /// none, connecting, live, reconnecting, exited, error.
     status: String,
+    /// Human-readable status, e.g. `reconnecting from offset 1234` or
+    /// `exited (killed, exit code 143)`.
+    status_text: String,
+    /// reconnecting: the offset it resumes from.
+    reconnect_offset: Option<u64>,
+    /// exited: babysit state and exit code.
+    exit_state: Option<String>,
+    exit_code: Option<i64>,
+    /// error: what failed (status or attach).
+    error: Option<String>,
 }
 
 /// A row of `$.sessions` (template kind `session`).
@@ -1120,8 +1177,40 @@ struct CurrentData {
     streaming: bool,
     /// Last `get_state` data from pi.
     state: Value,
-    /// Latest extension setStatus/setWidget/setTitle requests by key.
-    extension_status: Value,
+    /// What extensions set with setStatus / setWidget / setTitle.
+    extension: ExtensionData,
+    /// Pending steering and follow-up messages (`queue_update`).
+    queue: QueueData,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct ExtensionData {
+    /// `[{key, text}]` from setStatus.
+    statuses: Vec<Value>,
+    /// The status texts joined with ` · `.
+    status_text: String,
+    /// `[{key, lines, placement}]` from setWidget.
+    widgets: Vec<Value>,
+    /// Lines of the widgets placed above / below the editor.
+    widgets_above_text: String,
+    widgets_below_text: String,
+    /// Last setTitle.
+    title: Option<String>,
+    /// There is a status or an above-editor widget to show.
+    visible: bool,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct QueueData {
+    steering: Vec<String>,
+    follow_up: Vec<String>,
+    /// One line per message (first line of each).
+    steering_text: String,
+    follow_up_text: String,
+    /// Something is queued.
+    pending: bool,
 }
 
 /// A transcript item. `kind` decides which other fields exist.
@@ -1130,7 +1219,7 @@ struct CurrentData {
 struct ItemData {
     /// Stable key.
     key: u64,
-    /// user, assistant, message, tool, raw, text, notice.
+    /// user, assistant, message, tool, extension_ui, raw, text, notice.
     kind: String,
     /// user/assistant/message/text/notice: the text.
     text: Option<String>,
@@ -1149,22 +1238,72 @@ struct ItemData {
     error: Option<String>,
     /// message: role (system, bashExecution, custom, ...).
     role: Option<String>,
-    /// raw: record type; raw/message: the record.
+    /// raw: record type; raw/message/extension_ui: the record (raw: the
+    /// last one of a group).
     #[serde(rename = "type")]
     record_type: Option<String>,
     record: Option<Value>,
     /// raw: why it is shown raw.
     reason: Option<String>,
-    /// tool: id, name, args, partial and final result, result_text, is_error, done.
+    /// raw: consecutive unknown records of one type are grouped: how many,
+    /// whether more than one, and all of them.
+    count: Option<u64>,
+    grouped: Option<bool>,
+    records: Option<Vec<Value>>,
+    /// tool: the tool call id, tool name and arguments (`Null` while they
+    /// stream).
     tool_call_id: Option<String>,
     tool_name: Option<String>,
     args: Option<Value>,
-    result: Option<Value>,
-    result_text: Option<String>,
-    is_error: Option<bool>,
+    /// tool: arguments as pretty JSON, or the streamed argument text.
+    args_text: Option<String>,
+    /// tool: one-line description from the arguments (command, path, ...).
+    summary: Option<String>,
+    /// tool: streaming, pending, running, done, error, interrupted.
+    status: Option<String>,
+    /// tool: `running…`, `1.2 s`, `error · 85 ms`, `interrupted`, ...
+    status_text: Option<String>,
+    /// tool: not finished yet.
+    running: Option<bool>,
+    /// tool: finished (done, error or interrupted).
     done: Option<bool>,
+    interrupted: Option<bool>,
+    /// tool: finished without an error.
+    succeeded: Option<bool>,
+    /// tool: latest partial result and final result as sent by pi.
+    partial: Option<Value>,
+    result: Option<Value>,
+    /// tool: text of the result (or partial result), at most 200 lines.
+    result_text: Option<String>,
+    /// tool: first line of the result text.
+    result_preview: Option<String>,
+    /// tool: the result is an error; notice: `level` is error.
+    is_error: Option<bool>,
+    duration_ms: Option<u64>,
+    /// tool: `85 ms`, `1.2 s`.
+    duration: Option<String>,
+    /// extension_ui: the request id the response must carry.
+    request_id: Option<String>,
+    /// extension_ui: select, confirm, input, editor.
+    method: Option<String>,
+    /// extension_ui: request fields.
+    title: Option<String>,
+    message: Option<String>,
+    options: Option<Vec<String>>,
+    /// extension_ui: the options joined with ` · `.
+    options_text: Option<String>,
+    /// extension_ui (input): the request's `placeholder`.
+    input_placeholder: Option<String>,
+    prefill: Option<String>,
+    timeout_ms: Option<u64>,
+    /// extension_ui: how pi-deck answered (`cancelled`, ...), null while
+    /// pending.
+    response: Option<String>,
+    pending: Option<bool>,
     /// notice: info, warning, error.
     level: Option<String>,
+    /// notice: `level` is warning.
+    is_warning: Option<bool>,
 }
 
 #[allow(dead_code)]
@@ -1320,6 +1459,46 @@ mod tests {
             "{:#?}",
             c.issues
         );
+    }
+
+    #[test]
+    fn collapsible_markdown_breaks_and_disabled_textarea() {
+        let ok = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "in", "type": "textarea", "disabled": "!$.session.connected"}
+        ]}, "templates": [
+            {"name": "t", "match": {"kind": "tool"}, "layout": {"id": "c", "type": "collapsible",
+             "open": "item.running", "border": true, "tone": "danger", "children": [
+                {"id": "h", "type": "text", "text": "{{ item.tool_name }}"},
+                {"id": "b", "type": "markdown", "text": "{{ item.result_text }}", "breaks": true}
+             ]}}
+        ]}"#;
+        let c = check(ok);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+        let def = c.definition.unwrap();
+        assert!(matches!(
+            def.templates[0].layout.kind,
+            NodeKind::Collapsible(CollapsibleProps { border: true, .. })
+        ));
+        assert_eq!(def.templates[0].layout.children.len(), 2);
+        assert!(matches!(
+            &def.templates[0].layout.children[1].kind,
+            NodeKind::Markdown(MarkdownProps { breaks: true, .. })
+        ));
+
+        let bad = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "in", "type": "textarea", "disabled": "$.nope"},
+            {"id": "c1", "type": "collapsible"},
+            {"id": "c2", "type": "collapsible", "open": "item.x", "children": [{"id": "h", "type": "text", "text": "h"}]}
+        ]}}"#;
+        let p = pointers(bad);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        for want in [
+            "/layout/children/0/disabled",
+            "/layout/children/1",
+            "/layout/children/2/open",
+        ] {
+            assert!(p.contains(&e(want)), "{want} missing in {p:?}");
+        }
     }
 
     #[test]

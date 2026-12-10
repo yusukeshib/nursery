@@ -9,12 +9,37 @@ definition** that pi-deck loads at runtime (a built-in default is embedded).
 Agents can edit it, validate it with `pi-deck ui check`, and look at the
 result with `pi-deck ui render` without opening a window.
 
-Status: milestone M2 (sessions). One window: a sidebar with the pi RPC
-sessions on every babysit host (selecting one switches the open session), a
-New session form (host and working directory) and Stop; on the right the
-transcript with streaming text, input (Enter sends `prompt`, or a steering
-prompt while pi is streaming) and Abort. Richer tool rendering, reconnect
-detail and extension dialogs come in M3.
+Status: milestone M3 (robustness and detail). One window: a sidebar with the
+pi RPC sessions on every babysit host (selecting one switches the open
+session), a New session form (host and working directory) and Stop; on the
+right the transcript with streaming text, input (Enter sends `prompt`, or a
+steering prompt while pi is streaming) and Abort.
+
+The transcript shows:
+
+- assistant replies (Markdown; single newlines are kept as line breaks) and
+  thinking;
+- tool calls as collapsible blocks: tool name, a one-line summary of the
+  arguments (command, path, ...) and the status (running, duration, error,
+  interrupted) in the header; arguments and result text inside. A block is
+  created as soon as the arguments start streaming, follows
+  `tool_execution_start/update/end` by `toolCallId`, and is open while the
+  tool runs;
+- records pi-deck has no template for, unknown record types and records that
+  failed to parse as collapsible raw-JSON rows (type and reason in the
+  header; consecutive unknown records of one type are grouped with a count);
+- non-JSON output (stderr) as dim text lines;
+- connection notices (connecting, connection lost / reconnecting from an
+  offset, reconnected, session exited with state and exit code, errors);
+- extension dialogs (`select`, `confirm`, `input`, `editor`) with a Cancel
+  button, which sends `{"type":"extension_ui_response","id":...,"cancelled":true}`
+  so pi never waits on pi-deck; `notify`, `setTitle` and `set_editor_text`
+  as notices.
+
+The header shows the connection state; the composer is disabled while the
+session is not connected. Pending steering and follow-up messages
+(`queue_update`) are listed above the composer, extension `setStatus` texts
+and `setWidget` lines next to it.
 
 ## Layout
 
@@ -100,9 +125,14 @@ through the reducer and renders the definition offscreen with GPUI's headless
 Metal renderer (`HeadlessAppContext`), without opening a window or needing
 screen-capture permission. `--sessions` fills `$.sessions` from recorded
 `babysit list --all-hosts --json` output. `crates/pi-deck-core/tests/fixtures/`
-has a real recorded session (`pi-session.jsonl`: a one-word reply, a bash tool
-call, a reply with thinking) and a recorded session list
-(`babysit-list-all-hosts.json`).
+has real recorded sessions (system prompts stripped) and a recorded session
+list (`babysit-list-all-hosts.json`):
+
+- `pi-session.jsonl`: a one-word reply, a shell tool call, a reply with
+  thinking;
+- `pi-session-tools.jsonl`: a shell tool call with output, a read of a
+  missing file (tool error), a steering message sent during a tool call
+  (`queue_update`), and a run aborted during a tool execution.
 
 ### Definition format
 
@@ -118,11 +148,11 @@ call, a reply with thinking) and a recorded session list
 }
 ```
 
-- Primitives: `row`, `column`, `scroll`, `bubble`, `pressable` (containers
-  with `children`), `text`, `markdown`, `badge`, `raw_json`, `virtual_list`,
-  `textarea`, `select`, `button`. Every node needs a stable `id`; any node can
-  have `visible: "<condition>"`. `pi-deck schema` lists every prop. Notable
-  props:
+- Primitives: `row`, `column`, `scroll`, `bubble`, `pressable`,
+  `collapsible` (containers with `children`), `text`, `markdown`, `badge`,
+  `raw_json`, `virtual_list`, `textarea`, `select`, `button`. Every node needs
+  a stable `id`; any node can have `visible: "<condition>"` (a hidden node
+  takes no space). `pi-deck schema` lists every prop. Notable props:
   - containers: `gap`, `padding`, `grow`, `width`, `align`, `justify`,
     `border`, `background`;
   - `pressable`: a clickable container (e.g. a list row) with `action`,
@@ -131,15 +161,28 @@ call, a reply with thinking) and a recorded session list
     `$.hosts`), with `default` and `placeholder`; its value is
     `$.input.<id>`;
   - `textarea`: `placeholder`, `submit` (action on Enter), `max_rows`,
-    `grow`, `autofocus`.
+    `grow`, `autofocus`, `disabled` (a condition; Enter does nothing while it
+    holds);
+  - `collapsible`: the first child is the header (clicking it toggles), the
+    other children are the body. `open` is a condition for the state before
+    the user toggles it (e.g. `item.running`); toggles are kept per node and
+    list item until another session is opened. `gap`, `padding`, `border`,
+    `tone` (border color), `background`;
+  - `markdown`: `breaks: true` renders single newlines as line breaks
+    (outside code blocks), as chat replies mean them.
 - Bindings: paths start at `$` (the data model) or `item` (inside templates),
   followed by `.key` / `[index]`. Conditions are `path` or `!path`. Strings
   interpolate `{{ path }}`. There is no expression language.
 - Data model (`x-data-model` in `pi-deck schema`):
   - `$.session`: the open session (`open`, `running`, `host`, `id`, `status`
-    = none / connecting / live / reconnecting / exited, `offset`);
-  - `$.current`: its transcript (`items`, `streaming`, `state`,
-    `extension_status`);
+    = none / connecting / live / reconnecting / exited / error,
+    `status_text`, flags `connected`, `connecting`, `reconnecting`,
+    `exited`, `can_abort`, and `offset`, `reconnect_offset`, `exit_state`,
+    `exit_code`, `error`);
+  - `$.current`: its transcript (`items`, `streaming`, `state` from
+    `get_state`, `extension` = setStatus / setWidget / setTitle state with
+    `status_text`, `widgets_above_text`, `widgets_below_text`, `queue` =
+    `steering`, `follow_up`, their `*_text` and `pending`);
   - `$.input.<id>`: text of each textarea, value of each select;
   - `$.sessions`: session rows, newest first (`kind: "session"`, `key`,
     `host`, `id`, `cwd` when babysit reports one, `state`, `running`,
@@ -150,11 +193,20 @@ call, a reply with thinking) and a recorded session list
     session action);
   - `$.ui`: definition load status.
 - Templates render `virtual_list` items. The first template whose `match`
-  fits wins: `kind` (`user`, `assistant`, `message`, `tool`, `raw`, `text`,
-  `notice` for transcript items, `session` for `$.sessions` rows, or `*`),
-  optional `type` (record type of `raw` items, role of `message` items) and
-  optional `when` condition. Items without a template render as raw JSON, so
-  new pi record types are visible without a rebuild.
+  fits wins: `kind` (`user`, `assistant`, `message`, `tool`,
+  `extension_ui`, `raw`, `text`, `notice` for transcript items, `session` for
+  `$.sessions` rows, or `*`), optional `type` (record type of `raw` items,
+  role of `message` items) and optional `when` condition. Items without a
+  template render as a collapsed raw-JSON row, so new pi record types are
+  visible without a rebuild. The item fields of each kind are listed under
+  `ItemData` in `pi-deck schema`; for example a `tool` item has `tool_name`,
+  `summary`, `status`, `status_text`, `running`, `succeeded`, `is_error`,
+  `interrupted`, `args_text`, `result_text` and `duration`, and an
+  `extension_ui` item has `request_id`, `method`, `title`, `message`,
+  `options_text`, `pending` and `response`.
+- The default definition's Cancel button on extension dialogs is a plain
+  `send_rpc` with `{"type": "extension_ui_response", "id": "{{ item.request_id }}", "cancelled": true}`;
+  any `extension_ui_response` sent marks its dialog as answered.
 - Actions (a name, or an object with `name` and arguments):
   - `send_prompt` (`input`: textarea id): sends the textarea's text; while pi
     streams it is sent with `streamingBehavior: "steer"`;
@@ -218,16 +270,20 @@ connection drops mid-line. Without `babysit` on `PATH` it is skipped, unless
 CI (GitHub Actions, ubuntu): fmt, clippy, core tests (with babysit installed),
 and `cargo check` of the app with GPUI's Linux system libraries.
 
-## Known limitations (M2)
+## Known limitations (M3)
 
 - One open session at a time; the session list is polled (no `babysit
   events` stream yet). babysit 0.20.0 does not report a session's working
   directory, so rows show none.
-- Tool calls render as a simple card (name, arguments, result text);
-  extension UI dialogs (`select`/`confirm`/...) show as raw records with no
-  Cancel button yet, so a dialog blocks pi until its timeout (M3).
-- Markdown follows Markdown rules: single newlines in assistant text are soft
-  breaks.
+- Extension dialogs can only be cancelled (no real select/confirm/input/editor
+  UI yet). A dialog requested before the session was opened is not shown
+  (pi-deck attaches from the current output offset), so pi waits for it until
+  its timeout, if any. pi-deck does not learn when pi resolves a dialog by
+  timeout.
+- Tool argument and result text is shown up to 200 lines per block; the
+  full values stay in the item (`args`, `result`).
+- Reconnecting is covered by the integration test (a cut connection), not by
+  a real network loss.
 - One GUI per session is assumed; two clients writing to the same session
   could interleave long lines.
 - Attach processes are stopped when the app quits normally; if the app is

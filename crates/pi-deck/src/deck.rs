@@ -20,8 +20,10 @@ use gpui_kit::*;
 use pi_deck_core::protocol::{StreamingBehavior, command};
 use pi_deck_core::reducer::{NoticeLevel, Transcript};
 use pi_deck_core::sessions::{self, NAMESPACE, POLL_INTERVAL};
-use pi_deck_core::sync::{Update, run_session};
-use pi_deck_core::transport::{SessionInfo, SessionRef, SharedTransport, Transport as _};
+use pi_deck_core::sync::{ConnState, Update, exit_text, run_session};
+use pi_deck_core::transport::{
+    SessionInfo, SessionRef, SessionState, SharedTransport, Transport as _,
+};
 use pi_deck_core::ui::action::{self, Action};
 use pi_deck_core::ui::path::{self, Scope};
 use pi_deck_core::ui::{ActionSpec, Definition, Issue, Node, NodeKind, SelectProps, TextareaProps};
@@ -33,12 +35,11 @@ use crate::interpret::{Env, render_node};
 pub type OptionSelect = SelectState<Vec<String>>;
 
 /// The open session's connection, shown through `$.session`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Connection {
     pub host: String,
     pub id: String,
-    /// connecting, live, reconnecting, exited.
-    pub status: String,
+    pub state: ConnState,
     pub offset: u64,
 }
 
@@ -47,12 +48,63 @@ impl Connection {
         Self {
             host: session.host.clone(),
             id: session.id.clone(),
-            status: "connecting".into(),
+            state: ConnState::Connecting,
             offset: 0,
         }
     }
     fn session_ref(&self) -> SessionRef {
         SessionRef::new(self.host.clone(), self.id.clone())
+    }
+    /// Synced and attached: commands go out now.
+    pub fn is_live(&self) -> bool {
+        self.state == ConnState::Live
+    }
+    /// `$.session` for bindings.
+    fn to_value(&self, streaming: bool) -> Value {
+        let (status, text) = match &self.state {
+            ConnState::Connecting => ("connecting", "connecting…".to_owned()),
+            ConnState::Live => ("live", "live".to_owned()),
+            ConnState::Reconnecting { offset } => {
+                ("reconnecting", format!("reconnecting from offset {offset}"))
+            }
+            ConnState::Exited(s) => ("exited", format!("session {}", exit_text(s))),
+            ConnState::Error(e) => ("error", format!("error: {e}")),
+        };
+        let (exit_state, exit_code) = match &self.state {
+            ConnState::Exited(s) => (
+                Some(match &s.state {
+                    SessionState::Running => "running".to_owned(),
+                    SessionState::Stopped(x) => x.clone(),
+                }),
+                s.exit_code,
+            ),
+            _ => (None, None),
+        };
+        let live = self.is_live();
+        json!({
+            "open": true,
+            "running": status != "exited",
+            "connected": live,
+            "connecting": status == "connecting",
+            "reconnecting": status == "reconnecting",
+            "exited": status == "exited",
+            "can_abort": live && streaming,
+            "host": self.host,
+            "id": self.id,
+            "status": status,
+            "status_text": text,
+            "offset": self.offset,
+            "reconnect_offset": match &self.state {
+                ConnState::Reconnecting { offset } => Some(*offset),
+                _ => None,
+            },
+            "exit_state": exit_state,
+            "exit_code": exit_code,
+            "error": match &self.state {
+                ConnState::Error(e) => Some(e.clone()),
+                _ => None,
+            },
+        })
     }
 }
 
@@ -91,6 +143,9 @@ pub struct DeckView {
     selects: Rc<HashMap<String, Entity<OptionSelect>>>,
     select_options: HashMap<String, Vec<String>>,
     lists: HashMap<String, ListEntry>,
+    /// Collapsibles the user toggled (element id → open), for the open
+    /// session.
+    expanded: Rc<HashMap<SharedString, bool>>,
     focus_pending: bool,
     title: String,
     pollers: Vec<Task<()>>,
@@ -130,6 +185,7 @@ impl DeckView {
             selects: Rc::new(HashMap::new()),
             select_options: HashMap::new(),
             lists: HashMap::new(),
+            expanded: Rc::new(HashMap::new()),
             focus_pending: true,
             title: String::new(),
             pollers: Vec::new(),
@@ -293,6 +349,7 @@ impl DeckView {
             return self.finish(cx);
         };
         self.transcript = Transcript::new();
+        self.expanded = Rc::new(HashMap::new());
         self.connection = Some(Connection::new(&session));
         let (cmd_tx, cmd_rx) = mpsc::unbounded();
         let (up_tx, mut up_rx) = mpsc::unbounded();
@@ -357,30 +414,63 @@ impl DeckView {
         };
         for u in &updates {
             match u {
-                Update::Reset { .. } => conn.status = "live".into(),
-                Update::Exited(_) => conn.status = "exited".into(),
+                Update::Reset { .. } => conn.state = ConnState::Live,
+                Update::State(s) => conn.state = s.clone(),
                 Update::Offset(o) => conn.offset = *o,
-                Update::Notice { text, .. } if text.starts_with("reconnecting") => {
-                    conn.status = "reconnecting".into()
-                }
-                Update::Line(_) if conn.status == "reconnecting" => conn.status = "live".into(),
                 _ => {}
             }
             u.apply_to(&mut self.transcript);
         }
-        if updates.iter().any(|u| matches!(u, Update::Exited(_))) {
+        if updates
+            .iter()
+            .any(|u| matches!(u, Update::State(ConnState::Exited(_))))
+        {
             self.request_refresh();
         }
         self.finish(cx);
     }
 
-    fn send(&mut self, cmd: Value) {
-        match &self.driver {
-            Some(d) if d.commands.unbounded_send(cmd).is_ok() => {}
-            _ => self
-                .transcript
-                .push_notice(NoticeLevel::Warning, "not connected: command not sent"),
+    /// Sends a pi command through the open session's driver. While it
+    /// reconnects, commands wait and go out once attached again. An
+    /// `extension_ui_response` marks its dialog as answered.
+    fn send(&mut self, cmd: Value) -> bool {
+        let sent = match &self.driver {
+            Some(d) => d.commands.unbounded_send(cmd.clone()).is_ok(),
+            None => false,
+        };
+        if !sent {
+            let ty = cmd.get("type").and_then(Value::as_str).unwrap_or("command");
+            self.transcript.push_notice(
+                NoticeLevel::Warning,
+                format!("not connected: {ty} not sent"),
+            );
+            return false;
         }
+        if cmd.get("type").and_then(Value::as_str) == Some("extension_ui_response")
+            && let Some(id) = cmd.get("id").and_then(Value::as_str)
+        {
+            self.transcript.extension_ui_responded(id, &cmd);
+        }
+        true
+    }
+
+    /// Opens or closes a collapsible (`key` is its element id) and remeasures
+    /// its list item.
+    pub fn set_expanded(
+        &mut self,
+        key: SharedString,
+        open: bool,
+        list_item: Option<(SharedString, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        Rc::make_mut(&mut self.expanded).insert(key, open);
+        if let Some((list, ix)) = list_item
+            && let Some(entry) = self.lists.get(list.as_ref())
+            && ix < entry.state.item_count()
+        {
+            entry.state.remeasure_items(ix..ix + 1);
+        }
+        cx.notify();
     }
 
     // -- Actions --------------------------------------------------------------
@@ -397,11 +487,17 @@ impl DeckView {
             &mut Vec::new(),
             &mut Vec::new(),
         );
-        let action = textareas
-            .iter()
-            .find(|(id, _)| id == input_id)
-            .and_then(|(_, p)| p.submit.clone());
-        if let Some(a) = action {
+        let Some((_, props)) = textareas.iter().find(|(id, _)| id == input_id) else {
+            return;
+        };
+        let disabled = props
+            .disabled
+            .as_ref()
+            .is_some_and(|d| path::condition(d, Scope::new(&self.data)));
+        if disabled {
+            return;
+        }
+        if let Some(a) = props.submit.clone() {
             self.run_action(&a, Some(input_id), None, window, cx);
         }
     }
@@ -428,8 +524,12 @@ impl DeckView {
             Ok(Action::SendPrompt { input }) => {
                 self.send_prompt(input.as_deref().or(default_input), window, cx)
             }
-            Ok(Action::Abort) => self.send(command::abort()),
-            Ok(Action::SendRpc(rpc)) => self.send(rpc),
+            Ok(Action::Abort) => {
+                self.send(command::abort());
+            }
+            Ok(Action::SendRpc(rpc)) => {
+                self.send(rpc);
+            }
             Ok(Action::OpenSession(s)) => self.open_session(s, cx),
             Ok(Action::NewSession { host, cwd }) => self.new_session(host, cwd, cx),
             Ok(Action::StopSession(s)) => self.stop_session(s, cx),
@@ -454,12 +554,27 @@ impl DeckView {
         if text.trim().is_empty() {
             return;
         }
+        // The text stays in the input until it can be sent.
+        if let Some(c) = &self.connection
+            && !c.is_live()
+        {
+            let status = c.to_value(false)["status_text"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            self.transcript.push_notice(
+                NoticeLevel::Warning,
+                format!("not connected ({status}): prompt not sent"),
+            );
+            return;
+        }
         let behavior = self
             .transcript
             .streaming
             .then_some(StreamingBehavior::Steer);
-        self.send(command::prompt(&text, behavior));
-        state.update(cx, |s, cx| s.set_value("", window, cx));
+        if self.send(command::prompt(&text, behavior)) {
+            state.update(cx, |s, cx| s.set_value("", window, cx));
+        }
     }
 
     /// Starts `pi --mode rpc` on `host`, then opens it.
@@ -667,16 +782,12 @@ impl DeckView {
         };
         let current = self.connection.as_ref().map(Connection::session_ref);
         let session = match &self.connection {
-            Some(c) => json!({
-                "open": true,
-                "running": c.status != "exited",
-                "host": c.host,
-                "id": c.id,
-                "status": c.status,
-                "offset": c.offset,
-            }),
+            Some(c) => c.to_value(self.transcript.streaming),
             None => json!({
-                "open": false, "running": false, "host": "", "id": "", "status": "none", "offset": 0,
+                "open": false, "running": false, "connected": false, "connecting": false,
+                "reconnecting": false, "exited": false, "can_abort": false,
+                "host": "", "id": "", "status": "none", "status_text": "", "offset": 0,
+                "reconnect_offset": null, "exit_state": null, "exit_code": null, "error": null,
             }),
         };
         let data = json!({
@@ -751,6 +862,8 @@ impl DeckView {
                     .map(|(k, v)| (k.clone(), (v.state.clone(), v.items.clone())))
                     .collect(),
             ),
+            expanded: self.expanded.clone(),
+            list_item: None,
         }
     }
 }
