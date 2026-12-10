@@ -2856,6 +2856,7 @@ name = "gpui-kit"
 version = "0.13.0"
 source = "git+https://github.com/yusukeshib/gpui-kit?rev=dac1112301dc75a795bbbe8675f4248bbd0c991d#dac1112301dc75a795bbbe8675f4248bbd0c991d"
 dependencies = [
+ "anyhow",
  "gpui",
  "gpui-base",
  "gpui-component",
@@ -2865,6 +2866,11 @@ dependencies = [
  "gpui-macros",
  "gpui_platform",
  "gpui_platform_web",
+ "image",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "serde_json",
+ "smol",
 ]
 
 [[package]]
@@ -5762,6 +5768,7 @@ dependencies = [
  "async-io",
  "async-process",
  "futures",
+ "libc",
  "schemars",
  "serde",
  "serde_json",

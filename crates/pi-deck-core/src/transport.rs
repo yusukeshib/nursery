@@ -7,6 +7,8 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::io::{AsyncRead, AsyncWrite};
@@ -108,9 +110,34 @@ pub trait Transport: Send + Sync + 'static {
 
 /// Runs the `babysit` CLI. The binary comes from `$PATH`, or from
 /// `PI_DECK_BABYSIT` when set.
+///
+/// Short calls (`status`, `list`, ...) are killed after [`CALL_TIMEOUT`]:
+/// babysit 0.20.0 can intermittently wait forever on its own exited
+/// `__tailnet-exec` helper. Clones share the set of live attach processes,
+/// so [`CliTransport::kill_attached`] can stop them when the app quits.
 #[derive(Debug, Clone)]
 pub struct CliTransport {
     program: String,
+    attached: Arc<Mutex<Vec<Arc<Mutex<async_process::Child>>>>>,
+}
+
+/// Upper bound for one short babysit call.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct AttachGuard {
+    child: Arc<Mutex<async_process::Child>>,
+    registry: Arc<Mutex<Vec<Arc<Mutex<async_process::Child>>>>>,
+}
+
+impl Drop for AttachGuard {
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+        }
+        if let Ok(mut r) = self.registry.lock() {
+            r.retain(|c| !Arc::ptr_eq(c, &self.child));
+        }
+    }
 }
 
 impl Default for CliTransport {
@@ -125,27 +152,55 @@ impl CliTransport {
     pub fn new() -> Self {
         Self {
             program: std::env::var(Self::ENV_OVERRIDE).unwrap_or_else(|_| "babysit".to_owned()),
+            attached: Arc::default(),
         }
     }
 
     pub fn with_program(program: impl Into<String>) -> Self {
         Self {
             program: program.into(),
+            attached: Arc::default(),
+        }
+    }
+
+    /// Kills every attach process started through this transport (or a
+    /// clone). Sessions keep running.
+    pub fn kill_attached(&self) {
+        let children = self.attached.lock().map(|r| r.clone()).unwrap_or_default();
+        for c in children {
+            if let Ok(mut c) = c.lock() {
+                let _ = c.kill();
+            }
         }
     }
 
     fn command(&self, host: &str) -> async_process::Command {
         let mut c = async_process::Command::new(&self.program);
-        c.arg("--host").arg(host);
+        c.arg("--host").arg(host).kill_on_drop(true);
         c
     }
 
     async fn output(&self, mut cmd: async_process::Command) -> Result<Vec<u8>> {
-        let out = cmd
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .with_context(|| format!("running {}", self.program))?;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = spawn_clean(&mut cmd).with_context(|| format!("spawning {}", self.program))?;
+        let run = child.output();
+        let timeout = async {
+            async_io::Timer::after(CALL_TIMEOUT).await;
+        };
+        futures::pin_mut!(run, timeout);
+        let out = match futures::future::select(run, timeout).await {
+            futures::future::Either::Left((out, _)) => {
+                out.with_context(|| format!("running {}", self.program))?
+            }
+            // Dropping the output future kills the child (kill_on_drop).
+            futures::future::Either::Right(_) => bail!(
+                "{} timed out after {}s",
+                self.program,
+                CALL_TIMEOUT.as_secs()
+            ),
+        };
         if !out.status.success() {
             bail!(
                 "{} failed ({}): {}",
@@ -155,6 +210,34 @@ impl CliTransport {
             );
         }
         Ok(out.stdout)
+    }
+}
+
+/// Spawns `cmd` with an empty signal mask.
+///
+/// std's `posix_spawn` path keeps the calling thread's signal mask, and
+/// GPUI's background executor threads (GCD workers on macOS) block most
+/// signals. A babysit child inheriting that mask can wait forever for its
+/// own `__tailnet-exec` helper and ignores SIGTERM, so the mask is cleared
+/// for the duration of the spawn.
+fn spawn_clean(cmd: &mut async_process::Command) -> std::io::Result<async_process::Child> {
+    #[cfg(unix)]
+    {
+        // SAFETY: sigset_t is plain data initialized by sigemptyset;
+        // pthread_sigmask only changes this thread's mask, restored below.
+        unsafe {
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            let mut old: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &empty, &mut old);
+            let result = cmd.spawn();
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+            result
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        cmd.spawn()
     }
 }
 
@@ -192,15 +275,21 @@ impl Transport for CliTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let mut child = c
-            .spawn()
-            .with_context(|| format!("spawning {} attach", self.program))?;
+        let mut child =
+            spawn_clean(&mut c).with_context(|| format!("spawning {} attach", self.program))?;
         let reader = child.stdout.take().expect("piped stdout");
         let writer = child.stdin.take().expect("piped stdin");
+        let child = Arc::new(Mutex::new(child));
+        if let Ok(mut r) = self.attached.lock() {
+            r.push(child.clone());
+        }
         Ok(Attachment {
             reader: Box::pin(reader),
             writer: Box::pin(writer),
-            guard: Box::new(child),
+            guard: Box::new(AttachGuard {
+                child,
+                registry: self.attached.clone(),
+            }),
         })
     }
 

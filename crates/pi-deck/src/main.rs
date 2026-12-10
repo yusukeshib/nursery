@@ -188,8 +188,15 @@ fn run_window(host: String, id: String, ui_path: Option<PathBuf>) {
             cx.on_window_closed(|cx, _| cx.quit()).detach();
             // The session driver runs on GPUI's background executor; it is
             // runtime-agnostic (async-process / async-io), no tokio.
+            let transport = CliTransport::new();
+            // Attach processes do not end with the app on their own.
+            let on_quit = transport.clone();
+            cx.on_app_quit(move |_| {
+                on_quit.kill_attached();
+                async {}
+            })
+            .detach();
             cx.background_spawn(async move {
-                let transport = CliTransport::new();
                 if let Err(e) = run_session(&transport, session, cmd_rx, up_tx).await {
                     eprintln!("pi-deck: session driver: {e:#}");
                 }

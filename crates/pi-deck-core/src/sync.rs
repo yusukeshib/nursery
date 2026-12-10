@@ -177,6 +177,9 @@ impl SyncState {
     }
 }
 
+/// Retries of the first `status` before giving up.
+const STATUS_RETRIES: u32 = 4;
+
 /// Drives one session until `commands` closes or the session stops.
 ///
 /// Commands from `commands` are written to the session (ids assigned by
@@ -194,14 +197,25 @@ pub async fn run_session<T: Transport>(
         level: NoticeLevel::Info,
         text: format!("connecting to {} on {}", session.id, session.host),
     });
-    let status = match transport.status(&session).await {
-        Ok(s) => s,
-        Err(e) => {
-            send(Update::Notice {
-                level: NoticeLevel::Error,
-                text: format!("status failed: {e:#}"),
-            });
-            return Err(e);
+    let mut attempt = 0u32;
+    let status = loop {
+        match transport.status(&session).await {
+            Ok(s) => break s,
+            Err(e) if attempt < STATUS_RETRIES => {
+                attempt += 1;
+                send(Update::Notice {
+                    level: NoticeLevel::Warning,
+                    text: format!("status failed (attempt {attempt}), retrying: {e:#}"),
+                });
+                async_io::Timer::after(Duration::from_secs(attempt as u64)).await;
+            }
+            Err(e) => {
+                send(Update::Notice {
+                    level: NoticeLevel::Error,
+                    text: format!("status failed: {e:#}"),
+                });
+                return Err(e);
+            }
         }
     };
     if !status.is_running() {
