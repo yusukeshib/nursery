@@ -20,6 +20,7 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 use gpui_kit::*;
 use nursery_core::framing::Framer;
+use nursery_core::link;
 use nursery_core::protocol::Line;
 use nursery_core::reducer::{Transcript, apply};
 use nursery_core::sync::ConnState;
@@ -247,147 +248,182 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
             definition::status_path().display()
         );
     }
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            deck::bind_keys(cx);
-            cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-            cx.set_menus(vec![
-                Menu {
-                    name: "nursery".into(),
-                    items: vec![MenuItem::action("Quit nursery", Quit)],
-                    disabled: false,
-                },
-                Menu {
-                    name: "File".into(),
-                    items: vec![MenuItem::action("New Session…", deck::NewSessionSheet)],
-                    disabled: false,
-                },
-                Menu {
-                    name: "View".into(),
-                    items: vec![
-                        MenuItem::action("Make Text Bigger", deck::MakeTextBigger),
-                        MenuItem::action("Make Text Smaller", deck::MakeTextSmaller),
-                        MenuItem::action("Make Text Normal Size", deck::MakeTextNormalSize),
-                    ],
-                    disabled: false,
-                },
-            ]);
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
-            let cli = CliTransport::new();
-            // Attach processes do not end with the app on their own.
-            let on_quit = cli.clone();
-            cx.on_app_quit(move |_| {
-                on_quit.kill_attached();
-                async {}
-            })
-            .detach();
-            let transport = SharedTransport::new(cli);
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    // `babysit://` links (the bundle declares the scheme). Registered before
+    // `run`: a URL that launches the app can arrive before it finishes
+    // launching. The channel holds URLs until the window exists.
+    let (url_tx, mut url_rx) = futures::channel::mpsc::unbounded::<String>();
+    app.on_open_urls(move |urls| {
+        for url in urls {
+            let _ = url_tx.unbounded_send(url);
+        }
+    });
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        deck::bind_keys(cx);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.set_menus(vec![
+            Menu {
+                name: "nursery".into(),
+                items: vec![MenuItem::action("Quit nursery", Quit)],
+                disabled: false,
+            },
+            Menu {
+                name: "File".into(),
+                items: vec![MenuItem::action("New Session…", deck::NewSessionSheet)],
+                disabled: false,
+            },
+            Menu {
+                name: "View".into(),
+                items: vec![
+                    MenuItem::action("Make Text Bigger", deck::MakeTextBigger),
+                    MenuItem::action("Make Text Smaller", deck::MakeTextSmaller),
+                    MenuItem::action("Make Text Normal Size", deck::MakeTextNormalSize),
+                ],
+                disabled: false,
+            },
+        ]);
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        let cli = CliTransport::new();
+        // Attach processes do not end with the app on their own.
+        let on_quit = cli.clone();
+        cx.on_app_quit(move |_| {
+            on_quit.kill_attached();
+            async {}
+        })
+        .detach();
+        let transport = SharedTransport::new(cli);
 
-            let first = store.definition.clone();
-            let first_errors = store.errors.clone();
-            let window_path = window_state::path();
-            let saved = window_state::load(&window_path, cx);
-            let window_bounds = saved.bounds.unwrap_or_else(|| {
-                WindowBounds::Windowed(Bounds::centered(None, size(px(1200.), px(820.)), cx))
-            });
-            let saved_widths = saved.widths;
-            if let Some(size) = saved.text_size {
-                // Before the window: its theme takes the size.
-                cx.set_global(style::TextSize::clamped(size));
-            }
-            let opening = gpui_kit::open_window(
-                WindowOptions {
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("nursery".into()),
-                        appears_transparent: true,
-                        traffic_light_position: Some(point(px(18.), px(18.))),
-                    }),
-                    window_background: WindowBackgroundAppearance::Blurred,
-                    window_min_size: Some(size(px(640.), px(400.))),
-                    window_bounds: Some(window_bounds),
-                    ..Default::default()
-                },
-                cx,
-                move |window, cx| {
-                    cx.new(|cx| {
-                        let state = definition::config_dir().join("state.json");
-                        let engine = Engine::spawn(transport, Some(StateFile::read_write(state)));
-                        let mut v = DeckView::new(first, Some(engine), window, cx);
-                        if !first_errors.is_empty() {
-                            v.set_ui_errors(first_errors, cx);
-                        }
-                        match preselect {
-                            Some(session) => v.open_session(session, cx),
-                            None => v.restore_session(cx),
-                        }
-                        // Remember where the window is and the widths of
-                        // resizable containers for the next start.
-                        v.keep_window_state(window_path, saved_widths);
-                        cx.observe_window_bounds(window, |v: &mut DeckView, window, cx| {
-                            v.save_window_state(window, cx);
-                        })
-                        .detach();
-                        v
-                    })
-                },
-            );
-            cx.spawn(async move |cx| {
-                let (handle, view) = opening.await?;
-                // Updates, only when running from a release app bundle.
-                if let Some(bundle) = update::Bundle::running() {
-                    let (tx, mut rx) = futures::channel::mpsc::unbounded();
-                    let path = bundle.path.clone();
-                    update::spawn(bundle, move |staged| {
-                        let _ = tx.unbounded_send(staged);
-                    });
-                    let view = view.clone();
-                    cx.spawn(async move |cx| {
-                        use futures::StreamExt as _;
-                        while let Some(staged) = rx.next().await {
-                            let path = path.clone();
-                            let view = view.clone();
-                            let shown = cx.update_window(handle, move |_, _, cx| {
-                                view.update(cx, |v, cx| v.offer_update(path, staged, cx))
-                            });
-                            if shown.is_err() {
-                                break;
-                            }
-                        }
+        let first = store.definition.clone();
+        let first_errors = store.errors.clone();
+        let window_path = window_state::path();
+        let saved = window_state::load(&window_path, cx);
+        let window_bounds = saved.bounds.unwrap_or_else(|| {
+            WindowBounds::Windowed(Bounds::centered(None, size(px(1200.), px(820.)), cx))
+        });
+        let saved_widths = saved.widths;
+        if let Some(size) = saved.text_size {
+            // Before the window: its theme takes the size.
+            cx.set_global(style::TextSize::clamped(size));
+        }
+        let opening = gpui_kit::open_window(
+            WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("nursery".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(18.), px(18.))),
+                }),
+                window_background: WindowBackgroundAppearance::Blurred,
+                window_min_size: Some(size(px(640.), px(400.))),
+                window_bounds: Some(window_bounds),
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                cx.new(|cx| {
+                    let state = definition::config_dir().join("state.json");
+                    let engine = Engine::spawn(transport, Some(StateFile::read_write(state)));
+                    let mut v = DeckView::new(first, Some(engine), window, cx);
+                    if !first_errors.is_empty() {
+                        v.set_ui_errors(first_errors, cx);
+                    }
+                    match preselect {
+                        Some(session) => v.open_session(session, cx),
+                        None => v.restore_session(cx),
+                    }
+                    // Remember where the window is and the widths of
+                    // resizable containers for the next start.
+                    v.keep_window_state(window_path, saved_widths);
+                    cx.observe_window_bounds(window, |v: &mut DeckView, window, cx| {
+                        v.save_window_state(window, cx);
                     })
                     .detach();
-                }
-                // Hot reload of the definition file.
-                let mut store = store;
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(500))
-                        .await;
-                    if !store.poll() {
-                        continue;
-                    }
-                    let errors = store.errors.clone();
-                    let definition = store.definition.clone();
-                    let view = view.clone();
-                    let result = cx.update_window(handle, move |_, window, cx| {
-                        view.update(cx, |v, cx| {
-                            if errors.is_empty() {
-                                v.set_definition(definition, errors, window, cx)
-                            } else {
-                                v.set_ui_errors(errors, cx)
+                    v
+                })
+            },
+        );
+        cx.spawn(async move |cx| {
+            let (handle, view) = opening.await?;
+            // Each `babysit://open` link opens its session, like a click
+            // on its row, and brings the window forward.
+            {
+                let view = view.clone();
+                cx.spawn(async move |cx| {
+                    use futures::StreamExt as _;
+                    while let Some(url) = url_rx.next().await {
+                        let session = match link::parse(&url) {
+                            Ok(link::Link::Open(session)) => session,
+                            Err(e) => {
+                                eprintln!("nursery: ignoring URL {url}: {e}");
+                                continue;
                             }
-                        })
-                    });
-                    if result.is_err() {
-                        break; // window closed
+                        };
+                        let view = view.clone();
+                        let opened = cx.update_window(handle, move |_, window, cx| {
+                            view.update(cx, |v, cx| v.open_session(session, cx));
+                            cx.activate(true);
+                            window.activate_window();
+                        });
+                        if opened.is_err() {
+                            break; // window closed
+                        }
                     }
+                })
+                .detach();
+            }
+            // Updates, only when running from a release app bundle.
+            if let Some(bundle) = update::Bundle::running() {
+                let (tx, mut rx) = futures::channel::mpsc::unbounded();
+                let path = bundle.path.clone();
+                update::spawn(bundle, move |staged| {
+                    let _ = tx.unbounded_send(staged);
+                });
+                let view = view.clone();
+                cx.spawn(async move |cx| {
+                    use futures::StreamExt as _;
+                    while let Some(staged) = rx.next().await {
+                        let path = path.clone();
+                        let view = view.clone();
+                        let shown = cx.update_window(handle, move |_, _, cx| {
+                            view.update(cx, |v, cx| v.offer_update(path, staged, cx))
+                        });
+                        if shown.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            // Hot reload of the definition file.
+            let mut store = store;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                if !store.poll() {
+                    continue;
                 }
-                anyhow::Ok(())
-            })
-            .detach_and_log_err(cx);
-        });
+                let errors = store.errors.clone();
+                let definition = store.definition.clone();
+                let view = view.clone();
+                let result = cx.update_window(handle, move |_, window, cx| {
+                    view.update(cx, |v, cx| {
+                        if errors.is_empty() {
+                            v.set_definition(definition, errors, window, cx)
+                        } else {
+                            v.set_ui_errors(errors, cx)
+                        }
+                    })
+                });
+                if result.is_err() {
+                    break; // window closed
+                }
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    });
 }
 
 /// Started from Finder or the Dock (nursery.app), the app gets launchd's
