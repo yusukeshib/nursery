@@ -371,7 +371,8 @@
         "children": [
           { "id": "session-agent", "type": "icon", "symbol": "agent", "style": "secondary", "visible": "!item.process" },
           { "id": "session-process", "type": "icon", "symbol": "terminal", "style": "secondary", "visible": "item.process" },
-          { "id": "session-id", "type": "text", "text": "{{ item.id }}", "truncate": true, "grow": true }
+          { "id": "session-id", "type": "text", "text": "{{ item.id }}", "truncate": true, "grow": true },
+          { "id": "session-failed", "type": "icon", "symbol": "dot", "tint": "red", "visible": "item.failed" }
         ]
       }
     },
@@ -395,7 +396,7 @@
       "layout": {
         "id": "user",
         "type": "column",
-        "surface": "band",
+        "surface": "accent_band",
         "padding_x": 12,
         "padding_y": 8,
         "children": [ { "id": "user-text", "type": "text", "text": "{{ item.text }}", "style": "code" } ]
@@ -432,10 +433,26 @@
             "gap": 8,
             "align": "center",
             "children": [
-              { "id": "tool-name", "type": "text", "text": "{{ item.tool_name }}", "style": "code_secondary" },
+              { "id": "tool-name-shell", "type": "text", "text": "{{ item.tool_name }}", "style": "code", "tint": "green", "visible": "item.kind_shell" },
+              { "id": "tool-name-file", "type": "text", "text": "{{ item.tool_name }}", "style": "code", "tint": "blue", "visible": "item.kind_file" },
+              { "id": "tool-name-agent", "type": "text", "text": "{{ item.tool_name }}", "style": "code", "tint": "purple", "visible": "item.kind_agent" },
+              { "id": "tool-name", "type": "text", "text": "{{ item.tool_name }}", "style": "code_secondary", "visible": "item.kind_other" },
               { "id": "tool-summary", "type": "text", "text": "{{ item.summary }}", "style": "code", "truncate": true, "grow": true },
-              { "id": "tool-status", "type": "text", "text": "{{ item.status_text }}", "style": "code_tertiary", "visible": "!item.is_error" },
+              { "id": "tool-status-running", "type": "text", "text": "{{ item.status_text }}", "style": "code", "tint": "accent", "visible": "item.running" },
+              { "id": "tool-status", "type": "text", "text": "{{ item.status_text }}", "style": "code_tertiary", "visible": "item.succeeded" },
+              { "id": "tool-status-interrupted", "type": "text", "text": "{{ item.status_text }}", "style": "code", "tint": "orange", "visible": "item.interrupted" },
               { "id": "tool-status-error", "type": "text", "text": "{{ item.status_text }}", "style": "code_error", "visible": "item.is_error" }
+            ]
+          },
+          {
+            "id": "tool-diff",
+            "type": "column",
+            "surface": "code",
+            "padding_x": 10,
+            "padding_y": 8,
+            "visible": "item.has_diff",
+            "children": [
+              { "id": "tool-diff-text", "type": "text", "text": "{{ item.diff_text }}", "style": "diff" }
             ]
           },
           {
@@ -444,7 +461,7 @@
             "surface": "code",
             "padding_x": 10,
             "padding_y": 8,
-            "visible": "item.args_text",
+            "visible": "!item.has_diff",
             "children": [
               { "id": "tool-args-text", "type": "text", "text": "{{ item.args_text }}", "style": "code_secondary" }
             ]
@@ -474,7 +491,16 @@
         "gap": 6,
         "padding": 12,
         "children": [
-          { "id": "ext-title", "type": "text", "text": "{{ item.title }}", "style": "title" },
+          {
+            "id": "ext-head",
+            "type": "row",
+            "gap": 6,
+            "align": "center",
+            "children": [
+              { "id": "ext-attention", "type": "icon", "symbol": "warning", "tint": "orange", "visible": "item.pending" },
+              { "id": "ext-title", "type": "text", "text": "{{ item.title }}", "style": "title" }
+            ]
+          },
           { "id": "ext-message", "type": "text", "text": "{{ item.message }}", "style": "body", "visible": "item.message" },
           { "id": "ext-options", "type": "text", "text": "Options: {{ item.options_text }}", "style": "secondary", "visible": "item.options_text" },
           { "id": "ext-placeholder", "type": "text", "text": "{{ item.input_placeholder }}", "style": "secondary", "visible": "item.input_placeholder" },
@@ -535,7 +561,7 @@
         "type": "row",
         "children": [
           { "id": "notice-error", "type": "text", "text": "{{ item.text }}", "style": "code_error", "visible": "item.is_error" },
-          { "id": "notice-warning", "type": "text", "text": "{{ item.text }}", "style": "code_secondary", "visible": "item.is_warning" },
+          { "id": "notice-warning", "type": "text", "text": "{{ item.text }}", "style": "code", "tint": "orange", "visible": "item.is_warning" },
           { "id": "notice-info", "type": "text", "text": "{{ item.text }}", "style": "code_tertiary", "truncate": true, "grow": true, "visible": "item.is_info" }
         ]
       }

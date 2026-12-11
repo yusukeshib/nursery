@@ -19,7 +19,7 @@ use nursery_core::ui::path::{self, Scope};
 use nursery_core::ui::{
     ActionSpec, Align, ButtonVariant, ContainerProps, Direction, Edge, Justify, MenuButtonProps,
     Node, NodeKind, PressStyle, SheetProps, Surface, Symbol, Template, TextStyle, TextareaVariant,
-    markdown, select_template,
+    Tint, markdown, select_template,
 };
 use serde_json::Value;
 
@@ -99,11 +99,13 @@ impl Env {
     ) -> Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static> {
         self.handler_for(action, self.item.clone())
     }
-    /// The color of text in role `style` here.
-    fn text_color(&self, style: TextStyle, cx: &App) -> Hsla {
+    /// The color of text in role `style` (or `tint`) here.
+    fn text_color(&self, style: TextStyle, tint: Option<Tint>, cx: &App) -> Hsla {
         let p = Palette::global(cx);
         if self.on_accent {
             p.on_accent
+        } else if let Some(t) = tint {
+            p.tint(t)
         } else if self.dimmed && !matches!(style, TextStyle::Error | TextStyle::CodeError) {
             p.tertiary
         } else {
@@ -120,6 +122,7 @@ fn keep_mouse_down<E: InteractiveElement>(e: E) -> E {
 
 const LAPTOP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z"/><path d="M20.054 15.987H3.946"/></svg>"#;
 const FILTER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M7 12h10"/><path d="M10 18h4"/></svg>"#;
+const DOT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="5"/></svg>"#;
 const STOP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>"#;
 
 fn symbol_icon(s: Symbol) -> Icon {
@@ -136,6 +139,7 @@ fn symbol_icon(s: Symbol) -> Icon {
         Symbol::Stop => Icon::default().data(STOP_SVG),
         Symbol::Warning => Icon::new(IconName::TriangleAlert),
         Symbol::Ellipsis => Icon::new(IconName::Ellipsis),
+        Symbol::Dot => Icon::default().data(DOT_SVG),
     }
 }
 
@@ -152,7 +156,8 @@ fn surface(d: Div, s: Option<Surface>, cx: &App) -> Div {
             .border_1()
             .border_color(p.separator)
             .rounded(px(RADIUS + 2.)),
-        Surface::Code | Surface::Band => d.rounded(px(RADIUS)),
+        Surface::Attention => d.border_1().border_color(p.orange).rounded(px(RADIUS + 2.)),
+        Surface::Code | Surface::Band | Surface::AccentBand => d.rounded(px(RADIUS)),
         _ => d,
     }
 }
@@ -327,8 +332,10 @@ fn collapsible(
     }
     if let Some(s) = props.surface {
         c = c.bg(p.surface(s)).rounded(px(RADIUS));
-        if s == Surface::Card {
-            c = c.border_1().border_color(p.separator);
+        match s {
+            Surface::Card => c = c.border_1().border_color(p.separator),
+            Surface::Attention => c = c.border_1().border_color(p.orange),
+            _ => {}
         }
     }
     c.into_any_element()
@@ -342,6 +349,7 @@ fn untemplated(item: &Value, env: &Env, cx: &App) -> AnyElement {
     let header = text_with(
         format!("{kind} (no template)"),
         TextStyle::CodeTertiary,
+        None,
         false,
         true,
         false,
@@ -369,9 +377,11 @@ fn item_key(item: &Value) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn text_with(
     text: String,
     style: TextStyle,
+    tint: Option<Tint>,
     italic: bool,
     truncate: bool,
     grow: bool,
@@ -383,7 +393,27 @@ fn text_with(
         .text_size(px(size))
         .line_height(px((size * 1.35).round()))
         .font_weight(weight)
-        .text_color(env.text_color(style, cx));
+        .text_color(env.text_color(style, tint, cx));
+    if style == TextStyle::Diff {
+        // One element per line: added lines green, removed lines red.
+        let p = Palette::global(cx);
+        let lines = text.lines().map(|l| {
+            let color = if l.starts_with('+') {
+                p.green
+            } else if l.starts_with('-') {
+                p.red
+            } else {
+                p.secondary
+            };
+            div().text_color(color).child(l.to_owned())
+        });
+        return d
+            .font_family(MONO_FONT)
+            .flex()
+            .flex_col()
+            .children(lines.collect::<Vec<_>>())
+            .into_any_element();
+    }
     if mono {
         d = d.font_family(MONO_FONT);
     }
@@ -635,6 +665,7 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
         NodeKind::Text(p) => text_with(
             env.text(&p.text),
             p.style.unwrap_or(TextStyle::Body),
+            p.tint,
             p.italic,
             p.truncate,
             p.grow,
@@ -648,7 +679,11 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 .flex_none()
                 .flex()
                 .items_center()
-                .child(icon_el(p.symbol, env.text_color(style, cx), size + 2.))
+                .child(icon_el(
+                    p.symbol,
+                    env.text_color(style, p.tint, cx),
+                    size + 2.,
+                ))
                 .into_any_element()
         }
         NodeKind::Markdown(p) => {

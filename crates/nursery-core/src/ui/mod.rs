@@ -1358,6 +1358,8 @@ struct SessionRowData {
     /// babysit state: running, exited, killed, ...
     state: String,
     running: bool,
+    /// Ended on its own with a non-zero exit code (not killed).
+    failed: bool,
     exit_code: Option<i64>,
     /// RFC 3339 start time.
     started_at: Option<String>,
@@ -1577,6 +1579,15 @@ struct ItemData {
     duration_ms: Option<u64>,
     /// tool: `85 ms`, `1.2 s`.
     duration: Option<String>,
+    /// tool: shell, file, agent or other, with one flag per kind.
+    tool_kind: Option<String>,
+    kind_shell: Option<bool>,
+    kind_file: Option<bool>,
+    kind_agent: Option<bool>,
+    kind_other: Option<bool>,
+    /// tool (edit): the changes as `- old` / `+ new` lines.
+    diff_text: Option<String>,
+    has_diff: Option<bool>,
     /// extension_ui: the request id the response must carry.
     request_id: Option<String>,
     /// extension_ui: select, confirm, input, editor.
