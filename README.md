@@ -31,7 +31,8 @@ cargo run --release -p nursery -- --host ts://yusuke-t4-3 --session 084946d1
 `NURSERY_BABYSIT`. Settings live in `~/.config/nursery` (`state.json` for the
 filter, collapsed hosts and the session opened last, which reopens at the
 next start unless `--session` is given; `window.json` for the window's
-position and size; `ui.json` for a custom UI definition).
+position and size and the sidebar's width; `ui.json` for a custom UI
+definition).
 
 To open nursery like any Mac app (double-click, Dock, Spotlight), build and
 install the bundle:

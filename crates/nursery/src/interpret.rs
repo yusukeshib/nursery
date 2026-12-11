@@ -19,8 +19,8 @@ use gpui_kit::*;
 use nursery_core::ui::path::{self, Scope};
 use nursery_core::ui::{
     ActionSpec, Align, ButtonVariant, ContainerProps, Direction, Edge, Justify, MenuButtonProps,
-    Node, NodeKind, PressStyle, SheetProps, Surface, Symbol, Template, TextStyle, TextareaVariant,
-    Tint, markdown, select_template,
+    Node, NodeKind, PressStyle, Resizable, SheetProps, Surface, Symbol, Template, TextStyle,
+    TextareaVariant, Tint, markdown, select_template,
 };
 use serde_json::Value;
 
@@ -61,6 +61,8 @@ pub struct Env {
     pub hovered: Option<SharedString>,
     /// Inside the hovered container: `hover_only` buttons are shown.
     pub in_hover: bool,
+    /// Widths the user gave `resizable` containers, by node id.
+    pub widths: Rc<HashMap<String, f32>>,
 }
 
 impl Env {
@@ -229,6 +231,104 @@ fn container(base: Div, props: &ContainerProps, cx: &App) -> Div {
         });
     }
     d
+}
+
+/// Width of the drag handle on the right edge of a `resizable` container.
+const RESIZE_HANDLE: f32 = 6.;
+
+/// The value of an edge drag: the node id of the container.
+struct ResizeDrag(String);
+
+/// What an edge drag shows under the pointer: nothing.
+struct NoDragPreview;
+
+impl Render for NoDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+/// A `row` or `column` container. A `resizable` one has the user's width
+/// (clamped to its limits) and an invisible drag handle on its right edge,
+/// above its children. The width is view state, so layout and paint agree.
+fn container_node(
+    base: Div,
+    node: &Node,
+    props: &ContainerProps,
+    env: &Env,
+    cx: &App,
+) -> AnyElement {
+    let mut d = container(base, props, cx);
+    let mut handle = None;
+    if let (Some(limits), Some(default)) = (props.resizable, props.width) {
+        let width = limits.clamp(env.widths.get(&node.id).copied().unwrap_or(default));
+        d = d.w(px(width)).relative();
+        handle = env
+            .view
+            .clone()
+            .map(|view| resize_handle(node, width, limits, view, env));
+    }
+    if props.hover_group {
+        let (d, inner) = track_hover(d, node, env);
+        d.children(children(node, &inner, cx))
+            .children(handle)
+            .into_any_element()
+    } else {
+        d.children(children(node, env, cx))
+            .children(handle)
+            .into_any_element()
+    }
+}
+
+fn resize_handle(
+    node: &Node,
+    width: f32,
+    limits: Resizable,
+    view: WeakEntity<DeckView>,
+    env: &Env,
+) -> Stateful<Div> {
+    let id = node.id.clone();
+    let press = {
+        let (view, id) = (view.clone(), id.clone());
+        move |e: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+            // Not a window move or a click on what is under the edge.
+            cx.stop_propagation();
+            let _ = view.update(cx, |v, _| {
+                v.press_resize_edge(id.clone(), e.position.x, width)
+            });
+        }
+    };
+    let drag = {
+        let (view, id) = (view.clone(), id.clone());
+        move |e: &DragMoveEvent<ResizeDrag>, _: &mut Window, cx: &mut App| {
+            if e.drag(cx).0 != id {
+                return;
+            }
+            let x = e.event.position.x;
+            let _ = view.update(cx, |v, cx| v.drag_resize_edge(&id, x, limits, cx));
+        }
+    };
+    let release = move |_: &MouseUpEvent, window: &mut Window, cx: &mut App| {
+        let _ = view.update(cx, |v, cx| v.release_resize_edge(window, cx));
+    };
+    div()
+        .id(env.element_id(&format!("{}-resize-edge", node.id)))
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right_0()
+        .w(px(RESIZE_HANDLE))
+        .cursor_col_resize()
+        // What is under the edge is not hovered (rows under it do not
+        // highlight), but it still scrolls.
+        .block_mouse_except_scroll()
+        .on_mouse_down(MouseButton::Left, press)
+        .on_drag(ResizeDrag(id), |_, _, _, cx| cx.new(|_| NoDragPreview))
+        // Called for every move while this edge is dragged, wherever the
+        // pointer is.
+        .on_drag_move(drag)
+        .on_mouse_up(MouseButton::Left, release.clone())
+        .on_mouse_up_out(MouseButton::Left, release)
 }
 
 /// Makes `d` (a pressable or `hover_group` container) report the pointer
@@ -720,20 +820,13 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
     }
     let pal = Palette::global(cx);
     match &node.kind {
-        NodeKind::Row(p) if p.hover_group => {
-            let (d, inner) = track_hover(container(div().flex().flex_row(), p, cx), node, env);
-            d.children(children(node, &inner, cx)).into_any_element()
+        NodeKind::Row(p) | NodeKind::Column(p) => {
+            let base = match node.kind {
+                NodeKind::Row(_) => div().flex().flex_row(),
+                _ => div().flex().flex_col(),
+            };
+            container_node(base, node, p, env, cx)
         }
-        NodeKind::Column(p) if p.hover_group => {
-            let (d, inner) = track_hover(container(div().flex().flex_col(), p, cx), node, env);
-            d.children(children(node, &inner, cx)).into_any_element()
-        }
-        NodeKind::Row(p) => container(div().flex().flex_row(), p, cx)
-            .children(children(node, env, cx))
-            .into_any_element(),
-        NodeKind::Column(p) => container(div().flex().flex_col(), p, cx)
-            .children(children(node, env, cx))
-            .into_any_element(),
         NodeKind::Scroll(p) => container(div().flex().flex_col(), p, cx)
             .id(env.element_id(&node.id))
             .overflow_y_scroll()

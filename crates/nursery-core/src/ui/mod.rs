@@ -468,6 +468,45 @@ impl Checker {
         }
     }
 
+    /// Checks the `resizable` prop of the container `ty` at `ptr`.
+    fn resizable(&mut self, ptr: &str, ty: &str, width: Option<Px>, r: &Resizable, ctx: Ctx) {
+        let at = format!("{ptr}/resizable");
+        if ty == "scroll" {
+            self.error(
+                &at,
+                "`resizable` is only for `row` and `column`",
+                Some("a `row` or `column` with a fixed `width`".into()),
+            );
+        }
+        if ctx == Ctx::Template {
+            self.error(
+                &at,
+                "`resizable` cannot be used inside a template",
+                Some("a container in `layout`".into()),
+            );
+        }
+        if !(r.min.is_finite() && r.max.is_finite() && r.min > 0. && r.min <= r.max) {
+            self.error(
+                &at,
+                format!("invalid limits: min {} and max {}", r.min, r.max),
+                Some("0 < min <= max".into()),
+            );
+        }
+        match width {
+            None => self.error(
+                &at,
+                "`resizable` needs a fixed `width`",
+                Some(format!("`width` between {} and {}", r.min, r.max)),
+            ),
+            Some(w) if !(r.min <= w && w <= r.max) => self.error(
+                &format!("{ptr}/width"),
+                format!("width {w} is outside `resizable` ({} to {})", r.min, r.max),
+                Some(format!("min <= width <= max ({} to {})", r.min, r.max)),
+            ),
+            Some(_) => {}
+        }
+    }
+
     fn props<T: serde::de::DeserializeOwned + JsonSchema>(
         &mut self,
         ptr: &str,
@@ -599,6 +638,9 @@ impl Checker {
         let kind = match ty.as_str() {
             "row" | "column" | "scroll" => {
                 let c: ContainerProps = self.props(p, &ty, &props)?;
+                if let Some(r) = &c.resizable {
+                    self.resizable(p, &ty, c.width, r, ctx);
+                }
                 match ty.as_str() {
                     "row" => NodeKind::Row(c),
                     "column" => NodeKind::Column(c),
@@ -1855,6 +1897,63 @@ mod tests {
             "{:#?}",
             c.issues
         );
+    }
+
+    #[test]
+    fn resizable_needs_a_width_within_its_limits() {
+        let def = |nodes: &str| {
+            format!(
+                r#"{{"version": 1, "layout": {{"id": "root", "type": "row", "children": [{nodes}]}},
+                "templates": [{{"name": "t", "match": {{"kind": "user"}}, "layout":
+                    {{"id": "t", "type": "column", "width": 100, "resizable": {{"min": 50, "max": 200}}}}}}]}}"#
+            )
+        };
+        let ok = def(
+            r#"{"id": "a", "type": "column", "width": 260, "resizable": {"min": 200, "max": 480}},
+            {"id": "b", "type": "row", "width": 200, "resizable": {"min": 200, "max": 200}}"#,
+        );
+        let p = pointers(&ok);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        // Only the template's container is wrong.
+        assert_eq!(p, vec![e("/templates/0/layout/resizable")]);
+
+        let bad = def(
+            r#"{"id": "a", "type": "column", "resizable": {"min": 200, "max": 480}},
+            {"id": "b", "type": "column", "width": 100, "resizable": {"min": 200, "max": 480}},
+            {"id": "c", "type": "column", "width": 300, "resizable": {"min": 400, "max": 200}},
+            {"id": "d", "type": "scroll", "width": 300, "resizable": {"min": 200, "max": 400}},
+            {"id": "f", "type": "column", "width": 300, "resizable": {"min": 200}},
+            {"id": "g", "type": "column", "width": 300, "resizable": {"min": 0, "max": 400}}"#,
+        );
+        let c = check(&bad);
+        assert!(!c.ok());
+        let p = pointers(&bad);
+        for ptr in [
+            "/layout/children/0/resizable",
+            "/layout/children/1/width",
+            "/layout/children/2/resizable",
+            "/layout/children/3/resizable",
+            "/layout/children/4",
+            "/layout/children/5/resizable",
+        ] {
+            assert!(p.contains(&e(ptr)), "{ptr}: {p:?}");
+        }
+        assert!(
+            c.issues.iter().all(|i| i.expected.is_some()),
+            "{:#?}",
+            c.issues
+        );
+    }
+
+    #[test]
+    fn resizable_clamps_to_its_limits() {
+        let r = Resizable {
+            min: 200.,
+            max: 480.,
+        };
+        assert_eq!(r.clamp(100.), 200.);
+        assert_eq!(r.clamp(300.), 300.);
+        assert_eq!(r.clamp(900.), 480.);
     }
 
     #[test]

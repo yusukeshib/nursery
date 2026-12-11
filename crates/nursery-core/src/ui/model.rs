@@ -185,6 +185,29 @@ pub struct ContainerProps {
     /// this container. Pressables always behave so.
     #[serde(default)]
     pub hover_group: bool,
+    /// `row` and `column` with a fixed `width` only: the user can resize the
+    /// container by dragging its right edge (like a Mac sidebar). The width
+    /// stays within `min` and `max`, and the app remembers it by node `id`
+    /// across restarts. `width` is the default and must lie within them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resizable: Option<Resizable>,
+}
+
+/// Width limits of a `resizable` container, in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Resizable {
+    /// Narrowest width.
+    pub min: Px,
+    /// Widest width.
+    pub max: Px,
+}
+
+impl Resizable {
+    /// `width` limited to `[min, max]`.
+    pub fn clamp(&self, width: Px) -> Px {
+        width.max(self.min).min(self.max)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
