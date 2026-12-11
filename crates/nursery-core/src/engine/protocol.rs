@@ -16,6 +16,8 @@ use serde_json::Value;
 
 use super::View;
 use crate::filter::FilterField;
+use crate::reducer::NoticeLevel;
+use crate::transport::SessionRef;
 use crate::ui::DataUses;
 
 /// A request to the engine.
@@ -176,14 +178,50 @@ pub struct Response {
     pub result: Result<Value, String>,
 }
 
-/// An event of a subscription.
+/// An event of a subscription. Each carries the [`SessionHeader`] of its
+/// revision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     /// The whole data model at revision `rev`. Always the first event.
-    Snapshot { rev: u64, data: Value },
+    Snapshot {
+        rev: u64,
+        data: Value,
+        header: SessionHeader,
+    },
     /// The changes that make revision `rev` from the one before.
-    Patch { rev: u64, ops: Vec<Op> },
+    Patch {
+        rev: u64,
+        ops: Vec<Op>,
+        header: SessionHeader,
+    },
+}
+
+/// What a client needs to know about the open session to act on it,
+/// typed: the client never reads these from `$` by fixed paths, which
+/// belong to its definition. Each is also in `$` (named on each field),
+/// where a definition shows it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionHeader {
+    /// The open session (`$.session.host` and `$.session.id` while
+    /// `$.session.open`).
+    pub session: Option<SessionRef>,
+    /// Its title (`$.session.title`).
+    pub title: Option<String>,
+    /// How far the items of [`Self::ITEMS`] moved down since the session
+    /// opened, by loading earlier output (`$.current.prepended`): a client
+    /// keeps its scroll position with it.
+    pub prepended: i64,
+    /// Earlier output can be loaded now ([`Action::LoadEarlier`]): the
+    /// transcript starts with its `earlier` row, which is not loading.
+    pub can_load_earlier: bool,
+    /// The engine's notice (`$.deck.notice`).
+    pub notice: Option<(NoticeLevel, String)>,
+}
+
+impl SessionHeader {
+    /// The list whose items [`Self::prepended`] counts.
+    pub const ITEMS: &'static str = "$.current.items";
 }
 
 /// One change of a patch. Paths are JSON pointers.
@@ -355,21 +393,33 @@ mod tests {
                     insert: vec![json!({"key": "a"})],
                 },
             ],
+            header: SessionHeader {
+                session: Some(SessionRef::new("local", "s1")),
+                title: Some("Fix".into()),
+                prepended: 3,
+                can_load_earlier: true,
+                notice: Some((NoticeLevel::Error, "failed".into())),
+            },
         };
+        let json = serde_json::to_value(&patch).unwrap();
         assert_eq!(
-            serde_json::to_value(&patch).unwrap(),
+            json,
             json!({"event": "patch", "rev": 2, "ops": [
                 {"op": "set", "path": "/session", "value": {"open": true}},
                 {"op": "splice", "path": "/sessions", "start": 1, "delete": 0, "insert": [{"key": "a"}]},
-            ]})
+            ], "header": {"session": {"host": "local", "id": "s1"}, "title": "Fix",
+                "prepended": 3, "can_load_earlier": true, "notice": ["error", "failed"]}})
         );
+        assert_eq!(serde_json::from_value::<Event>(json).unwrap(), patch);
         let snap = Event::Snapshot {
             rev: 0,
             data: json!({}),
+            header: SessionHeader::default(),
         };
         assert_eq!(
             serde_json::to_value(&snap).unwrap(),
-            json!({"event": "snapshot", "rev": 0, "data": {}})
+            json!({"event": "snapshot", "rev": 0, "data": {}, "header": {"session": null,
+                "title": null, "prepended": 0, "can_load_earlier": false, "notice": null}})
         );
     }
 }

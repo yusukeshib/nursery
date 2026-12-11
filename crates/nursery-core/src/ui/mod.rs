@@ -4,7 +4,8 @@
 //!
 //! ```json
 //! { "version": 1, "layout": { "id": "root", "type": "column", "children": [...] },
-//!   "templates": [ { "name": "user", "match": { "kind": "user" }, "layout": {...} } ] }
+//!   "templates": [ { "name": "user", "match": { "kind": "user" }, "layout": {...} } ],
+//!   "shortcuts": [ { "key": "cmd-n", "action": "begin_new_session" } ] }
 //! ```
 //!
 //! Everything here is pure; the app interprets the checked [`Definition`].
@@ -19,7 +20,7 @@
 //! - [`schema`]: the JSON Schema of definition files (`nursery schema`).
 //! - [`template`]: which template renders a list item.
 //! - [`path`]: the binding language; [`uses`]: which optional fields a
-//!   definition reads.
+//!   definition reads; [`shortcut`]: the keys a definition binds.
 
 pub mod action;
 pub mod check;
@@ -28,6 +29,7 @@ pub mod markdown;
 pub mod model;
 pub mod path;
 pub mod schema;
+pub mod shortcut;
 pub mod template;
 pub mod uses;
 
@@ -42,10 +44,14 @@ pub use uses::DataUses;
 /// The built-in default definition.
 pub const DEFAULT_DEFINITION: &str = include_str!("default.json");
 
-/// Top-level names under `$`.
+/// Top-level names under `$`. The engine builds all but `input` and
+/// `view`, which are the window's.
 pub const DATA_ROOTS: &[&str] = &[
-    "session", "current", "input", "sessions", "hosts", "deck", "ui", "filter", "log", "screen",
+    "session", "current", "input", "sessions", "hosts", "deck", "view", "filter", "log", "screen",
 ];
+
+/// The keys of `$` only the window sets; the engine never builds them.
+pub const WINDOW_ROOTS: &[&str] = &["input", "view"];
 
 /// Primitive types known to this build.
 pub const PRIMITIVES: &[&str] = &[
@@ -75,6 +81,9 @@ pub const PRIMITIVES: &[&str] = &[
 pub struct Definition {
     pub layout: Node,
     pub templates: Vec<Template>,
+    /// Keys bound to actions (besides buttons' and textareas' own
+    /// `shortcut`).
+    pub shortcuts: Vec<Shortcut>,
     /// The optional raw fields of `$` its bindings read (the engine leaves
     /// the others out).
     pub uses: DataUses,

@@ -46,8 +46,10 @@ Decide details from these.
   is a rounded accent highlight.
 - Standard keys: ⌘N new session, ⌘F filter, Esc closes a sheet, a menu or the
   image preview, and otherwise, in the composer during a run, interrupts
-  it (as ⌘. does), ⌘C copies selected text, ⌘+ / ⌘- / ⌘0 text
-  size.
+  it (as ⌘. does), ⌥↑ in the composer takes the queued messages back, ⌘C
+  copies selected text, ⌘+ / ⌘- / ⌘0 text size. ⌘N, ⌘F, ⌘., and the
+  composer's Esc and ⌥↑ are bound by the default definition (see
+  [ui-definition.md](ui-definition.md)); the others are the window's.
 
 ## Layout
 

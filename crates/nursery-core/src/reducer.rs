@@ -201,7 +201,7 @@ impl ToolPhase {
 
 /// How serious a notice is: of a transcript (`notice` items) or of an
 /// action (`$.deck.notice`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NoticeLevel {
     Info,

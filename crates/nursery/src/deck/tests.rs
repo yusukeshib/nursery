@@ -433,7 +433,9 @@ fn sheet_stop_and_unresolved_actions(cx: &mut TestAppContext) {
     // No session open and no item: nothing to stop, a notice says why.
     action(cx, &view, json!("stop_session"), None);
     let d = data(cx, &view);
-    assert_eq!(d["deck"]["notice"]["level"], "error");
+    assert_eq!(d["view"]["notice"]["level"], "error");
+    // The window's notice is its own: the engine's stays as it was.
+    assert_eq!(d["deck"]["notice"], Value::Null);
     assert!(fake.log(|l| l.kills.is_empty()));
 
     // The sheet: opened for a host, cwd from its textarea (empty: the
@@ -445,7 +447,7 @@ fn sheet_stop_and_unresolved_actions(cx: &mut TestAppContext) {
         None,
     );
     let d = data(cx, &view);
-    assert_eq!(d["deck"]["new_session"]["host"], "local");
+    assert_eq!(d["view"]["new_session"]["host"], "local");
     // The engine's data model has no sheet; a patch keeps it.
     action(
         cx,
@@ -460,10 +462,10 @@ fn sheet_stop_and_unresolved_actions(cx: &mut TestAppContext) {
             .iter()
             .any(|i| i["key"] == "host:ts://h1" && i["collapsed"] == true)
     });
-    assert_eq!(data(cx, &view)["deck"]["new_session"]["host"], "local");
-    let form = json!({"name": "new_session", "host": "{{ $.deck.new_session.host }}", "cwd": "{{ $.input.new-cwd }}"});
+    assert_eq!(data(cx, &view)["view"]["new_session"]["host"], "local");
+    let form = json!({"name": "new_session", "host": "{{ $.view.new_session.host }}", "cwd": "{{ $.input.new-cwd }}"});
     action(cx, &view, form, None);
-    assert_eq!(data(cx, &view)["deck"]["new_session"], Value::Null);
+    assert_eq!(data(cx, &view)["view"]["new_session"], Value::Null);
     settle(cx, &view, "the new session", |v, _| {
         v.data()["session"]["id"] == "new1"
     });
@@ -648,11 +650,11 @@ fn filter_controls_show_saved_and_reset_values(cx: &mut TestAppContext) {
 fn update_notice(cx: &mut TestAppContext) {
     let fake = Fake::new();
     let (view, cx) = deck(cx, &fake, None);
-    assert_eq!(data(cx, &view)["deck"]["update"], Value::Null);
+    assert_eq!(data(cx, &view)["view"]["update"], Value::Null);
     // Nothing offered: apply_update only says so.
     action(cx, &view, json!("apply_update"), None);
-    assert_eq!(data(cx, &view)["deck"]["update"], Value::Null);
-    assert_eq!(data(cx, &view)["deck"]["notice"]["error"], true);
+    assert_eq!(data(cx, &view)["view"]["update"], Value::Null);
+    assert_eq!(data(cx, &view)["view"]["notice"]["error"], true);
 
     let dir = std::env::temp_dir().join(format!("nursery-deck-update-{}", std::process::id()));
     let staged = crate::update::Staged {
@@ -663,7 +665,7 @@ fn update_notice(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| {
         v.offer_update(dir.join("nursery.app"), staged, cx)
     });
-    let u = data(cx, &view)["deck"]["update"].clone();
+    let u = data(cx, &view)["view"]["update"].clone();
     assert_eq!(
         u,
         json!({"version": "0.1.99", "state": "ready", "ready": true, "installing": false,
@@ -673,9 +675,9 @@ fn update_notice(cx: &mut TestAppContext) {
     // offers it again; nothing quits.
     action(cx, &view, json!("apply_update"), None);
     settle(cx, &view, "the failed install", |v, _| {
-        v.data()["deck"]["update"]["state"] == "failed"
+        v.data()["view"]["update"]["state"] == "failed"
     });
-    let u = data(cx, &view)["deck"]["update"].clone();
+    let u = data(cx, &view)["view"]["update"].clone();
     assert_eq!(u["installing"], false);
     assert_eq!(u["failed"], true);
     assert!(u["error"].as_str().is_some_and(|e| !e.is_empty()), "{u}");
@@ -705,7 +707,7 @@ fn update_toast(cx: &mut TestAppContext) {
     );
     // Dismissing with nothing offered only says so.
     action(cx, &view, json!("dismiss_update"), None);
-    assert_eq!(data(cx, &view)["deck"]["notice"]["error"], true);
+    assert_eq!(data(cx, &view)["view"]["notice"]["error"], true);
 
     let dir = std::env::temp_dir().join(format!("nursery-deck-toast-{}", std::process::id()));
     let offer = |cx: &mut VisualTestContext, build: u64| {
@@ -740,7 +742,7 @@ fn update_toast(cx: &mut TestAppContext) {
     // staged) and the toast says so, still offering it.
     click(cx, "update-toast-restart");
     settle(cx, &view, "the failed install", |v, _| {
-        v.data()["deck"]["update"]["failed"] == true
+        v.data()["view"]["update"]["failed"] == true
     });
     redraw(cx, &view);
     let failed = bounds(cx, "update-toast").expect("the toast stays");
@@ -754,16 +756,16 @@ fn update_toast(cx: &mut TestAppContext) {
     // The close button hides the toast; the update stays offered in the
     // sidebar.
     click(cx, "update-toast-dismiss");
-    assert_eq!(data(cx, &view)["deck"]["update"]["toast"], false);
+    assert_eq!(data(cx, &view)["view"]["update"]["toast"], false);
     assert!(bounds(cx, "update-toast").is_none(), "dismissed");
-    assert_eq!(data(cx, &view)["deck"]["update"]["version"], "0.1.99");
+    assert_eq!(data(cx, &view)["view"]["update"]["version"], "0.1.99");
     assert!(bounds(cx, "sidebar-update-restart").is_some());
     // The same build offered again stays dismissed; a newer one shows.
     offer(cx, 99);
     assert!(bounds(cx, "update-toast").is_none(), "still dismissed");
     offer(cx, 100);
     assert!(bounds(cx, "update-toast").is_some(), "a newer build shows");
-    assert_eq!(data(cx, &view)["deck"]["update"]["toast"], true);
+    assert_eq!(data(cx, &view)["view"]["update"]["toast"], true);
 }
 
 #[gpui_kit::test]
@@ -789,11 +791,11 @@ fn rename_sheet(cx: &mut TestAppContext) {
     let r = row(cx);
     action(cx, &view, json!("begin_rename"), Some(r));
     let d = data(cx, &view);
-    assert_eq!(d["deck"]["rename"]["id"], "s1");
-    assert_eq!(d["deck"]["rename"]["label"], "s1");
-    assert_eq!(d["deck"]["rename"]["title"], Value::Null);
+    assert_eq!(d["view"]["rename"]["id"], "s1");
+    assert_eq!(d["view"]["rename"]["label"], "s1");
+    assert_eq!(d["view"]["rename"]["title"], Value::Null);
     action(cx, &view, json!("cancel_rename"), None);
-    assert_eq!(data(cx, &view)["deck"]["rename"], Value::Null);
+    assert_eq!(data(cx, &view)["view"]["rename"], Value::Null);
     assert!(fake.log(|l| l.titles.is_empty()));
 
     // Renaming closes the sheet, sets the title, and the row shows it.
@@ -805,7 +807,7 @@ fn rename_sheet(cx: &mut TestAppContext) {
         json!({"name": "rename_session", "host": "local", "session": "s1", "value": "  Fix the build  "}),
         None,
     );
-    assert_eq!(data(cx, &view)["deck"]["rename"], Value::Null);
+    assert_eq!(data(cx, &view)["view"]["rename"], Value::Null);
     settle(cx, &view, "the new label", |v, _| {
         v.data()["sessions"]
             .as_array()
@@ -820,7 +822,7 @@ fn rename_sheet(cx: &mut TestAppContext) {
     // The sheet starts from the current title.
     let r = row(cx);
     action(cx, &view, json!("begin_rename"), Some(r));
-    assert_eq!(data(cx, &view)["deck"]["rename"]["title"], "Fix the build");
+    assert_eq!(data(cx, &view)["view"]["rename"]["title"], "Fix the build");
 
     // An empty title removes it: the row shows the id again.
     action(
@@ -842,39 +844,59 @@ fn rename_sheet(cx: &mut TestAppContext) {
     );
 }
 
-/// ⌘. aborts only while `$.session.can_abort`, and the abort names the
-/// open session (the engine refuses one for another session).
+/// ⌘. is the Stop Run button's `shortcut` in the default definition: it
+/// aborts only while the button is shown (`$.session.can_abort`), and the
+/// abort names the open session (the engine refuses one for another
+/// session). On a read-only session it sends nothing (no "abort not sent"
+/// notice in the transcript).
 #[gpui_kit::test]
 fn abort_key_follows_can_abort(cx: &mut TestAppContext) {
     let fake = Fake::new();
     let (view, cx) = deck(cx, &fake, None);
-    action(
-        cx,
-        &view,
-        json!({"name": "open_session", "host": "local", "session": "s1"}),
-        None,
-    );
-    settle(cx, &view, "connecting", |_, _| {
-        fake.log(|l| l.writes.iter().any(|w| w["type"] == "get_messages"))
-    });
-    fake.sync();
-    settle(cx, &view, "live", |v, _| {
-        v.data()["session"]["connected"] == true
-    });
     let abort = |cx: &mut VisualTestContext| {
-        cx.update(|window, cx| {
-            view.update(cx, |v, cx| v.on_abort_run(&super::AbortRun, window, cx))
-        });
+        redraw(cx, &view);
+        cx.simulate_keystrokes("cmd-.");
         cx.run_until_parked();
     };
+    let refused = |cx: &mut VisualTestContext| {
+        data(cx, &view)["current"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["text"].as_str().is_some_and(|t| t.contains("abort")))
+    };
+    // A read-only session (a running pi subagent): nothing to abort, and
+    // nothing refused.
+    let d = data(cx, &view);
+    let sub = d["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["pi_rpc"] == true)
+        .cloned()
+        .expect("a pi subagent row");
+    action(cx, &view, json!("open_session"), Some(sub.clone()));
+    settle(cx, &view, "the subagent", |v, _| {
+        v.data()["session"]["id"] == sub["id"]
+    });
+    view.update(cx, |v, cx| {
+        // Even with a (stale) run shown.
+        std::rc::Rc::make_mut(&mut v.data)["current"]["streaming"] = json!(true);
+        cx.notify();
+    });
+    abort(cx);
+    assert!(!refused(cx), "{:#}", data(cx, &view)["current"]["items"]);
+
+    live_s1(cx, &view, &fake);
     let aborts = || fake.log(|l| l.writes.iter().filter(|w| w["type"] == "abort").count());
     // No run: nothing to abort.
     abort(cx);
     // A stale `streaming` alone does not abort either.
-    view.update(cx, |v, _| {
+    view.update(cx, |v, cx| {
         let d = std::rc::Rc::make_mut(&mut v.data);
         d["current"]["streaming"] = json!(true);
         d["session"]["can_abort"] = json!(false);
+        cx.notify();
     });
     abort(cx);
     // A run: ⌘. aborts it.
@@ -885,10 +907,12 @@ fn abort_key_follows_can_abort(cx: &mut TestAppContext) {
     abort(cx);
     settle(cx, &view, "the abort", |_, _| aborts() >= 1);
     assert_eq!(aborts(), 1, "only the abort while it could abort");
+    assert!(!refused(cx));
 }
 
-/// Esc in the composer (when there is nothing to dismiss), ⌘. and the
-/// Interrupt button interrupt the run as pi does: `clear_queue`, then
+/// Esc in the composer (when there is nothing to dismiss; the composer's
+/// `keys`), ⌘. (the button's `shortcut`) and the Interrupt button
+/// interrupt the run as pi does: `clear_queue`, then
 /// `abort`, and the queued texts go back to the composer before its text,
 /// the cursor at the end. ⌥↑ takes them back without aborting.
 #[gpui_kit::test]
@@ -936,14 +960,10 @@ fn interrupt_puts_the_queue_back_in_the_composer(cx: &mut TestAppContext) {
     redraw(cx, &view);
     cx.simulate_keystrokes("escape");
     redraw(cx, &view);
-    assert_eq!(data(cx, &view)["deck"]["new_session"], Value::Null);
+    assert_eq!(data(cx, &view)["view"]["new_session"], Value::Null);
     assert_eq!(count("clear_queue") + count("abort"), 0);
     // The Filter has focus: Esc there does not interrupt either.
-    cx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.on_focus_filter(&super::FocusFilter, window, cx)
-        })
-    });
+    cx.simulate_keystrokes("cmd-f");
     redraw(cx, &view);
     cx.simulate_keystrokes("escape");
     redraw(cx, &view);
@@ -1038,7 +1058,8 @@ fn a_bad_patch_resubscribes(cx: &mut TestAppContext) {
                 delete: 1,
                 insert: vec![],
             }];
-            v.apply_events(vec![Event::Patch { rev, ops }], window, cx);
+            let header = v.header.clone();
+            v.apply_events(vec![Event::Patch { rev, ops, header }], window, cx);
         })
     });
     settle(cx, &view, "a fresh snapshot", |v, _| {
@@ -1059,7 +1080,7 @@ fn an_ended_event_stream_is_shown(cx: &mut TestAppContext) {
         })
     });
     settle(cx, &view, "the notice", |v, _| {
-        v.data()["deck"]["notice"]["text"]
+        v.data()["view"]["notice"]["text"]
             .as_str()
             .is_some_and(|t| t.contains("engine stopped"))
     });
@@ -1113,11 +1134,7 @@ fn the_composer_keeps_focus(cx: &mut TestAppContext) {
     assert_eq!(input_text(cx, &view, "input"), "hi");
 
     // The Filter keeps focus while the user is in it.
-    cx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.on_focus_filter(&super::FocusFilter, window, cx)
-        })
-    });
+    cx.simulate_keystrokes("cmd-f");
     redraw(cx, &view);
     assert!(focused(cx, &view, "filter-query"));
     assert!(!focused(cx, &view, "input"));
@@ -1134,7 +1151,7 @@ fn the_composer_keeps_focus(cx: &mut TestAppContext) {
     assert!(focused(cx, &view, "new-cwd"));
     cx.simulate_keystrokes("escape");
     redraw(cx, &view);
-    assert_eq!(data(cx, &view)["deck"]["new_session"], Value::Null);
+    assert_eq!(data(cx, &view)["view"]["new_session"], Value::Null);
     assert!(focused(cx, &view, "input"));
     // Cancel (a button or a click outside the sheet) does the same.
     action(
@@ -1343,4 +1360,237 @@ fn text_size_steps_and_is_saved(cx: &mut TestAppContext) {
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert!(saved.get("text_size").is_none(), "{saved}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The window writes only `$.view`: its copy of `$` without `view` is the
+/// engine's, whatever its sheets and notices show.
+#[gpui_kit::test]
+fn the_window_writes_only_view(cx: &mut TestAppContext) {
+    use nursery_core::engine::Method;
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    // A sheet, a notice of the window's own, and the rename sheet.
+    action(
+        cx,
+        &view,
+        json!({"name": "begin_new_session", "host": "local"}),
+        None,
+    );
+    action(
+        cx,
+        &view,
+        json!({"name": "set_view", "value": "{{ $.input.nope }}"}),
+        None,
+    );
+    let d = data(cx, &view);
+    assert_eq!(d["view"]["new_session"]["host"], "local");
+    assert_eq!(d["view"]["notice"]["error"], true);
+    assert_eq!(d["view"]["ui"]["status"], "ok");
+    let engine = view.read_with(cx, |v, _| v.engine.clone().unwrap());
+    settle(cx, &view, "the engine's `$`", |v, _| {
+        let mut mine = v.data().clone();
+        mine.as_object_mut().unwrap().remove("view");
+        let theirs = futures::executor::block_on(engine.call(Method::State)).unwrap();
+        mine == theirs
+    });
+    for k in ["ui", "input"] {
+        assert!(
+            data(cx, &view).get(k).is_none(),
+            "`$.{k}` in the window's copy"
+        );
+    }
+    for k in ["new_session", "rename", "update"] {
+        assert!(data(cx, &view)["deck"].get(k).is_none(), "`$.deck.{k}`");
+    }
+    // The header names the open session, as `$` does.
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.header.session, Some(SessionRef::new("local", "s1")));
+    });
+}
+
+/// ⌘N and ⌘F are the default definition's keys: ⌘N opens the New Session
+/// sheet for the open session's host (`shortcuts`), ⌘F focuses the Filter
+/// (its textarea's `shortcut`), and File > New Session… runs ⌘N.
+#[gpui_kit::test]
+fn definition_keys(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    let def = crate::definition::builtin();
+    assert_eq!(super::new_session_key(&def).as_deref(), Some("cmd-n"));
+    let mut keys = super::definition_keys(&def);
+    keys.sort();
+    assert_eq!(keys, ["alt-up", "cmd-.", "cmd-f", "cmd-n", "escape"]);
+    redraw(cx, &view);
+    cx.simulate_keystrokes("cmd-n");
+    redraw(cx, &view);
+    assert_eq!(data(cx, &view)["view"]["new_session"]["host"], "local");
+    assert!(focused(cx, &view, "new-cwd"));
+    cx.simulate_keystrokes("escape");
+    live_s1(cx, &view, &fake);
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "input"));
+    cx.simulate_keystrokes("cmd-f");
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "filter-query"));
+    // The File menu's item without a key in the definition runs the action.
+    action(cx, &view, json!("cancel_new_session"), None);
+    cx.dispatch_action(super::NewSessionSheet);
+    redraw(cx, &view);
+    assert_eq!(data(cx, &view)["view"]["new_session"]["host"], "local");
+}
+
+/// Every key the window binds itself (and GPUI Kit's text fields) is one a
+/// definition cannot bind (`nursery_core::ui::shortcut::RESERVED`), but for
+/// GPUI Kit's code editor keys, which the window's textareas do not handle
+/// (a key they do not handle goes on to the window's binding). macOS only:
+/// GPUI Kit binds other keys elsewhere (ctrl for cmd), and nursery is a Mac
+/// app.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn window_keys_cannot_be_bound_by_a_definition(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        super::bind_keys(cx);
+    });
+    let keys: Vec<String> = cx.update(|cx| {
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        keymap
+            .bindings()
+            .filter(|b| b.action().name() != "nursery::DefinitionKey")
+            .flat_map(|b| {
+                b.keystrokes()
+                    .iter()
+                    .map(|k| {
+                        let k = k.inner();
+                        let m = &k.modifiers;
+                        let mut parts = Vec::new();
+                        for (on, name) in [
+                            (m.control, "ctrl"),
+                            (m.alt, "alt"),
+                            (m.shift, "shift"),
+                            (m.platform, "cmd"),
+                        ] {
+                            if on {
+                                parts.push(name.to_owned());
+                            }
+                        }
+                        parts.push(k.key.clone());
+                        parts.join("-")
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    });
+    assert!(keys.contains(&"cmd-q".to_owned()), "{keys:?}");
+    let bindable: Vec<&String> = keys
+        .iter()
+        .filter(|k| nursery_core::ui::shortcut::parse(k).is_ok())
+        .filter(|k| !["cmd-.", "cmd-f", "shift-cmd-f"].contains(&k.as_str()))
+        .collect();
+    assert!(bindable.is_empty(), "a definition could bind {bindable:?}");
+    // A textarea's `keys` may also take Esc: the composer's goes before the
+    // window's Dismiss (which it leaves to while anything is open) and GPUI
+    // Kit's field Escape.
+    let bindable: Vec<&String> = keys
+        .iter()
+        .filter(|k| nursery_core::ui::shortcut::parse_focused(k).is_ok())
+        .filter(|k| !["cmd-.", "cmd-f", "shift-cmd-f", "escape"].contains(&k.as_str()))
+        .collect();
+    assert!(
+        bindable.is_empty(),
+        "a textarea's keys could bind {bindable:?}"
+    );
+}
+
+/// A sheet that opens focuses its `focus` textarea with the textarea's
+/// `value` selected: the rename sheet starts from the title, the New
+/// Session sheet empty.
+#[gpui_kit::test]
+fn opening_a_sheet_sets_and_focuses_its_field(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    set_input(cx, &view, "new-cwd", "left over");
+    action(
+        cx,
+        &view,
+        json!({"name": "begin_new_session", "host": "local"}),
+        None,
+    );
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "new-cwd"));
+    assert_eq!(input_text(cx, &view, "new-cwd"), "");
+    action(cx, &view, json!("cancel_new_session"), None);
+    let row = json!({"kind": "session", "host": "local", "id": "s2", "title": "Fix the build"});
+    action(cx, &view, json!("begin_rename"), Some(row));
+    redraw(cx, &view);
+    let d = data(cx, &view);
+    assert_eq!(d["view"]["rename"]["label"], "Fix the build");
+    assert!(focused(cx, &view, "rename-title"));
+    assert_eq!(input_text(cx, &view, "rename-title"), "Fix the build");
+    let selected = view.read_with(cx, |v, cx| {
+        v.inputs["rename-title"].read(cx).selected_range()
+    });
+    assert_eq!(selected, 0.."Fix the build".len(), "typing replaces it");
+    // Typing in the open sheet is not undone by later frames.
+    set_input(cx, &view, "rename-title", "New");
+    redraw(cx, &view);
+    assert_eq!(input_text(cx, &view, "rename-title"), "New");
+}
+
+/// A virtual list's `on_reach_start` runs when its first item is drawn
+/// (the transcript's `load_earlier`): through the definition and the
+/// header, not the engine's `earlier` row; not again before the engine
+/// answers; nothing while the header says there is nothing to load.
+#[gpui_kit::test]
+fn reaching_the_start_runs_the_lists_action(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    settle(cx, &view, "an item", |v, _| {
+        v.list_item_count("transcript") > 0
+    });
+    // Nothing earlier: nothing runs.
+    redraw(cx, &view);
+    view.read_with(cx, |v, _| {
+        assert!(!v.lists["transcript"].reach_pending);
+        assert_eq!(v.data()["view"]["notice"], Value::Null);
+    });
+    // The header says there is (for a session this window does not show as
+    // open, so `load_earlier` fails and says so): drawing the first item
+    // runs it, once.
+    view.update(cx, |v, cx| {
+        v.header.can_load_earlier = true;
+        v.header.session = None;
+        cx.notify();
+    });
+    redraw(cx, &view);
+    let notice = data(cx, &view)["view"]["notice"]["text"].clone();
+    assert_eq!(notice, "load_earlier: no session is open");
+    // With the open session: sent to the engine, and not again until it
+    // answered.
+    view.update(cx, |v, cx| {
+        v.header.session = Some(SessionRef::new("local", "s1"));
+        cx.notify();
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.reach_start("transcript", window, cx);
+            assert!(v.lists["transcript"].reach_pending);
+            v.reach_start("transcript", window, cx);
+        })
+    });
+    settle(cx, &view, "the answer", |v, _| {
+        !v.lists["transcript"].reach_pending
+    });
+    // A list without the action runs nothing.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.reach_start("sessions", window, cx);
+            assert!(!v.lists["sessions"].reach_pending);
+        })
+    });
 }

@@ -1413,18 +1413,21 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             let padding = p.padding.unwrap_or(0.);
             let list_id: SharedString = node.id.clone().into();
             let bar = gpui_kit::component::scroll::Scrollbar::vertical(&state);
-            let l = list(state, move |ix, _window, cx| {
+            let reach_start = p.on_reach_start.is_some();
+            let l = list(state, move |ix, window, cx| {
                 let Some(item) = items.get(ix) else {
                     return div().into_any_element();
                 };
-                // The `earlier` row asks for the output before it once it
-                // scrolls into view.
-                if item.get("kind").and_then(Value::as_str) == Some("earlier")
-                    && item.get("loading") != Some(&Value::Bool(true))
+                // The first item is drawn: the list reached its start.
+                if ix == 0
+                    && reach_start
                     && let Some(view) = item_env.view.clone()
                 {
+                    let (handle, list) = (window.window_handle(), list_id.clone());
                     cx.defer(move |cx| {
-                        let _ = view.update(cx, |v, cx| v.load_earlier(cx));
+                        let _ = handle.update(cx, |_, window, cx| {
+                            view.update(cx, |v, cx| v.reach_start(&list, window, cx))
+                        });
                     });
                 }
                 let mut env = item_env.clone();

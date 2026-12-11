@@ -422,6 +422,12 @@ pub struct VirtualListProps {
     pub padding: Option<Px>,
     #[serde(default = "yes")]
     pub grow: bool,
+    /// Action run when the list's first item is drawn (scrolled into
+    /// view), e.g. `load_earlier` on the transcript. It runs again while
+    /// the first item is in view, but never while the engine has not
+    /// answered the one before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_reach_start: Option<ActionProp>,
 }
 
 fn yes() -> bool {
@@ -475,6 +481,18 @@ pub struct TextareaProps {
     /// `$.input.<id>`), e.g. `set_filter`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<ActionProp>,
+    /// A key that focuses the textarea while it is shown and enabled
+    /// (e.g. `cmd-f`; see `shortcuts` for the syntax).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
+    /// Keys that run actions while this textarea has focus and is enabled,
+    /// and no menu, image preview or sheet is open (e.g. the composer's
+    /// `escape` → `abort`, `alt-up` → `dequeue`). Besides the keys
+    /// `shortcuts` takes, these can be `escape` and `alt` with a named key
+    /// (`alt-up`). The action's textarea is this one (e.g. where `abort`
+    /// puts the queued messages back).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<Shortcut>,
 }
 
 /// macOS button kinds.
@@ -512,6 +530,10 @@ pub struct ButtonProps {
     /// Shown only while the pointer is over the enclosing pressable.
     #[serde(default)]
     pub hover_only: bool,
+    /// A key that presses the button while it is shown and enabled (e.g.
+    /// `cmd-.`; see `shortcuts` for the syntax). Not inside templates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
 }
 
 /// One entry of a `menu_button` menu.
@@ -573,6 +595,12 @@ pub struct SheetProps {
     /// Action run on Escape or a click outside the sheet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismiss: Option<ActionProp>,
+    /// Id of the textarea of the sheet that gets keyboard focus when the
+    /// sheet is shown: its text is set to its `value` (empty without one)
+    /// and selected, so typing replaces it. Default: the sheet's first
+    /// textarea.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<Px>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -621,6 +649,29 @@ pub struct ImagesProps {
     /// are scaled down to fit, never up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_height: Option<Px>,
+}
+
+/// A key of the window bound to an action (a definition's `shortcuts`),
+/// for actions no button shows; a button or textarea takes its own
+/// `shortcut` instead.
+///
+/// A key is written as GPUI writes keystrokes: modifiers (`cmd`, `ctrl`,
+/// `alt`, `shift`), then the key, joined by `-`: `cmd-n`, `cmd-shift-k`,
+/// `cmd-.`, `ctrl-enter`, `f5`. It needs `cmd` or `ctrl` unless it is an
+/// F key, so typing is never taken. Keys the window keeps for itself (text
+/// editing, text size, Esc, the context menu, ⌘Q) cannot be bound, and a
+/// key is bound once per definition (`nursery ui check` reports both).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Shortcut {
+    /// The key, e.g. `cmd-n`.
+    pub key: String,
+    /// The action it runs (bindings see `$`, no `item`).
+    pub action: ActionProp,
+    /// Condition (`path` or `!path`); the key does nothing unless it
+    /// holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
 }
 
 /// When a template applies to a transcript item.

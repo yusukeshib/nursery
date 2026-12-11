@@ -18,6 +18,7 @@ use super::action::{self, ActionProp, ActionSpec, ArgKind};
 use super::data::{self, Miss, MissReason, Shape};
 use super::model::*;
 use super::path::{self, Path, Root, Segment};
+use super::shortcut;
 use super::{DATA_ROOTS, DataUses, Definition, Node, NodeKind, PRIMITIVES, Template};
 
 /// Primitives that take `children`.
@@ -86,6 +87,9 @@ struct Checker {
     uses: DataUses,
     /// Checking the action of a menu's `tag` entry (which sets `value`).
     in_tag_entry: bool,
+    /// The keys bound so far (canonical form, pointer), to find a key
+    /// bound twice.
+    shortcuts: Vec<(String, String)>,
 }
 
 /// Where a node tree lives: the main layout (no `item`) or a template (or
@@ -582,6 +586,80 @@ impl Checker {
         }
     }
 
+    /// A key bound at `ptr` (a node's `shortcut` or a `shortcuts` entry's
+    /// `key`): valid, outside templates, and not bound before.
+    fn shortcut(&mut self, ptr: &str, key: &str, ctx: Ctx<'_>) {
+        if ctx.in_template() {
+            return self.error(
+                ptr,
+                "a shortcut cannot be used inside a template (it would press every item's)",
+                Some("`shortcut` on a node of `layout`, or `shortcuts`".into()),
+            );
+        }
+        match shortcut::parse(key) {
+            Err(e) => self.error(
+                ptr,
+                e,
+                Some(
+                    "modifiers (cmd, ctrl, alt, shift) and a key joined by `-`, e.g. `cmd-k`"
+                        .into(),
+                ),
+            ),
+            Ok(canonical) => {
+                if let Some((_, first)) = self.shortcuts.iter().find(|(k, _)| *k == canonical) {
+                    let first = first.clone();
+                    self.error(
+                        ptr,
+                        format!("`{key}` is bound twice (first at {first})"),
+                        Some("a key bound once".into()),
+                    );
+                } else {
+                    self.shortcuts.push((canonical, ptr.to_owned()));
+                }
+            }
+        }
+    }
+
+    /// A textarea's `keys` at `ptr`: valid keys, each once, known actions
+    /// (an entry with an unknown action is dropped, with a warning).
+    fn textarea_keys(&mut self, ptr: &str, keys: &mut Vec<Shortcut>, ctx: Ctx<'_>) {
+        let mut seen: Vec<(String, String)> = Vec::new();
+        let mut known = Vec::new();
+        for (i, k) in keys.iter().enumerate() {
+            let p = format!("{ptr}/keys/{i}");
+            match shortcut::parse_focused(&k.key) {
+                Err(e) => self.error(
+                    &format!("{p}/key"),
+                    e,
+                    Some(
+                        "modifiers (cmd, ctrl, alt, shift) and a key joined by `-`, or `escape`"
+                            .into(),
+                    ),
+                ),
+                Ok(c) => match seen.iter().find(|(s, _)| *s == c) {
+                    Some((_, first)) => {
+                        let first = first.clone();
+                        self.error(
+                            &format!("{p}/key"),
+                            format!(
+                                "`{}` is bound twice in this textarea (first at {first})",
+                                k.key
+                            ),
+                            Some("a key bound once".into()),
+                        );
+                    }
+                    None => seen.push((c, format!("{p}/key"))),
+                },
+            }
+            if let Some(w) = &k.when {
+                self.condition(&format!("{p}/when"), w, ctx);
+            }
+            known.push(self.action(&format!("{p}/action"), &k.action, ctx));
+        }
+        let mut known = known.into_iter();
+        keys.retain(|_| known.next().unwrap_or(false));
+    }
+
     fn props<T: serde::de::DeserializeOwned + JsonSchema>(
         &mut self,
         ptr: &str,
@@ -740,6 +818,19 @@ impl Checker {
                 if ctx.in_template() {
                     self.error(p, "sheet cannot be used inside a template", None);
                 }
+                if let Some(f) = &t.focus {
+                    let mut textareas = Vec::new();
+                    for c in &children {
+                        textareas_in(c, &mut textareas);
+                    }
+                    if !textareas.contains(f) {
+                        self.error(
+                            &format!("{p}/focus"),
+                            format!("no textarea with id `{f}` in this sheet"),
+                            Some(format!("one of: {}", textareas.join(", "))),
+                        );
+                    }
+                }
                 match &t.dismiss {
                     Some(a) if !self.action(&format!("{p}/dismiss"), a, ctx) => {
                         NodeKind::Unsupported {
@@ -823,7 +914,15 @@ impl Checker {
                     self.error(p, "virtual_list cannot be used inside a template", None);
                 }
                 self.path(&format!("{p}/items"), &t.items, ctx, false);
-                NodeKind::VirtualList(t)
+                match &t.on_reach_start {
+                    Some(a) if !self.action(&format!("{p}/on_reach_start"), a, ctx) => {
+                        NodeKind::Unsupported {
+                            type_name: ty.clone(),
+                            reason: format!("unknown action `{}`", a.name().unwrap_or_default()),
+                        }
+                    }
+                    _ => NodeKind::VirtualList(t),
+                }
             }
             "raw_json" => {
                 let t: RawJsonProps = self.props(p, &ty, &props)?;
@@ -864,7 +963,8 @@ impl Checker {
                 NodeKind::Collapsible(t)
             }
             "textarea" => {
-                let t: TextareaProps = self.props(p, &ty, &props)?;
+                let mut t: TextareaProps = self.props(p, &ty, &props)?;
+                self.textarea_keys(p, &mut t.keys, ctx);
                 if let Some(ph) = &t.placeholder {
                     self.static_text(&format!("{p}/placeholder"), ph);
                 }
@@ -873,6 +973,9 @@ impl Checker {
                 }
                 if let Some(v) = &t.value {
                     self.template_string(&format!("{p}/value"), v, ctx);
+                }
+                if let Some(k) = &t.shortcut {
+                    self.shortcut(&format!("{p}/shortcut"), k, ctx);
                 }
                 let unknown = [("submit", &t.submit), ("change", &t.change)]
                     .into_iter()
@@ -957,6 +1060,9 @@ impl Checker {
                 if let Some(d) = &t.disabled {
                     self.condition(&format!("{p}/disabled"), d, ctx);
                 }
+                if let Some(k) = &t.shortcut {
+                    self.shortcut(&format!("{p}/shortcut"), k, ctx);
+                }
                 if self.action(&format!("{p}/action"), &t.action, ctx) {
                     NodeKind::Button(t)
                 } else {
@@ -1004,6 +1110,7 @@ pub fn check(text: &str) -> Checked {
         issues: Vec::new(),
         uses: DataUses::NONE,
         in_tag_entry: false,
+        shortcuts: Vec::new(),
     };
     let root: Value = match serde_json::from_str(text) {
         Ok(v) => v,
@@ -1035,11 +1142,11 @@ pub fn check(text: &str) -> Checked {
         };
     };
     for k in obj.keys() {
-        if !["$schema", "version", "layout", "templates"].contains(&k.as_str()) {
+        if !["$schema", "version", "layout", "templates", "shortcuts"].contains(&k.as_str()) {
             c.error(
                 &format!("/{}", escape(k)),
                 format!("unknown top-level key `{k}`"),
-                Some("$schema, version, layout, templates".into()),
+                Some("$schema, version, layout, templates, shortcuts".into()),
             );
         }
     }
@@ -1055,6 +1162,7 @@ pub fn check(text: &str) -> Checked {
             None
         }
     };
+    let shortcuts = top_level_shortcuts(&mut c, obj.get("shortcuts"));
     let mut templates = Vec::new();
     match obj.get("templates") {
         None => {}
@@ -1161,6 +1269,14 @@ pub fn check(text: &str) -> Checked {
         for t in &templates {
             check_inputs(&mut c, &t.layout, &inputs);
         }
+        for (i, s) in shortcuts.iter().enumerate() {
+            check_action_inputs(
+                &mut c,
+                &format!("/shortcuts/{i}/action"),
+                &s.action,
+                &inputs,
+            );
+        }
     }
     let has_errors = c.issues.iter().any(|i| i.severity == Severity::Error);
     c.uses.untemplated(&templates);
@@ -1170,11 +1286,61 @@ pub fn check(text: &str) -> Checked {
             (false, Some(layout)) => Some(Definition {
                 layout,
                 templates,
+                shortcuts,
                 uses,
             }),
             _ => None,
         },
         issues: c.issues,
+    }
+}
+
+/// The definition's `shortcuts`: each a valid key with a known action. An
+/// entry with an unknown action is left out (a warning, as for nodes).
+fn top_level_shortcuts(c: &mut Checker, v: Option<&Value>) -> Vec<Shortcut> {
+    let Some(v) = v else {
+        return Vec::new();
+    };
+    let Some(entries) = v.as_array() else {
+        c.error(
+            "/shortcuts",
+            "shortcuts must be an array",
+            Some("[{\"key\": \"cmd-n\", \"action\": ...}]".into()),
+        );
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        let p = format!("/shortcuts/{i}");
+        let s: Shortcut = match serde_json::from_value(e.clone()) {
+            Ok(s) => s,
+            Err(err) => {
+                c.error(
+                    &p,
+                    format!("invalid shortcut: {err}"),
+                    Some(format!("{{{}}}", prop_names::<Shortcut>().join(", "))),
+                );
+                continue;
+            }
+        };
+        c.shortcut(&format!("{p}/key"), &s.key, Ctx::Layout);
+        if let Some(w) = &s.when {
+            c.condition(&format!("{p}/when"), w, Ctx::Layout);
+        }
+        if c.action(&format!("{p}/action"), &s.action, Ctx::Layout) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Ids of the textareas in `n`, in layout order.
+fn textareas_in(n: &Node, out: &mut Vec<String>) {
+    if let NodeKind::Textarea(_) = n.kind {
+        out.push(n.id.clone());
+    }
+    for c in &n.children {
+        textareas_in(c, out);
     }
 }
 
@@ -1270,6 +1436,9 @@ fn check_inputs(c: &mut Checker, n: &Node, inputs: &Inputs) {
             if let Some(a) = &t.submit {
                 check_action_inputs(c, &format!("{ptr}/submit"), a, inputs);
             }
+            for (i, k) in t.keys.iter().enumerate() {
+                check_action_inputs(c, &format!("{ptr}/keys/{i}/action"), &k.action, inputs);
+            }
             if let Some(a) = &t.change {
                 check_action_inputs(c, &format!("{ptr}/change"), a, inputs);
             }
@@ -1277,6 +1446,11 @@ fn check_inputs(c: &mut Checker, n: &Node, inputs: &Inputs) {
         NodeKind::Select(s) => {
             if let Some(a) = &s.change {
                 check_action_inputs(c, &format!("{ptr}/change"), a, inputs);
+            }
+        }
+        NodeKind::VirtualList(l) => {
+            if let Some(a) = &l.on_reach_start {
+                check_action_inputs(c, &format!("{ptr}/on_reach_start"), a, inputs);
             }
         }
         NodeKind::Row(p) | NodeKind::Column(p) | NodeKind::Scroll(p) => {
@@ -1842,8 +2016,8 @@ mod tests {
                     {"label": "Running Only", "checked": "$.filter.running_only", "action": {"name": "toggle_filter", "field": "running_only"}}
                 ]}
             ]},
-            {"id": "sheet", "type": "sheet", "visible": "$.deck.new_session", "dismiss": "cancel_new_session", "children": [
-                {"id": "cwd", "type": "textarea", "submit": {"name": "new_session", "host": "{{ $.deck.new_session.host }}", "cwd": "{{ $.input.cwd }}"}}
+            {"id": "sheet", "type": "sheet", "visible": "$.view.new_session", "dismiss": "cancel_new_session", "children": [
+                {"id": "cwd", "type": "textarea", "submit": {"name": "new_session", "host": "{{ $.view.new_session.host }}", "cwd": "{{ $.input.cwd }}"}}
             ]}
         ]}}"#;
         let c = check(ok);
@@ -1872,12 +2046,12 @@ mod tests {
     #[test]
     fn toast_is_a_layout_container_with_a_dismiss_action() {
         let ok = r#"{"version": 1, "layout": {"id": "root", "type": "row", "children": [
-            {"id": "t", "type": "toast", "visible": "$.deck.update.toast", "dismiss": "dismiss_update",
+            {"id": "t", "type": "toast", "visible": "$.view.update.toast", "dismiss": "dismiss_update",
              "gap": 8, "max_width": 480, "children": [
-                {"id": "t-icon", "type": "icon", "symbol": "check_circle", "visible": "$.deck.update.ready"},
-                {"id": "t-busy", "type": "icon", "symbol": "download_circle", "visible": "$.deck.update.installing"},
-                {"id": "t-text", "type": "text", "text": "nursery {{ $.deck.update.version }} is ready", "style": "title"},
-                {"id": "t-err", "type": "text", "text": "{{ $.deck.update.error }}", "visible": "$.deck.update.failed"},
+                {"id": "t-icon", "type": "icon", "symbol": "check_circle", "visible": "$.view.update.ready"},
+                {"id": "t-busy", "type": "icon", "symbol": "download_circle", "visible": "$.view.update.installing"},
+                {"id": "t-text", "type": "text", "text": "nursery {{ $.view.update.version }} is ready", "style": "title"},
+                {"id": "t-err", "type": "text", "text": "{{ $.view.update.error }}", "visible": "$.view.update.failed"},
                 {"id": "t-go", "type": "button", "label": "Restart to Update", "variant": "default", "action": "apply_update"}
             ]},
             {"id": "plain", "type": "toast", "children": [{"id": "p", "type": "text", "text": "hi"}]}
@@ -1901,7 +2075,7 @@ mod tests {
         let bad = r#"{"version": 1, "layout": {"id": "root", "type": "row", "children": [
             {"id": "a", "type": "toast", "position": "bottom"},
             {"id": "b", "type": "toast", "max_width": 0},
-            {"id": "c", "type": "toast", "visible": "$.deck.update.toastt"},
+            {"id": "c", "type": "toast", "visible": "$.view.update.toastt"},
             {"id": "in", "type": "textarea"},
             {"id": "d", "type": "toast", "dismiss": {"name": "set_filter", "field": "query", "value": "{{ $.input.nope }}"}}
         ]}, "templates": [{"name": "t", "match": {"kind": "user"}, "layout":
@@ -2016,5 +2190,204 @@ mod tests {
         let c = check("{ not json");
         assert!(!c.ok());
         assert_eq!(c.issues[0].pointer, "");
+    }
+
+    /// Keys are bound by `shortcut` on buttons and textareas and by
+    /// `shortcuts`: valid keys, outside templates, each bound once, none of
+    /// the window's own.
+    #[test]
+    fn shortcuts_are_valid_keys_bound_once() {
+        let ok = r#"{"version": 1,
+          "shortcuts": [{"key": "cmd-n", "action": "begin_new_session", "when": "!$.view.new_session"}],
+          "layout": {"id": "root", "type": "column", "children": [
+            {"id": "q", "type": "textarea", "variant": "search", "shortcut": "cmd-f"},
+            {"id": "stop", "type": "button", "label": "Stop", "action": "abort", "shortcut": "cmd-."}
+          ]}}"#;
+        let c = check(ok);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+        let def = c.definition.unwrap();
+        assert_eq!(def.shortcuts.len(), 1);
+        assert_eq!(def.shortcuts[0].key, "cmd-n");
+        assert_eq!(
+            def.shortcuts[0].when.as_deref(),
+            Some("!$.view.new_session")
+        );
+
+        let bad = r#"{"version": 1,
+          "shortcuts": [
+            {"key": "cmd-shift-k", "action": "abort"},
+            {"key": "shift-cmd-k", "action": "reset_filter"},
+            {"key": "k", "action": "abort"},
+            {"key": "cmd-c", "action": "abort"},
+            {"key": "cmd-j", "action": "abort", "when": "$.session.nope"},
+            {"key": "cmd-l"},
+            {"key": "cmd-y", "action": "fly"}
+          ],
+          "layout": {"id": "root", "type": "column", "children": [
+            {"id": "q", "type": "textarea", "shortcut": "cmd-k"},
+            {"id": "q2", "type": "textarea", "shortcut": "cmd-K"},
+            {"id": "b", "type": "button", "label": "x", "action": "abort", "shortcut": "cmd-k"},
+            {"id": "t", "type": "text", "text": "x", "shortcut": "cmd-t"}
+          ]},
+          "templates": [{"name": "s", "match": {"kind": "session"}, "layout":
+            {"id": "r", "type": "button", "label": "x", "action": "open_session", "shortcut": "cmd-o"}}]
+        }"#;
+        let c = check(bad);
+        assert!(!c.ok());
+        let p = pointers(bad);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        for want in [
+            "/layout/children/1/shortcut",
+            "/layout/children/2/shortcut",
+            "/layout/children/3/shortcut",
+            "/shortcuts/1/key",
+            "/shortcuts/2/key",
+            "/shortcuts/3/key",
+            "/shortcuts/5",
+            "/templates/0/layout/shortcut",
+        ] {
+            assert!(p.contains(&e(want)), "{want} missing in {p:#?}");
+        }
+        for want in ["/shortcuts/4/when", "/shortcuts/6/action"] {
+            assert!(
+                p.contains(&(Severity::Warning, want.to_owned())),
+                "{want} missing in {p:#?}"
+            );
+        }
+        let message = |ptr: &str| {
+            c.issues
+                .iter()
+                .find(|i| i.pointer == ptr)
+                .map(|i| i.message.clone())
+                .unwrap()
+        };
+        assert!(
+            message("/layout/children/2/shortcut").contains("first at /layout/children/0/shortcut")
+        );
+        assert!(message("/shortcuts/1/key").contains("bound twice"));
+        assert!(message("/shortcuts/3/key").contains("keeps for itself"));
+        assert!(message("/shortcuts/2/key").contains("add `cmd` or `ctrl`"));
+        // Not an array.
+        let p =
+            pointers(r#"{"version": 1, "shortcuts": {}, "layout": {"id": "r", "type": "column"}}"#);
+        assert!(p.contains(&e("/shortcuts")), "{p:?}");
+    }
+
+    /// A textarea's `keys` run while it has focus: Esc and alt with a
+    /// named key too, each once per textarea, actions checked.
+    #[test]
+    fn a_textareas_keys() {
+        let ok = r#"{"version": 1, "shortcuts": [{"key": "cmd-k", "action": "reset_filter"}],
+          "layout": {"id": "root", "type": "column", "children": [
+            {"id": "in", "type": "textarea", "keys": [
+                {"key": "escape", "action": "abort", "when": "$.session.can_abort"},
+                {"key": "alt-up", "action": "dequeue"},
+                {"key": "cmd-k", "action": {"name": "send_prompt", "input": "in"}}
+            ]}
+          ]}}"#;
+        let c = check(ok);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+        let def = c.definition.unwrap();
+        let NodeKind::Textarea(t) = &def.layout.children[0].kind else {
+            panic!()
+        };
+        assert_eq!(t.keys.len(), 3);
+
+        let bad = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "in", "type": "textarea", "keys": [
+                {"key": "up", "action": "abort"},
+                {"key": "alt-up", "action": "dequeue"},
+                {"key": "alt-up", "action": "abort"},
+                {"key": "alt-left", "action": "abort"},
+                {"key": "cmd-j", "action": "fly"},
+                {"key": "cmd-l", "action": {"name": "send_prompt", "input": "nope"}}
+            ]}
+        ]}}"#;
+        let p = pointers(bad);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        for want in [
+            "/layout/children/0/keys/0/key",
+            "/layout/children/0/keys/2/key",
+            "/layout/children/0/keys/3/key",
+        ] {
+            assert!(p.contains(&e(want)), "{want} missing in {p:#?}");
+        }
+        assert!(p.contains(&(
+            Severity::Warning,
+            "/layout/children/0/keys/4/action".to_owned()
+        )));
+        // The input it names is checked.
+        assert!(
+            p.iter()
+                .any(|(s, ptr)| *s == Severity::Error && ptr.ends_with("/action/input")),
+            "{p:#?}"
+        );
+    }
+
+    /// A virtual list's `on_reach_start` is checked as any action; a
+    /// sheet's `focus` names one of its textareas.
+    #[test]
+    fn reach_start_and_sheet_focus() {
+        let ok = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "l", "type": "virtual_list", "items": "$.current.items", "on_reach_start": "load_earlier"},
+            {"id": "s", "type": "sheet", "visible": "$.view.rename", "focus": "b", "children": [
+                {"id": "a", "type": "textarea"},
+                {"id": "row", "type": "row", "children": [{"id": "b", "type": "textarea", "value": "{{ $.view.rename.title }}"}]}
+            ]}
+        ]}}"#;
+        let c = check(ok);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+        let def = c.definition.unwrap();
+        let NodeKind::VirtualList(l) = &def.layout.children[0].kind else {
+            panic!()
+        };
+        assert_eq!(
+            l.on_reach_start.as_ref().and_then(ActionProp::name),
+            Some("load_earlier")
+        );
+
+        let bad = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "l", "type": "virtual_list", "items": "$.current.items", "on_reach_start": {"name": "set_view", "value": "movie"}},
+            {"id": "l2", "type": "virtual_list", "items": "$.log.lines", "on_reach_start": "load_later"},
+            {"id": "t", "type": "textarea"},
+            {"id": "s", "type": "sheet", "focus": "t", "children": [{"id": "a", "type": "textarea"}]}
+        ]}}"#;
+        let p = pointers(bad);
+        for want in [
+            (Severity::Error, "/layout/children/0/on_reach_start/value"),
+            (Severity::Warning, "/layout/children/1/on_reach_start"),
+            (Severity::Error, "/layout/children/3/focus"),
+        ] {
+            assert!(
+                p.contains(&(want.0, want.1.to_owned())),
+                "{want:?} missing in {p:#?}"
+            );
+        }
+    }
+
+    /// The window's keys are under `$.view`: the old places of its sheets
+    /// and status do not resolve.
+    #[test]
+    fn window_keys_are_under_view() {
+        let def = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "a", "type": "text", "text": "{{ $.view.new_session.label }} {{ $.view.rename.label }} {{ $.view.update.version }} {{ $.view.notice.text }} {{ $.view.ui.status }}"},
+            {"id": "b", "type": "text", "text": "{{ $.deck.new_session.label }}"},
+            {"id": "c", "type": "text", "text": "{{ $.ui.status }}"}
+        ]}}"#;
+        let p = pointers(def);
+        assert!(
+            !p.iter().any(|(_, ptr)| ptr == "/layout/children/0/text"),
+            "{p:?}"
+        );
+        // A key `$.deck` lacks: a warning; `$.ui`, a root `$` lacks: an
+        // error.
+        assert!(
+            p.contains(&(Severity::Warning, "/layout/children/1/text".to_owned())),
+            "{p:?}"
+        );
+        assert!(
+            p.contains(&(Severity::Error, "/layout/children/2/text".to_owned())),
+            "{p:?}"
+        );
     }
 }

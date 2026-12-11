@@ -31,8 +31,6 @@ use deck::DeckView;
 use definition::DefinitionStore;
 use nursery_core::engine::{self, Connection, Engine, StateFile};
 
-actions!(nursery, [Quit]);
-
 #[derive(Parser)]
 #[command(
     name = "nursery",
@@ -259,31 +257,13 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
         }
     });
     app.run(move |cx| {
+        let first_definition = store.definition.clone();
         gpui_kit::init(cx);
         deck::bind_keys(cx);
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-        cx.set_menus(vec![
-            Menu {
-                name: "nursery".into(),
-                items: vec![MenuItem::action("Quit nursery", Quit)],
-                disabled: false,
-            },
-            Menu {
-                name: "File".into(),
-                items: vec![MenuItem::action("New Session…", deck::NewSessionSheet)],
-                disabled: false,
-            },
-            Menu {
-                name: "View".into(),
-                items: vec![
-                    MenuItem::action("Make Text Bigger", deck::MakeTextBigger),
-                    MenuItem::action("Make Text Smaller", deck::MakeTextSmaller),
-                    MenuItem::action("Make Text Normal Size", deck::MakeTextNormalSize),
-                ],
-                disabled: false,
-            },
-        ]);
+        cx.on_action(|_: &deck::Quit, cx| cx.quit());
+        // The menus (with the definition's New Session key) are set by the
+        // window from its definition.
+        deck::set_menus(&first_definition, cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let cli = CliTransport::new();
         // Attach processes do not end with the app on their own.
@@ -295,7 +275,7 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
         .detach();
         let transport = SharedTransport::new(cli);
 
-        let first = store.definition.clone();
+        let first = first_definition;
         let first_errors = store.errors.clone();
         let window_path = window_state::path();
         let saved = window_state::load(&window_path, cx);

@@ -121,18 +121,25 @@ impl Engine {
         let ops = self.changes();
         // Every engine test checks the patch against the full rebuild and
         // diff it replaces.
+        // And the header against the `$` it comes with.
         #[cfg(test)]
         {
             let full = self.data();
             assert_eq!(self.publishing.published, full, "published data model");
             assert_eq!(ops, patch::diff(&before, &full), "patch");
+            assert_eq!(self.header(), header_of(&full), "session header");
         }
         if ops.is_empty() {
             return;
         }
+        let header = self.header();
         let p = &mut self.publishing;
         p.rev += 1;
-        let event = Event::Patch { rev: p.rev, ops };
+        let event = Event::Patch {
+            rev: p.rev,
+            ops,
+            header,
+        };
         p.subscribers
             .retain(|s| s.unbounded_send(event.clone()).is_ok());
     }
@@ -142,6 +149,7 @@ impl Engine {
         let snapshot = Event::Snapshot {
             rev: self.publishing.rev,
             data: self.publishing.published.clone(),
+            header: self.header(),
         };
         if tx.unbounded_send(snapshot).is_ok() {
             self.publishing.subscribers.push(tx);
@@ -274,6 +282,32 @@ impl Engine {
             });
             old.remove(&key);
         }
+    }
+}
+
+/// The header `$` shows (what [`Engine::header`] must equal).
+#[cfg(test)]
+fn header_of(data: &Value) -> super::SessionHeader {
+    let s = &data["session"];
+    let first = &data["current"]["items"][0];
+    let notice = &data["deck"]["notice"];
+    super::SessionHeader {
+        session: (s["open"] == true).then(|| {
+            SessionRef::new(
+                s["host"].as_str().unwrap_or_default(),
+                s["id"].as_str().unwrap_or_default(),
+            )
+        }),
+        title: s["title"].as_str().map(str::to_owned),
+        prepended: data["current"]["prepended"].as_i64().unwrap_or_default(),
+        can_load_earlier: first["kind"] == "earlier" && first["loading"] == false,
+        notice: (!notice.is_null()).then(|| {
+            let level = serde_json::from_value(notice["level"].clone()).expect("a notice level");
+            (
+                level,
+                notice["text"].as_str().unwrap_or_default().to_owned(),
+            )
+        }),
     }
 }
 
