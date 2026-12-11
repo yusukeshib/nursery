@@ -19,11 +19,15 @@ nursery schema                      # JSON Schema with the data model
 nursery ui default > ui.json        # the built-in definition
 nursery ui check ui.json --json     # {ok, errors[], warnings[]} with JSON pointers; exit 1 on errors
 nursery ui render ui.json --fixture records.jsonl [--sessions list.json] --out shot.png
+nursery ui render ui.json --live [--session ts://host/ID] --out shot.png
 ```
 
-`ui render` replays recorded session output through the reducer and renders
-offscreen, without a window. Recorded sessions and session lists for it are
-in `crates/nursery-core/tests/fixtures/`.
+`ui render` renders offscreen, without a window. With `--fixture` it replays
+recorded session output through the reducer (recorded sessions and session
+lists are in `crates/nursery-core/tests/fixtures/`). With `--live` it reads
+the real babysit hosts with the app's saved filter, opens `--session`
+(read-only unless it is a deck session) and renders once the data has
+loaded: what the app would show now.
 
 ## Format
 

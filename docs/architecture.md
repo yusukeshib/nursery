@@ -15,9 +15,12 @@
 
 babysit owns session state: every host's babysit serves its own sessions
 (list and changes, output, actions), and nursery connects to each host and
-draws. Agents observe and control sessions with the babysit CLI directly, so
-nursery has no control socket of its own; what is nursery-specific (the
-transcript reducer and the UI) is checkable with `ui check` and `ui render`.
+draws: nursery is babysit's UI. Agents observe and control sessions with the
+babysit CLI directly, so nursery has no control socket or headless mode. What
+is nursery's own (how sessions become transcripts and how they look) agents
+check with `ui check` and `ui render`, which renders recorded data or, with
+`--live`, what the app would show now on the real hosts (see
+[ui-definition.md](ui-definition.md)).
 
 - **`crates/nursery-core`**: everything that is not drawing.
   - `transport`: the `Transport` trait and its babysit CLI implementation.

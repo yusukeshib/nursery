@@ -61,6 +61,13 @@ pub use protocol::{Action, Event, Method, Op, Request, Response};
 const SCREEN_INTERVAL: Duration = Duration::from_secs(1);
 /// Changes are published at most this often (about 30 per second).
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(33);
+/// How long opening a session waits for its row in the session list.
+/// (Short in tests, where every host has reported at once.)
+const PENDING_OPEN_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(15)
+};
 /// While a read-only backlog is replayed: how often its progress is shown.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -689,10 +696,17 @@ impl Engine {
             Err(e) => self.list_error = Some(format!("session list failed: {e:#}")),
         }
         self.list_loaded = true;
+        // Hosts report separately: wait for the session's own row.
         if let Some(s) = self.pending_open.take() {
             self.open_session(s);
         }
         self.mark();
+    }
+
+    fn is_listed(&self, session: &SessionRef) -> bool {
+        self.sessions
+            .iter()
+            .any(|s| s.host == session.host && s.id == session.id)
     }
 
     fn set_hosts(&mut self, result: anyhow::Result<Vec<String>>) {
@@ -750,10 +764,29 @@ impl Engine {
     /// Opens `session` with the kind of its list row (see [`Self::kind_of`]),
     /// once the first list has arrived.
     fn open_session(&mut self, session: SessionRef) {
-        if !self.list_loaded && self.transport.is_some() {
-            self.pending_open = Some(session);
+        // Its kind comes from its list row. Each host's list arrives on its
+        // own, so a session not listed yet waits for its row, up to
+        // PENDING_OPEN_TIMEOUT (then it opens as what the list says now).
+        if self.transport.is_some() && !self.is_listed(&session) {
+            let first = self.pending_open.as_ref() != Some(&session);
+            self.pending_open = Some(session.clone());
+            if first {
+                self.spawn_task(|weak| async move {
+                    Timer::after(PENDING_OPEN_TIMEOUT).await;
+                    let Some(e) = weak.upgrade() else { return };
+                    let mut e = e.borrow_mut();
+                    if e.pending_open.as_ref() == Some(&session) {
+                        e.pending_open = None;
+                        let kind = e.kind_of(&session);
+                        e.open_session_as(session, kind);
+                        e.mark();
+                    }
+                })
+                .detach();
+            }
             return;
         }
+        self.pending_open = None;
         let kind = self.kind_of(&session);
         self.open_session_as(session, kind);
     }
