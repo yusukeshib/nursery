@@ -51,6 +51,16 @@ refused.
   `images`, `virtual_list`) and controls (`textarea`, `select`, `button`,
   `menu_button`). Every node needs a stable `id`; any node can have
   `visible: "<condition>"`.
+- **Resizable containers**: a `row` or `column` with a fixed `width` can
+  have `"resizable": {"min": 200, "max": 480}`. The user then resizes it
+  by dragging its right edge (a 6 px handle inside the edge with the
+  column-resize cursor; it draws nothing, so the edge looks like its
+  `separator`). The width stays within `min` and `max`; `width` is the
+  default and must lie within them (`ui check` reports an error
+  otherwise, as for `resizable` on a `scroll`, without a `width` or inside
+  a template). The app saves the width by node `id` in
+  `~/.config/nursery/window.json` when a drag ends and applies it at the
+  next start, clamped to the node's limits.
 - **Roles, not values**: appearance is chosen by role names (text `style`,
   `surface`, `tint`, button and textarea variants, `symbol`); see
   [design.md](design.md). There are no colors or font sizes in a definition.

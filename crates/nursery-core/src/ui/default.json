@@ -9,6 +9,7 @@
         "id": "sidebar",
         "type": "column",
         "width": 260,
+        "resizable": { "min": 200, "max": 480 },
         "surface": "sidebar",
         "separator": ["right"],
         "children": [

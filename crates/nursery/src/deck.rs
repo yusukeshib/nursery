@@ -1,9 +1,10 @@
 //! The deck window: a client of the engine. It holds view state only (the
 //! definition, input and select states, list states, expanded blocks,
-//! focus, the new-session sheet, the appearance), keeps a local copy of the
+//! resized containers, focus, the new-session sheet, the appearance), keeps a local copy of the
 //! engine's data model `$` from its events, and sends it resolved actions.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use futures::StreamExt as _;
@@ -15,12 +16,14 @@ use nursery_core::transport::SessionRef;
 use nursery_core::ui::action::{self as ui_action, Action as UiAction};
 use nursery_core::ui::path::{self, Scope};
 use nursery_core::ui::{
-    ActionSpec, Definition, Issue, Node, NodeKind, SelectProps, TextareaProps, TextareaVariant,
+    ActionSpec, Definition, Issue, Node, NodeKind, Resizable, SelectProps, TextareaProps,
+    TextareaVariant,
 };
 use serde_json::{Value, json};
 
 use crate::interpret::{Env, render_node};
 use crate::style::{self, Accent, Palette, UI_FONT};
+use crate::window_state;
 
 actions!(
     nursery,
@@ -99,10 +102,30 @@ pub struct DeckView {
     rename_target: Option<SessionRef>,
     /// The pressable or `hover_group` container under the pointer.
     hovered: Option<SharedString>,
+    /// Widths the user gave `resizable` containers, by node id (clamped to
+    /// each node's limits when rendered).
+    widths: Rc<HashMap<String, f32>>,
+    /// The edge drag in progress.
+    resizing: Option<Resize>,
+    /// `window.json`, where the bounds and `widths` are saved (`None` in
+    /// `ui render` and tests).
+    window_state: Option<PathBuf>,
     accent: Accent,
     focus_handle: FocusHandle,
     _events: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A drag on the right edge of a `resizable` container.
+struct Resize {
+    /// Its node id.
+    id: String,
+    /// Where the pointer went down, in window coordinates.
+    down_x: Pixels,
+    /// Its width then.
+    start: f32,
+    /// The width changed: save it when the drag ends.
+    changed: bool,
 }
 
 struct ListEntry {
@@ -152,6 +175,9 @@ impl DeckView {
             new_session_host: None,
             rename_target: None,
             hovered: None,
+            widths: Rc::new(HashMap::new()),
+            resizing: None,
+            window_state: None,
             accent,
             focus_handle: cx.focus_handle(),
             _events: None,
@@ -458,6 +484,62 @@ impl DeckView {
                 });
             }
         }
+    }
+
+    /// Restores the widths of `resizable` containers and saves them (with
+    /// the window bounds) to `path` from now on.
+    pub fn keep_window_state(&mut self, path: PathBuf, widths: HashMap<String, f32>) {
+        self.widths = Rc::new(widths);
+        self.window_state = Some(path);
+    }
+
+    /// Saves the window bounds and container widths.
+    pub fn save_window_state(&self, window: &Window) {
+        if let Some(path) = &self.window_state {
+            window_state::save(path, window.window_bounds(), &self.widths);
+        }
+    }
+
+    /// The pointer went down at `x` on the right edge of the resizable
+    /// container `id`, which is `width` wide.
+    pub fn press_resize_edge(&mut self, id: String, x: Pixels, width: f32) {
+        self.resizing = Some(Resize {
+            id,
+            down_x: x,
+            start: width,
+            changed: false,
+        });
+    }
+
+    /// The pointer dragging the edge of `id` moved to `x`: its width
+    /// follows, within `limits`.
+    pub fn drag_resize_edge(
+        &mut self,
+        id: &str,
+        x: Pixels,
+        limits: Resizable,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(r) = self.resizing.as_mut().filter(|r| r.id == id) else {
+            return;
+        };
+        let width = limits.clamp(r.start + f32::from(x - r.down_x));
+        if self.widths.get(id) != Some(&width) {
+            r.changed = true;
+            Rc::make_mut(&mut self.widths).insert(id.to_owned(), width);
+            cx.notify();
+        }
+    }
+
+    /// The pointer went up: an edge drag ends and its width is saved.
+    pub fn release_resize_edge(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(r) = self.resizing.take() else {
+            return;
+        };
+        if r.changed {
+            self.save_window_state(window);
+        }
+        cx.notify();
     }
 
     /// Records that the pointer entered or left the container `id`, so its
@@ -1054,6 +1136,7 @@ impl DeckView {
             window_active: true,
             hovered: self.hovered.clone(),
             in_hover: false,
+            widths: self.widths.clone(),
         }
     }
 }
@@ -1233,6 +1316,15 @@ impl Render for DeckView {
             .text_size(px(13.))
             .text_color(p.label)
             .child(render_node(&self.definition.layout, &env, cx))
+            // The resize cursor stays while an edge is dragged, wherever the
+            // pointer is.
+            .children(self.resizing.is_some().then(|| {
+                canvas(
+                    |_, _, _| (),
+                    |_, _, window, _| window.set_window_cursor_style(CursorStyle::ResizeColumn),
+                )
+                .absolute()
+            }))
     }
 }
 

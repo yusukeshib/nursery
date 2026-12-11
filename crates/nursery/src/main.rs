@@ -247,9 +247,11 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
             let first = store.definition.clone();
             let first_errors = store.errors.clone();
             let window_path = window_state::path();
-            let window_bounds = window_state::load(&window_path, cx).unwrap_or_else(|| {
+            let saved = window_state::load(&window_path, cx);
+            let window_bounds = saved.bounds.unwrap_or_else(|| {
                 WindowBounds::Windowed(Bounds::centered(None, size(px(1200.), px(820.)), cx))
             });
+            let saved_widths = saved.widths;
             let opening = gpui_kit::open_window(
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
@@ -275,9 +277,11 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                             Some(session) => v.open_session(session, cx),
                             None => v.restore_session(cx),
                         }
-                        // Remember where the window is for the next start.
-                        cx.observe_window_bounds(window, move |_, window, _| {
-                            window_state::save(&window_path, window.window_bounds());
+                        // Remember where the window is and the widths of
+                        // resizable containers for the next start.
+                        v.keep_window_state(window_path, saved_widths);
+                        cx.observe_window_bounds(window, |v: &mut DeckView, window, _| {
+                            v.save_window_state(window);
                         })
                         .detach();
                         v

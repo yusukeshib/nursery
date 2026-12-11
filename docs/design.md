@@ -42,8 +42,9 @@ Decide details from these.
 
 ## Layout
 
-- **Sidebar**: one collapsible section per host (This Mac, then tailnet
-  hosts). A row is one line: the kind icon and the session title (babysit
+- **Sidebar**: 260 pt wide by default; dragging its right edge resizes it
+  (200 to 480 pt), and the width is remembered across restarts. One
+  collapsible section per host (This Mac, then tailnet hosts). A row is one line: the kind icon and the session title (babysit
   `title`, e.g. a pi-babysit description or the first prompt), else its id.
   Finished sessions are dimmed. A `+` appears when the pointer is over a
   host header and opens the New Session sheet for that host. When the
