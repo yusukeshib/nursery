@@ -6,6 +6,7 @@ extern crate gpui_kit as gpui;
 mod deck;
 mod definition;
 mod interpret;
+mod style;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -24,6 +25,8 @@ use nursery_core::ui;
 
 use deck::{Connection, DeckView};
 use definition::DefinitionStore;
+
+actions!(nursery, [Quit]);
 
 #[derive(Parser)]
 #[command(
@@ -184,6 +187,21 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            deck::bind_keys(cx);
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.set_menus(vec![
+                Menu {
+                    name: "nursery".into(),
+                    items: vec![MenuItem::action("Quit nursery", Quit)],
+                    disabled: false,
+                },
+                Menu {
+                    name: "File".into(),
+                    items: vec![MenuItem::action("New Session…", deck::NewSessionSheet)],
+                    disabled: false,
+                },
+            ]);
             cx.on_window_closed(|cx, _| cx.quit()).detach();
             let cli = CliTransport::new();
             // Attach processes do not end with the app on their own.
@@ -202,8 +220,11 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
                         title: Some("nursery".into()),
-                        ..Default::default()
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(18.), px(18.))),
                     }),
+                    window_background: WindowBackgroundAppearance::Blurred,
+                    window_min_size: Some(size(px(640.), px(400.))),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },

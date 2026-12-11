@@ -46,6 +46,8 @@ pub struct ExtensionState {
     pub widgets: BTreeMap<String, Widget>,
     /// Last `setTitle`.
     pub title: Option<String>,
+    /// Last info `notify` (a transient toast in pi).
+    pub toast: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -604,14 +606,18 @@ impl Transcript {
     fn extension_ui(&mut self, req: &ExtensionUiRequest, raw: &Value) {
         let s = |k: &str| req.str(k);
         match req.method.as_str() {
-            "notify" => {
-                let level = match s("notifyType") {
-                    Some("error") => NoticeLevel::Error,
-                    Some("warning") => NoticeLevel::Warning,
-                    _ => NoticeLevel::Info,
-                };
-                self.push_notice(level, s("message").unwrap_or_default());
-            }
+            // Info notifications are transient toasts in pi; only the
+            // latest is kept (`extension.toast`). Warnings and errors stay
+            // in the transcript.
+            "notify" => match s("notifyType") {
+                Some("error") => {
+                    self.push_notice(NoticeLevel::Error, s("message").unwrap_or_default())
+                }
+                Some("warning") => {
+                    self.push_notice(NoticeLevel::Warning, s("message").unwrap_or_default())
+                }
+                _ => self.extension.toast = s("message").map(str::to_owned),
+            },
             "setStatus" => {
                 let key = s("statusKey").unwrap_or("").to_owned();
                 match s("statusText") {
@@ -724,6 +730,7 @@ impl Transcript {
                 "widgets_above_text": above,
                 "widgets_below_text": below,
                 "title": ext.title,
+                "toast": ext.toast,
                 "visible": !status_text.is_empty() || !above.is_empty(),
             },
             "queue": {
@@ -1130,6 +1137,7 @@ impl Item {
                 put(&mut m, "kind", json!("notice"));
                 put(&mut m, "level", json!(level.as_str()));
                 put(&mut m, "is_warning", json!(*level == NoticeLevel::Warning));
+                put(&mut m, "is_info", json!(*level == NoticeLevel::Info));
                 put(&mut m, "is_error", json!(*level == NoticeLevel::Error));
                 put(&mut m, "text", json!(text));
             }

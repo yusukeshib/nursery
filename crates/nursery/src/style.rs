@@ -1,0 +1,266 @@
+//! nursery's design system: macOS roles mapped to fonts, colors and sizes.
+//!
+//! Definitions name roles ([`TextStyle`], [`Surface`], button variants);
+//! everything concrete lives here. Colors follow the system appearance
+//! (light or dark) and the user's accent color.
+
+use gpui_kit::component::Theme;
+use gpui_kit::*;
+use nursery_core::ui::{Surface, TextStyle};
+
+/// The system UI font (SF Pro).
+pub const UI_FONT: &str = ".SystemUIFont";
+/// Monospaced text: SF Mono, registered from the system font files by
+/// [`load_fonts`] (macOS does not list it as a family).
+pub const MONO_FONT: &str = ".SF NS Mono";
+
+/// Registers SF Mono with the text system (once per process).
+pub fn load_fonts(cx: &App) {
+    static LOADED: std::sync::Once = std::sync::Once::new();
+    LOADED.call_once(|| {
+        let fonts: Vec<std::borrow::Cow<'static, [u8]>> = [
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "/System/Library/Fonts/SFNSMonoItalic.ttf",
+        ]
+        .iter()
+        .filter_map(|p| std::fs::read(p).ok())
+        .map(std::borrow::Cow::Owned)
+        .collect();
+        if let Err(e) = cx.text_system().add_fonts(fonts) {
+            eprintln!("nursery: cannot load SF Mono: {e:#}");
+        }
+    });
+}
+
+/// Height of a source-list row.
+pub const ROW_HEIGHT: f32 = 28.;
+/// Height of the title bar area (traffic lights, pane titles).
+pub const TITLEBAR_HEIGHT: f32 = 52.;
+/// Corner radius of rows, buttons and fields.
+pub const RADIUS: f32 = 6.;
+
+/// Semantic colors for the current appearance.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub label: Hsla,
+    pub secondary: Hsla,
+    pub tertiary: Hsla,
+    pub quaternary: Hsla,
+    pub separator: Hsla,
+    pub accent: Hsla,
+    /// Text on the accent color.
+    pub on_accent: Hsla,
+    pub red: Hsla,
+    pub orange: Hsla,
+    pub window: Hsla,
+    pub content: Hsla,
+    pub sidebar: Hsla,
+    pub band: Hsla,
+    pub card: Hsla,
+    pub code: Hsla,
+    /// Pointer over a row or borderless button.
+    pub hover: Hsla,
+    /// Selected row while the window is inactive.
+    pub inactive_selection: Hsla,
+    /// Push-button bezel.
+    pub control: Hsla,
+    pub control_border: Hsla,
+    pub backdrop: Hsla,
+}
+
+impl Global for Palette {}
+
+fn gray(l: f32, a: f32) -> Hsla {
+    hsla(0., 0., l, a)
+}
+
+fn rgb_hsla(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+impl Palette {
+    pub fn new(dark: bool, accent: Accent) -> Self {
+        let accent = accent.color(dark);
+        if dark {
+            Self {
+                label: gray(1., 0.85),
+                secondary: gray(1., 0.55),
+                tertiary: gray(1., 0.25),
+                quaternary: gray(1., 0.1),
+                separator: gray(1., 0.1),
+                accent,
+                on_accent: gray(1., 1.),
+                red: rgb_hsla(0xFF453A),
+                orange: rgb_hsla(0xFF9F0A),
+                window: gray(0.16, 1.),
+                content: gray(0.118, 1.),
+                sidebar: gray(0.17, 0.72),
+                band: gray(1., 0.05),
+                card: gray(1., 0.04),
+                code: gray(1., 0.05),
+                hover: gray(1., 0.06),
+                inactive_selection: gray(1., 0.1),
+                control: gray(1., 0.14),
+                control_border: gray(0., 0.),
+                backdrop: gray(0., 0.25),
+            }
+        } else {
+            Self {
+                label: gray(0., 0.85),
+                secondary: gray(0., 0.5),
+                tertiary: gray(0., 0.26),
+                quaternary: gray(0., 0.1),
+                separator: gray(0., 0.1),
+                accent,
+                on_accent: gray(1., 1.),
+                red: rgb_hsla(0xFF3B30),
+                orange: rgb_hsla(0xFF9500),
+                window: gray(0.925, 1.),
+                content: gray(1., 1.),
+                sidebar: gray(0.93, 0.72),
+                band: gray(0., 0.035),
+                card: gray(0., 0.025),
+                code: gray(0., 0.035),
+                hover: gray(0., 0.05),
+                inactive_selection: gray(0., 0.1),
+                control: gray(1., 1.),
+                control_border: gray(0., 0.14),
+                backdrop: gray(0., 0.12),
+            }
+        }
+    }
+
+    pub fn global(cx: &App) -> &Palette {
+        cx.global::<Palette>()
+    }
+
+    pub fn surface(&self, s: Surface) -> Hsla {
+        match s {
+            Surface::Sidebar | Surface::Bar => self.sidebar,
+            Surface::Content => self.content,
+            Surface::Band => self.band,
+            Surface::Card => self.card,
+            Surface::Code => self.code,
+        }
+    }
+
+    pub fn text_color(&self, s: TextStyle) -> Hsla {
+        match s {
+            TextStyle::Title | TextStyle::Body | TextStyle::Code => self.label,
+            TextStyle::Headline
+            | TextStyle::Secondary
+            | TextStyle::Caption
+            | TextStyle::CodeSecondary => self.secondary,
+            TextStyle::Tertiary | TextStyle::CodeTertiary => self.tertiary,
+            TextStyle::Error | TextStyle::CodeError => self.red,
+        }
+    }
+}
+
+/// Font metrics of a text role: size, weight, monospaced.
+pub fn text_metrics(s: TextStyle) -> (f32, FontWeight, bool) {
+    match s {
+        TextStyle::Title => (13., FontWeight::SEMIBOLD, false),
+        TextStyle::Headline => (11., FontWeight::SEMIBOLD, false),
+        TextStyle::Body | TextStyle::Secondary | TextStyle::Error => {
+            (13., FontWeight::NORMAL, false)
+        }
+        TextStyle::Caption | TextStyle::Tertiary => (11., FontWeight::NORMAL, false),
+        TextStyle::Code
+        | TextStyle::CodeSecondary
+        | TextStyle::CodeTertiary
+        | TextStyle::CodeError => (12., FontWeight::NORMAL, true),
+    }
+}
+
+/// The user's accent color (System Settings > Appearance).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accent {
+    Blue,
+    Purple,
+    Pink,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Graphite,
+}
+
+impl Accent {
+    /// Reads `AppleAccentColor` (absent: blue, the multicolor default).
+    pub fn from_system() -> Self {
+        let out = std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleAccentColor"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        let value = out
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().parse::<i32>().ok());
+        match value {
+            Some(-1) => Accent::Graphite,
+            Some(0) => Accent::Red,
+            Some(1) => Accent::Orange,
+            Some(2) => Accent::Yellow,
+            Some(3) => Accent::Green,
+            Some(5) => Accent::Purple,
+            Some(6) => Accent::Pink,
+            _ => Accent::Blue,
+        }
+    }
+
+    fn color(self, dark: bool) -> Hsla {
+        let hex = match (self, dark) {
+            (Accent::Blue, false) => 0x007AFF,
+            (Accent::Blue, true) => 0x0A84FF,
+            (Accent::Purple, false) => 0xAF52DE,
+            (Accent::Purple, true) => 0xBF5AF2,
+            (Accent::Pink, false) => 0xFF2D55,
+            (Accent::Pink, true) => 0xFF375F,
+            (Accent::Red, false) => 0xFF3B30,
+            (Accent::Red, true) => 0xFF453A,
+            (Accent::Orange, false) => 0xFF9500,
+            (Accent::Orange, true) => 0xFF9F0A,
+            (Accent::Yellow, false) => 0xFFCC00,
+            (Accent::Yellow, true) => 0xFFD60A,
+            (Accent::Green, false) => 0x28CD41,
+            (Accent::Green, true) => 0x32D74B,
+            (Accent::Graphite, _) => 0x8C8C8C,
+        };
+        rgb_hsla(hex)
+    }
+}
+
+/// Applies the appearance of `window` (light or dark) to the palette and to
+/// GPUI Kit's theme (used by text fields and menus).
+pub fn apply_appearance(accent: Accent, window: &mut Window, cx: &mut App) {
+    let dark = matches!(
+        window.appearance(),
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    );
+    let p = Palette::new(dark, accent);
+    cx.set_global(p);
+    Theme::sync_system_appearance(Some(window), cx);
+    Theme::update(cx, |t| {
+        t.font_family = UI_FONT.into();
+        t.mono_font_family = MONO_FONT.into();
+        t.font_size = px(13.);
+        t.mono_font_size = px(12.);
+        t.radius = px(RADIUS);
+        t.primary = p.accent;
+        t.primary_hover = p.accent.opacity(0.9);
+        t.primary_active = p.accent.opacity(0.8);
+        t.primary_foreground = p.on_accent;
+        t.ring = p.accent.opacity(0.5);
+        t.accent = p.accent;
+        t.accent_foreground = p.on_accent;
+        t.selection = p.accent.opacity(0.3);
+        t.foreground = p.label;
+        t.muted_foreground = p.secondary;
+        t.border = p.separator;
+        t.input = p.control_border;
+        t.background = p.content;
+    });
+}

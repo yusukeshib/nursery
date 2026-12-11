@@ -22,7 +22,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use futures::StreamExt as _;
 use futures::channel::mpsc::{self, UnboundedSender};
 use futures::future::{Either, select};
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::*;
@@ -38,10 +37,37 @@ use nursery_core::transport::{
 };
 use nursery_core::ui::action::{self, Action};
 use nursery_core::ui::path::{self, Scope};
-use nursery_core::ui::{ActionSpec, Definition, Issue, Node, NodeKind, SelectProps, TextareaProps};
+use nursery_core::ui::{
+    ActionSpec, Definition, Issue, Node, NodeKind, SelectProps, TextareaProps, TextareaVariant,
+};
 use serde_json::{Value, json};
 
 use crate::interpret::{Env, render_node};
+use crate::style::{self, Accent, Palette, UI_FONT};
+
+actions!(
+    nursery,
+    [
+        /// Open the new-session sheet (⌘N) for the open session's host.
+        NewSessionSheet,
+        /// Close the sheet (Esc).
+        Dismiss,
+        /// Abort the run of the open session (⌘.).
+        AbortRun,
+        /// Focus the sidebar filter (⌘F).
+        FocusFilter,
+    ]
+);
+
+/// Key bindings of the deck window.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-n", NewSessionSheet, None),
+        KeyBinding::new("escape", Dismiss, None),
+        KeyBinding::new("cmd-.", AbortRun, None),
+        KeyBinding::new("cmd-f", FocusFilter, None),
+    ]);
+}
 
 /// State of a `select` node: its options are strings.
 pub type OptionSelect = SelectState<Vec<String>>;
@@ -131,8 +157,17 @@ impl Connection {
         };
         let live = self.is_live();
         let writable = !self.kind.is_read_only();
+        let kind_label = match self.kind {
+            SessionKind::Deck => "pi",
+            SessionKind::PiRpc => "pi (read-only)",
+            SessionKind::Process => "process (read-only)",
+        };
         json!({
             "open": true,
+            "host_label": sessions::host_label(&self.host),
+            "kind_label": kind_label,
+            "show_transcript": view == View::Transcript && status != "loading",
+            "can_stop": status != "exited" && !stop_pending,
             "running": status != "exited",
             "connected": live && writable,
             "live": live,
@@ -171,11 +206,7 @@ impl Connection {
 }
 
 fn stop_label(pending: bool) -> &'static str {
-    if pending {
-        "Click again to stop"
-    } else {
-        "Stop session"
-    }
+    if pending { "Confirm Stop" } else { "Stop" }
 }
 
 /// The running driver of the open session.
@@ -232,6 +263,12 @@ pub struct DeckView {
     pending_stop: Option<SessionRef>,
     /// A session to open once the first list tells its kind.
     pending_open: Option<SessionRef>,
+    /// Hosts whose sidebar section is closed (persisted).
+    collapsed_hosts: Vec<String>,
+    /// The host the new-session sheet starts a session on, while it is open.
+    new_session_host: Option<String>,
+    accent: Accent,
+    focus_handle: FocusHandle,
     view: View,
     log: LogBuffer,
     screen: Option<Screen>,
@@ -275,6 +312,14 @@ impl DeckView {
                 },
             },
         };
+        let accent = Accent::from_system();
+        style::load_fonts(cx);
+        style::apply_appearance(accent, window, cx);
+        let appearance = cx.observe_window_appearance(window, |v: &mut Self, window, cx| {
+            style::apply_appearance(v.accent, window, cx);
+            cx.notify();
+        });
+        let activation = cx.observe_window_activation(window, |_: &mut Self, _, cx| cx.notify());
         let mut view = Self {
             definition: Rc::new(definition),
             ui_errors: Vec::new(),
@@ -304,11 +349,15 @@ impl DeckView {
             state_path,
             pending_stop: None,
             pending_open: None,
+            collapsed_hosts: state.collapsed_hosts,
+            new_session_host: None,
+            accent,
+            focus_handle: cx.focus_handle(),
             view: View::Transcript,
             log: LogBuffer::default(),
             screen: None,
             screen_error: None,
-            _subscriptions: Vec::new(),
+            _subscriptions: vec![appearance, activation],
         };
         if let Some(e) = state_error {
             view.set_notice("error", e);
@@ -783,7 +832,21 @@ impl DeckView {
                 self.send(rpc);
             }
             Ok(Action::OpenSession(s)) => self.open_session(s, cx),
-            Ok(Action::NewSession { host, cwd }) => self.new_session(host, cwd, cx),
+            Ok(Action::NewSession { host, cwd }) => {
+                self.new_session_host = None;
+                self.new_session(host, cwd, cx)
+            }
+            Ok(Action::BeginNewSession(host)) => self.begin_new_session(host, window, cx),
+            Ok(Action::CancelNewSession) => self.new_session_host = None,
+            Ok(Action::ToggleHost(host)) => {
+                match self.collapsed_hosts.iter().position(|h| *h == host) {
+                    Some(i) => {
+                        self.collapsed_hosts.remove(i);
+                    }
+                    None => self.collapsed_hosts.push(host),
+                }
+                self.save_state();
+            }
             Ok(Action::StopSession(s)) => self.stop_session(s, cx),
             Ok(Action::SetFilter { field, value }) => {
                 self.change_filter(|f| f.set(&field, &value));
@@ -824,6 +887,7 @@ impl DeckView {
         };
         let state = DeckState {
             filter: self.filter.clone(),
+            collapsed_hosts: self.collapsed_hosts.clone(),
         };
         let result = path
             .parent()
@@ -963,6 +1027,84 @@ impl DeckView {
         if self.send(command::prompt(&text, behavior)) {
             state.update(cx, |s, cx| s.set_value("", window, cx));
         }
+    }
+
+    /// Opens the new-session sheet for `host` and focuses its first field.
+    fn begin_new_session(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_session_host = Some(host);
+        self.refresh_data();
+        // The sheet's textarea: the first textarea inside a `sheet` node.
+        if let Some(state) =
+            sheet_textarea(&self.definition.layout).and_then(|id| self.inputs.get(&id).cloned())
+        {
+            state.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.focus(window, cx);
+            });
+        }
+    }
+
+    fn on_new_session_sheet(
+        &mut self,
+        _: &NewSessionSheet,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self
+            .connection
+            .as_ref()
+            .map(|c| c.host.clone())
+            .unwrap_or_else(|| "local".to_owned());
+        self.begin_new_session(host, window, cx);
+        self.finish(cx);
+    }
+
+    fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.new_session_host.take().is_some() {
+            window.focus(&self.focus_handle, cx);
+            self.finish(cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn on_abort_run(&mut self, _: &AbortRun, _: &mut Window, cx: &mut Context<Self>) {
+        if self.transcript.streaming {
+            self.send(command::abort());
+            self.finish(cx);
+        }
+    }
+
+    fn on_focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
+        let mut textareas = Vec::new();
+        collect(
+            &self.definition.layout,
+            &mut textareas,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        let search = textareas
+            .iter()
+            .find(|(_, p)| p.variant == Some(TextareaVariant::Search))
+            .and_then(|(id, _)| self.inputs.get(id).cloned());
+        if let Some(state) = search {
+            state.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    /// Hosts in sidebar order: `local`, `babysit hosts`, then hosts only
+    /// seen in the list; only the filter's hosts when it names some.
+    fn sidebar_hosts(&self) -> Vec<String> {
+        let mut out = self.host_options();
+        for s in &self.sessions {
+            if !out.contains(&s.host) {
+                out.push(s.host.clone());
+            }
+        }
+        if !self.filter.hosts.is_empty() {
+            out.retain(|h| self.filter.hosts.contains(h));
+        }
+        out
     }
 
     /// Starts `pi --mode rpc` on `host`, then opens it.
@@ -1244,6 +1386,8 @@ impl DeckView {
             Some(c) => c.to_value(self.transcript.streaming, self.view, stop_pending),
             None => json!({
                 "open": false, "running": false, "connected": false, "live": false,
+                "host_label": "", "kind_label": "", "show_transcript": false, "can_stop": false,
+                "loading": false,
                 "connecting": false, "reconnecting": false, "exited": false, "can_abort": false,
                 "kind": "", "writable": false, "read_only": false, "is_process": false,
                 "view": "transcript", "view_transcript": true, "view_log": false,
@@ -1272,7 +1416,12 @@ impl DeckView {
             "current": self.transcript.to_value(),
             // Filled at render time from the input states.
             "input": {},
-            "sessions": sessions::session_rows(shown, current.as_ref()),
+            "sessions": sessions::sidebar_items(
+                &shown,
+                &self.sidebar_hosts(),
+                &self.collapsed_hosts,
+                current.as_ref(),
+            ),
             "filter": filter,
             "log": self.log.to_value(),
             "screen": screen,
@@ -1288,6 +1437,10 @@ impl DeckView {
                     "text": text,
                 })),
                 "confirm_stop": confirm_stop,
+                "new_session": self.new_session_host.as_ref().map(|h| json!({
+                    "host": h,
+                    "label": sessions::host_label(h),
+                })),
             },
             "ui": { "status": ui_status, "errors": self.ui_errors },
         });
@@ -1369,6 +1522,9 @@ impl DeckView {
             ),
             expanded: self.expanded.clone(),
             list_item: None,
+            on_accent: false,
+            dimmed: false,
+            window_active: true,
         }
     }
 }
@@ -1397,6 +1553,20 @@ fn collect(
     }
 }
 
+/// Id of the first textarea inside a `sheet` node.
+fn sheet_textarea(node: &Node) -> Option<String> {
+    fn first_textarea(n: &Node) -> Option<String> {
+        if let NodeKind::Textarea(_) = n.kind {
+            return Some(n.id.clone());
+        }
+        n.children.iter().find_map(first_textarea)
+    }
+    if let NodeKind::Sheet(_) = node.kind {
+        return first_textarea(node);
+    }
+    node.children.iter().find_map(sheet_textarea)
+}
+
 fn collect_lists(node: &Node, out: &mut Vec<(String, String)>) {
     if let NodeKind::VirtualList(p) = &node.kind {
         out.push((node.id.clone(), p.items.clone()));
@@ -1422,8 +1592,11 @@ impl Render for DeckView {
                 .iter()
                 .find(|(_, p)| p.autofocus)
                 .and_then(|(id, _)| self.inputs.get(id).cloned());
-            if let Some(state) = target {
-                state.update(cx, |s, cx| s.focus(window, cx));
+            match target {
+                Some(state) => state.update(cx, |s, cx| s.focus(window, cx)),
+                // Something must hold focus for key bindings (⌘N, Esc) to
+                // reach the deck.
+                None => window.focus(&self.focus_handle, cx),
             }
         }
         let title = match &self.connection {
@@ -1436,13 +1609,21 @@ impl Render for DeckView {
         }
         let mut env = self.env(cx);
         env.view = Some(cx.entity().downgrade());
-        let theme = cx.theme();
+        env.window_active = window.is_window_active();
+        let p = Palette::global(cx);
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .track_focus(&self.focus_handle)
+            .key_context("Deck")
+            .on_action(cx.listener(Self::on_new_session_sheet))
+            .on_action(cx.listener(Self::on_dismiss))
+            .on_action(cx.listener(Self::on_abort_run))
+            .on_action(cx.listener(Self::on_focus_filter))
+            .font_family(UI_FONT)
+            .text_size(px(13.))
+            .text_color(p.label)
             .child(render_node(&self.definition.layout, &env, cx))
     }
 }

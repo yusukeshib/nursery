@@ -170,10 +170,93 @@ pub fn session_rows<'a>(
         .collect()
 }
 
+/// How a host is named in the sidebar: `This Mac` for `local`, the node
+/// name for `ts://<name>`, else the SSH destination.
+pub fn host_label(host: &str) -> String {
+    match host {
+        "local" => "This Mac".to_owned(),
+        h => h.strip_prefix("ts://").unwrap_or(h).to_owned(),
+    }
+}
+
+/// The sidebar (`$.sessions`): one `host` item per host in `hosts` order,
+/// each followed by its sessions from `shown` (newest first) unless the host
+/// is in `collapsed`.
+///
+/// A host item: `key` (`host:<host>`), `kind` (`host`), `host`, `label`
+/// ([`host_label`]), `local`, `collapsed`, `count` (its sessions in
+/// `shown`) and `empty`. Session items are the rows of [`session_rows`].
+pub fn sidebar_items(
+    shown: &[&SessionInfo],
+    hosts: &[String],
+    collapsed: &[String],
+    selected: Option<&SessionRef>,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for host in hosts {
+        let rows = session_rows(shown.iter().copied().filter(|s| &s.host == host), selected);
+        let is_collapsed = collapsed.contains(host);
+        out.push(json!({
+            "key": format!("host:{host}"),
+            "kind": "host",
+            "host": host,
+            "label": host_label(host),
+            "local": host == "local",
+            "collapsed": is_collapsed,
+            "count": rows.len(),
+            "empty": rows.is_empty(),
+        }));
+        if !is_collapsed {
+            out.extend(rows);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transport::parse_list;
+
+    #[test]
+    fn sidebar_groups_sessions_by_host() {
+        let list = parse_list(
+            br#"[
+            {"id":"a1","host":"ts://a","state":"running","started_at":"2026-12-10T18:00:00Z"},
+            {"id":"l1","host":"local","state":"running","started_at":"2026-12-10T17:00:00Z"},
+            {"id":"a2","host":"ts://a","state":"running","started_at":"2026-12-10T19:00:00Z"}
+        ]"#,
+        )
+        .unwrap();
+        let shown: Vec<&SessionInfo> = list.iter().collect();
+        let hosts = vec!["local".to_owned(), "ts://a".to_owned(), "ts://b".to_owned()];
+        let items = sidebar_items(&shown, &hosts, &[], None);
+        let keys: Vec<&str> = items.iter().map(|i| i["key"].as_str().unwrap()).collect();
+        assert_eq!(
+            keys,
+            [
+                "host:local",
+                "local/l1",
+                "host:ts://a",
+                "ts://a/a2",
+                "ts://a/a1",
+                "host:ts://b"
+            ]
+        );
+        assert_eq!(items[0]["label"], "This Mac");
+        assert_eq!(items[2]["label"], "a");
+        assert_eq!(items[2]["count"], 2);
+        assert_eq!(items[5]["empty"], true);
+
+        let items = sidebar_items(&shown, &hosts, &["ts://a".to_owned()], None);
+        let keys: Vec<&str> = items.iter().map(|i| i["key"].as_str().unwrap()).collect();
+        assert_eq!(
+            keys,
+            ["host:local", "local/l1", "host:ts://a", "host:ts://b"]
+        );
+        assert_eq!(items[2]["collapsed"], true);
+        assert_eq!(items[2]["count"], 2);
+    }
 
     #[test]
     fn rows_are_sorted_and_marked() {

@@ -1,30 +1,36 @@
 //! The definition interpreter: turns definition nodes into GPUI elements.
+//!
+//! Every concrete look comes from the design system ([`crate::style`]);
+//! nodes only name roles.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use gpui_kit::component::bubble::{Bubble, BubbleVariant};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::component::message::MessageAlignment;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::select::Select;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::*;
 use nursery_core::ui::path::{self, Scope};
 use nursery_core::ui::{
-    ActionSpec, Align, BubbleSide, ButtonVariant, CollapsibleProps, ContainerProps, Direction,
-    Justify, Node, NodeKind, Template, TextSize, Tone, Weight, markdown, select_template,
+    ActionSpec, Align, ButtonVariant, ContainerProps, Direction, Edge, Justify, MenuButtonProps,
+    Node, NodeKind, PressStyle, SheetProps, Surface, Symbol, Template, TextStyle, TextareaVariant,
+    markdown, select_template,
 };
 use serde_json::Value;
 
 use crate::deck::{DeckView, OptionSelect};
+use crate::style::{MONO_FONT, Palette, RADIUS, ROW_HEIGHT, TITLEBAR_HEIGHT, text_metrics};
 
 /// A list state and the items it was last synced to.
 pub type ListSnapshot = (ListState, Rc<Vec<Value>>);
+
+/// Group name for `hover_only` buttons.
+const HOVER_GROUP: &str = "nursery-hover";
 
 /// Everything a node needs to render. Cheap to clone.
 #[derive(Clone)]
@@ -45,6 +51,13 @@ pub struct Env {
     pub expanded: Rc<HashMap<SharedString, bool>>,
     /// The virtual list and index of the item being rendered.
     pub list_item: Option<(SharedString, usize)>,
+    /// Inside a selected row of an active window: text is drawn on the
+    /// accent color.
+    pub on_accent: bool,
+    /// Inside a dimmed row: text is drawn in the tertiary color.
+    pub dimmed: bool,
+    /// The window is the key window (selection uses the accent color).
+    pub window_active: bool,
 }
 
 impl Env {
@@ -58,62 +71,115 @@ impl Env {
     fn text(&self, template: &str) -> String {
         path::interpolate(template, self.scope())
     }
+    fn condition(&self, cond: &Option<String>) -> bool {
+        cond.as_ref()
+            .is_some_and(|c| path::condition(c, self.scope()))
+    }
     fn element_id(&self, id: &str) -> SharedString {
         format!("{}{}", self.prefix, id).into()
     }
-    /// A click handler running `action` with this node's `item`.
-    fn on_action(
+    /// A click handler running `action` with `item`.
+    fn handler_for(
         &self,
         action: &ActionSpec,
+        item: Option<Rc<Value>>,
     ) -> Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static> {
         let view = self.view.clone()?;
         let action = action.clone();
-        let item = self.item.clone();
         Some(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
             let _ = view.update(cx, |v, cx| {
                 v.run_action(&action, None, item.as_deref(), window, cx)
             });
         })
     }
-}
-
-fn tone_color(tone: Tone, cx: &App) -> Hsla {
-    let t = cx.theme();
-    match tone {
-        Tone::Default => t.foreground,
-        Tone::Muted => t.muted_foreground,
-        Tone::Accent => t.primary,
-        Tone::Success => t.success,
-        Tone::Warning => t.warning,
-        Tone::Danger => t.danger,
+    /// A click handler running `action` with this node's `item`.
+    fn on_action(
+        &self,
+        action: &ActionSpec,
+    ) -> Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static> {
+        self.handler_for(action, self.item.clone())
+    }
+    /// The color of text in role `style` here.
+    fn text_color(&self, style: TextStyle, cx: &App) -> Hsla {
+        let p = Palette::global(cx);
+        if self.on_accent {
+            p.on_accent
+        } else if self.dimmed && !matches!(style, TextStyle::Error | TextStyle::CodeError) {
+            p.tertiary
+        } else {
+            p.text_color(style)
+        }
     }
 }
 
-fn tone_background(tone: Tone, cx: &App) -> Hsla {
-    let t = cx.theme();
-    match tone {
-        Tone::Default => t.background,
-        Tone::Muted => t.muted,
-        Tone::Accent => t.accent,
-        Tone::Success => t.success.opacity(0.15),
-        Tone::Warning => t.warning.opacity(0.15),
-        Tone::Danger => t.danger.opacity(0.15),
+/// Stops a mouse-down from reaching a title-bar area under it (which would
+/// start moving the window).
+fn keep_mouse_down<E: InteractiveElement>(e: E) -> E {
+    e.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+const LAPTOP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z"/><path d="M20.054 15.987H3.946"/></svg>"#;
+const FILTER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M7 12h10"/><path d="M10 18h4"/></svg>"#;
+const STOP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>"#;
+
+fn symbol_icon(s: Symbol) -> Icon {
+    match s {
+        Symbol::Agent => Icon::new(IconName::Bot),
+        Symbol::Terminal => Icon::new(IconName::SquareTerminal),
+        Symbol::Laptop => Icon::default().data(LAPTOP_SVG),
+        Symbol::Globe => Icon::new(IconName::Globe),
+        Symbol::Plus => Icon::new(IconName::Plus),
+        Symbol::Filter => Icon::default().data(FILTER_SVG),
+        Symbol::Search => Icon::new(IconName::Search),
+        Symbol::ChevronRight => Icon::new(IconName::ChevronRight),
+        Symbol::ChevronDown => Icon::new(IconName::ChevronDown),
+        Symbol::Stop => Icon::default().data(STOP_SVG),
+        Symbol::Warning => Icon::new(IconName::TriangleAlert),
+        Symbol::Ellipsis => Icon::new(IconName::Ellipsis),
+    }
+}
+
+fn icon_el(s: Symbol, color: Hsla, size: f32) -> Icon {
+    symbol_icon(s).with_size(px(size)).text_color(color)
+}
+
+fn surface(d: Div, s: Option<Surface>, cx: &App) -> Div {
+    let Some(s) = s else { return d };
+    let p = Palette::global(cx);
+    let d = d.bg(p.surface(s));
+    match s {
+        Surface::Card => d
+            .border_1()
+            .border_color(p.separator)
+            .rounded(px(RADIUS + 2.)),
+        Surface::Code | Surface::Band => d.rounded(px(RADIUS)),
+        _ => d,
     }
 }
 
 fn container(base: Div, props: &ContainerProps, cx: &App) -> Div {
+    let p = Palette::global(cx);
     let mut d = base;
     if let Some(g) = props.gap {
         d = d.gap(px(g));
     }
-    if let Some(p) = props.padding {
-        d = d.p(px(p));
+    if let Some(v) = props.padding {
+        d = d.p(px(v));
+    }
+    if let Some(v) = props.padding_x {
+        d = d.px(px(v));
+    }
+    if let Some(v) = props.padding_y {
+        d = d.py(px(v));
     }
     if props.grow {
         d = d.flex_1().min_h_0().min_w_0();
     }
     if let Some(w) = props.width {
         d = d.w(px(w)).flex_none().min_h_0();
+    }
+    if let Some(h) = props.height {
+        d = d.h(px(h)).flex_none();
     }
     d = match props.align {
         Some(Align::Start) => d.items_start(),
@@ -128,11 +194,32 @@ fn container(base: Div, props: &ContainerProps, cx: &App) -> Div {
         Some(Justify::Between) => d.justify_between(),
         None => d,
     };
-    if props.border {
-        d = d.border_1().border_color(cx.theme().border);
+    for e in &props.separator {
+        d = match e {
+            Edge::Top => d.border_t_1(),
+            Edge::Bottom => d.border_b_1(),
+            Edge::Left => d.border_l_1(),
+            Edge::Right => d.border_r_1(),
+        };
     }
-    if let Some(bg) = props.background {
-        d = d.bg(tone_background(bg, cx));
+    if !props.separator.is_empty() {
+        d = d.border_color(p.separator);
+    }
+    d = surface(d, props.surface, cx);
+    if props.mono {
+        d = d.font_family(MONO_FONT);
+    }
+    if props.hover_group {
+        d = d.group(HOVER_GROUP);
+    }
+    if props.drag {
+        d = d.on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, _| {
+            if e.click_count == 2 {
+                window.titlebar_double_click();
+            } else {
+                window.start_window_move();
+            }
+        });
     }
     d
 }
@@ -174,14 +261,16 @@ fn pretty_json(v: &Value, max_lines: Option<u32>) -> String {
 }
 
 fn raw_json(v: &Value, max_lines: Option<u32>, cx: &App) -> AnyElement {
-    let t = cx.theme();
+    let p = Palette::global(cx);
+    let (size, _, _) = text_metrics(TextStyle::CodeSecondary);
     div()
-        .font_family(t.mono_font_family.clone())
-        .text_xs()
-        .text_color(t.muted_foreground)
-        .bg(t.muted)
-        .rounded(px(4.))
-        .p(px(6.))
+        .font_family(MONO_FONT)
+        .text_size(px(size - 1.))
+        .text_color(p.secondary)
+        .bg(p.code)
+        .rounded(px(RADIUS))
+        .px(px(8.))
+        .py(px(6.))
         .child(pretty_json(v, max_lines))
         .into_any_element()
 }
@@ -191,17 +280,17 @@ fn raw_json(v: &Value, max_lines: Option<u32>, cx: &App) -> AnyElement {
 fn collapsible(
     key: SharedString,
     open: bool,
-    props: &CollapsibleProps,
+    props: &nursery_core::ui::CollapsibleProps,
     header: AnyElement,
     body: impl FnOnce() -> Vec<AnyElement>,
     env: &Env,
     cx: &App,
 ) -> AnyElement {
-    let theme = cx.theme();
-    let icon = if open {
-        IconName::ChevronDown
+    let p = Palette::global(cx);
+    let symbol = if open {
+        Symbol::ChevronDown
     } else {
-        IconName::ChevronRight
+        Symbol::ChevronRight
     };
     let mut head = div()
         .id(SharedString::from(format!("{key}-toggle")))
@@ -209,8 +298,14 @@ fn collapsible(
         .flex_row()
         .items_center()
         .gap(px(4.))
+        .min_w_0()
         .cursor_pointer()
-        .child(Icon::new(icon).xsmall().text_color(theme.muted_foreground))
+        .child(
+            div()
+                .flex_none()
+                .w(px(12.))
+                .child(icon_el(symbol, p.tertiary, 11.)),
+        )
         .child(div().flex_1().min_w_0().child(header));
     if let Some(view) = env.view.clone() {
         let list_item = env.list_item.clone();
@@ -223,23 +318,18 @@ fn collapsible(
     let mut c = Collapsible::new().open(open).child(head.test_support());
     if open {
         for b in body() {
-            c = c.content(b);
+            c = c.content(div().pl(px(16.)).child(b));
         }
     }
-    if let Some(g) = props.gap {
-        c = c.gap(px(g));
+    c = c.gap(px(props.gap.unwrap_or(4.)));
+    if let Some(v) = props.padding {
+        c = c.p(px(v));
     }
-    if let Some(p) = props.padding {
-        c = c.p(px(p));
-    }
-    if props.border {
-        let color = props
-            .tone
-            .map_or(theme.border, |t| tone_color(t, cx).opacity(0.6));
-        c = c.border_1().border_color(color).rounded(px(6.));
-    }
-    if let Some(bg) = props.background {
-        c = c.bg(tone_background(bg, cx));
+    if let Some(s) = props.surface {
+        c = c.bg(p.surface(s)).rounded(px(RADIUS));
+        if s == Surface::Card {
+            c = c.border_1().border_color(p.separator);
+        }
     }
     c.into_any_element()
 }
@@ -249,26 +339,16 @@ fn untemplated(item: &Value, env: &Env, cx: &App) -> AnyElement {
     let kind = item.get("kind").and_then(Value::as_str).unwrap_or("item");
     let key = env.element_id("untemplated");
     let open = env.expanded.get(&key).copied().unwrap_or(false);
-    let t = cx.theme();
-    let header = div()
-        .flex()
-        .flex_row()
-        .gap(px(6.))
-        .items_center()
-        .child(Tag::warning().child(kind.to_owned()))
-        .child(
-            div()
-                .text_sm()
-                .text_color(t.muted_foreground)
-                .child("no template"),
-        )
-        .into_any_element();
-    let props = CollapsibleProps {
-        gap: Some(4.),
-        padding: Some(6.),
-        border: true,
-        ..Default::default()
-    };
+    let header = text_with(
+        format!("{kind} (no template)"),
+        TextStyle::CodeTertiary,
+        false,
+        true,
+        false,
+        env,
+        cx,
+    );
+    let props = nursery_core::ui::CollapsibleProps::default();
     collapsible(
         key,
         open,
@@ -289,11 +369,207 @@ fn item_key(item: &Value) -> String {
     }
 }
 
+fn text_with(
+    text: String,
+    style: TextStyle,
+    italic: bool,
+    truncate: bool,
+    grow: bool,
+    env: &Env,
+    cx: &App,
+) -> AnyElement {
+    let (size, weight, mono) = text_metrics(style);
+    let mut d = div()
+        .text_size(px(size))
+        .line_height(px((size * 1.35).round()))
+        .font_weight(weight)
+        .text_color(env.text_color(style, cx));
+    if mono {
+        d = d.font_family(MONO_FONT);
+    }
+    if italic {
+        d = d.italic();
+    }
+    // One line: the first line of the text, cut at the end.
+    let text = if truncate {
+        d = d.truncate().min_w_0();
+        match text.trim_start().split_once('\n') {
+            Some((first, _)) => format!("{first} …"),
+            None => text,
+        }
+    } else {
+        text
+    };
+    if grow {
+        d = d.flex_1().min_w_0();
+    }
+    d.child(text).into_any_element()
+}
+
+/// A macOS push / borderless button.
+#[allow(clippy::too_many_arguments)]
+fn button(
+    id: SharedString,
+    label: Option<String>,
+    icon: Option<Symbol>,
+    tooltip: Option<String>,
+    variant: ButtonVariant,
+    disabled: bool,
+    on_click: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+    cx: &App,
+) -> Stateful<Div> {
+    let p = Palette::global(cx);
+    let (fg, bg, border) = match variant {
+        ButtonVariant::Default => (p.on_accent, Some(p.accent), None),
+        ButtonVariant::Bordered => (p.label, Some(p.control), Some(p.control_border)),
+        ButtonVariant::Destructive => (p.red, Some(p.control), Some(p.control_border)),
+        ButtonVariant::Borderless => (p.secondary, None, None),
+    };
+    let icon_only = label.is_none();
+    let mut d = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(4.))
+        .h(px(if icon_only { 24. } else { 22. }))
+        .rounded(px(RADIUS - 1.))
+        .text_size(px(13.))
+        .text_color(fg);
+    d = if icon_only {
+        d.w(px(26.))
+    } else {
+        d.px(px(10.)).min_w(px(64.))
+    };
+    if let Some(bg) = bg {
+        d = d.bg(bg).shadow_xs();
+    }
+    if let Some(b) = border {
+        d = d.border_1().border_color(b);
+    }
+    if let Some(s) = icon {
+        let color = if variant == ButtonVariant::Borderless {
+            p.secondary
+        } else {
+            fg
+        };
+        d = d.child(icon_el(s, color, 14.));
+    }
+    if let Some(l) = label {
+        d = d.child(l);
+    }
+    if disabled {
+        d = d.opacity(0.4);
+    } else {
+        let hover = p.hover;
+        d = match variant {
+            ButtonVariant::Borderless => d.hover(move |s| s.bg(hover)),
+            _ => d.active(|s| s.opacity(0.85)),
+        };
+        if let Some(h) = on_click {
+            d = d.cursor_pointer().on_click(h);
+        }
+    }
+    if let Some(t) = tooltip {
+        d = d.tooltip(move |window, cx| Tooltip::new(t.clone()).build(window, cx));
+    }
+    keep_mouse_down(d)
+}
+
+fn menu_button(node: &Node, p: &MenuButtonProps, env: &Env, cx: &App) -> AnyElement {
+    let pal = Palette::global(cx);
+    let active = env.condition(&p.active);
+    let color = if active { pal.accent } else { pal.secondary };
+    let mut b = Button::new(env.element_id(&node.id))
+        .ghost()
+        .small()
+        .icon(icon_el(p.icon, color, 14.));
+    if let Some(t) = &p.tooltip {
+        b = b.tooltip(env.text(t));
+    }
+    let anchor = if p.upward {
+        Anchor::BottomLeft
+    } else {
+        Anchor::TopLeft
+    };
+    let entries = p.items.clone();
+    let env = env.clone();
+    let menu = b.dropdown_menu_with_anchor(anchor, move |mut menu: PopupMenu, _, _| {
+        for e in &entries {
+            let elements: Vec<Option<Rc<Value>>> = match &e.for_each {
+                Some(f) => path::eval(f, env.scope())
+                    .as_array()
+                    .map(|a| a.iter().map(|v| Some(Rc::new(v.clone()))).collect())
+                    .unwrap_or_default(),
+                None => vec![env.item.clone()],
+            };
+            for item in elements {
+                let mut scoped = env.clone();
+                scoped.item = item.clone();
+                if e.separator {
+                    menu = menu.separator();
+                } else if let Some(h) = &e.header {
+                    menu = menu.label(scoped.text(h));
+                } else if let Some(l) = &e.label {
+                    let mut it =
+                        PopupMenuItem::new(scoped.text(l)).checked(scoped.condition(&e.checked));
+                    if let Some(a) = &e.action
+                        && let Some(h) = scoped.handler_for(a, item)
+                    {
+                        it = it.on_click(h);
+                    }
+                    menu = menu.item(it);
+                }
+            }
+        }
+        menu
+    });
+    keep_mouse_down(div().flex_none().child(menu)).into_any_element()
+}
+
+fn sheet(node: &Node, p: &SheetProps, env: &Env, cx: &App) -> AnyElement {
+    let pal = Palette::global(cx);
+    let mut backdrop = div()
+        .id(env.element_id(&node.id))
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .bg(pal.backdrop);
+    if let Some(a) = &p.dismiss
+        && let Some(h) = env.on_action(a)
+    {
+        backdrop = backdrop.on_click(h);
+    }
+    let card = div()
+        .id(env.element_id(&format!("{}-card", node.id)))
+        .mt(px(TITLEBAR_HEIGHT))
+        .w(px(p.width.unwrap_or(440.)))
+        .flex()
+        .flex_col()
+        .gap(px(p.gap.unwrap_or(12.)))
+        .p(px(20.))
+        .bg(pal.window)
+        .rounded(px(10.))
+        .border_1()
+        .border_color(pal.separator)
+        .shadow_lg()
+        // Clicks inside the sheet do not dismiss it.
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .children(children(node, env, cx));
+    keep_mouse_down(backdrop.child(card)).into_any_element()
+}
+
 pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
     if !shown(node, env) {
         return div().into_any_element();
     }
-    let theme = cx.theme();
+    let pal = Palette::global(cx);
     match &node.kind {
         NodeKind::Row(p) => container(div().flex().flex_row(), p, cx)
             .children(children(node, env, cx))
@@ -306,88 +582,74 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             .overflow_y_scroll()
             .children(children(node, env, cx))
             .into_any_element(),
+        NodeKind::Sheet(p) => sheet(node, p, env, cx),
         NodeKind::Pressable(p) => {
-            let base = match p.direction {
-                Some(Direction::Row) => div().flex().flex_row(),
-                Some(Direction::Column) | None => div().flex().flex_col(),
+            let style = p.style.unwrap_or(PressStyle::Row);
+            let selected = env.condition(&p.selected);
+            let dimmed = env.condition(&p.dimmed);
+            let mut d = match p.direction {
+                Some(Direction::Column) => div().flex().flex_col(),
+                Some(Direction::Row) | None => div().flex().flex_row().items_center(),
+            }
+            .id(env.element_id(&node.id))
+            .group(HOVER_GROUP)
+            .gap(px(p.gap.unwrap_or(6.)))
+            .px(px(p.padding_x.unwrap_or(8.)))
+            .pl(px(p.padding_x.unwrap_or(8.) + p.indent.unwrap_or(0.)))
+            .min_w_0()
+            .rounded(px(RADIUS));
+            d = match p.align {
+                Some(Align::Start) => d.items_start(),
+                Some(Align::Center) => d.items_center(),
+                Some(Align::End) => d.items_end(),
+                Some(Align::Stretch) | None => d,
             };
-            let selected = p
-                .selected
-                .as_ref()
-                .is_some_and(|s| path::condition(s, env.scope()));
-            let (bg, border) = if selected {
-                (theme.list_active, theme.list_active_border)
-            } else {
-                (gpui_kit::transparent_black(), gpui_kit::transparent_black())
+            d = match p.justify {
+                Some(Justify::Between) => d.justify_between(),
+                Some(Justify::Center) => d.justify_center(),
+                Some(Justify::End) => d.justify_end(),
+                Some(Justify::Start) | None => d,
             };
-            let hover = theme.list_hover;
-            let mut d = container(base, &p.container(), cx)
-                .rounded(px(6.))
-                .border_1()
-                .border_color(border)
-                .bg(bg)
-                .cursor_pointer()
-                .id(env.element_id(&node.id));
-            if !selected {
-                d = d.hover(move |s| s.bg(hover));
+            if style == PressStyle::Row || p.direction != Some(Direction::Column) {
+                d = d.h(px(ROW_HEIGHT));
+            }
+            let mut inner = env.clone();
+            inner.dimmed = dimmed;
+            if style == PressStyle::Row && selected {
+                if env.window_active {
+                    d = d.bg(pal.accent);
+                    inner.on_accent = true;
+                } else {
+                    d = d.bg(pal.inactive_selection);
+                }
             }
             if let Some(handler) = env.on_action(&p.action) {
                 d = d.on_click(handler);
             }
             // Observed, so in-process drivers and tests can find it by id.
-            d.children(children(node, env, cx))
+            keep_mouse_down(d)
+                .children(children(node, &inner, cx))
                 .test_support()
                 .into_any_element()
         }
-        NodeKind::Bubble(p) => {
-            let variant = match p.tone {
-                Some(Tone::Accent) => BubbleVariant::Filled,
-                Some(Tone::Muted) => BubbleVariant::Muted,
-                Some(Tone::Danger) => BubbleVariant::Destructive,
-                Some(Tone::Default) => BubbleVariant::Outline,
-                Some(Tone::Success) | Some(Tone::Warning) => BubbleVariant::Tinted,
-                None => BubbleVariant::Secondary,
-            };
-            let alignment = match p.side {
-                BubbleSide::Start => MessageAlignment::Start,
-                BubbleSide::End => MessageAlignment::End,
-            };
-            Bubble::new()
-                .alignment(alignment)
-                .with_variant(variant)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(p.gap.unwrap_or(4.)))
-                        .children(children(node, env, cx)),
-                )
+        NodeKind::Text(p) => text_with(
+            env.text(&p.text),
+            p.style.unwrap_or(TextStyle::Body),
+            p.italic,
+            p.truncate,
+            p.grow,
+            env,
+            cx,
+        ),
+        NodeKind::Icon(p) => {
+            let style = p.style.unwrap_or(TextStyle::Secondary);
+            let (size, _, _) = text_metrics(style);
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(icon_el(p.symbol, env.text_color(style, cx), size + 2.))
                 .into_any_element()
-        }
-        NodeKind::Text(p) => {
-            let mut d = div().child(env.text(&p.text));
-            d = match p.size {
-                Some(TextSize::Xs) => d.text_xs(),
-                Some(TextSize::Sm) => d.text_sm(),
-                Some(TextSize::Md) | None => d,
-                Some(TextSize::Lg) => d.text_lg(),
-                Some(TextSize::Xl) => d.text_xl(),
-            };
-            if let Some(c) = p.color {
-                d = d.text_color(tone_color(c, cx));
-            }
-            d = match p.weight {
-                Some(Weight::Medium) => d.font_weight(FontWeight::MEDIUM),
-                Some(Weight::Bold) => d.font_weight(FontWeight::BOLD),
-                _ => d,
-            };
-            if p.italic {
-                d = d.italic();
-            }
-            if p.mono {
-                d = d.font_family(theme.mono_font_family.clone());
-            }
-            d.into_any_element()
         }
         NodeKind::Markdown(p) => {
             let text = env.text(&p.text);
@@ -396,17 +658,19 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             } else {
                 text
             };
-            TextView::markdown(env.element_id(&node.id), text)
-                .selectable(true)
+            div()
+                .text_size(px(12.))
+                .text_color(pal.label)
+                .child(TextView::markdown(env.element_id(&node.id), text).selectable(true))
                 .into_any_element()
         }
         NodeKind::Collapsible(p) => {
             let key = env.element_id(&node.id);
-            let open = env.expanded.get(&key).copied().unwrap_or_else(|| {
-                p.open
-                    .as_ref()
-                    .is_some_and(|c| path::condition(c, env.scope()))
-            });
+            let open = env
+                .expanded
+                .get(&key)
+                .copied()
+                .unwrap_or_else(|| env.condition(&p.open));
             let mut kids = node.children.iter();
             let header = match kids.next() {
                 Some(h) => render_node(h, env, cx),
@@ -426,29 +690,33 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 cx,
             )
         }
-        NodeKind::Badge(p) => {
-            let tag = match p.tone {
-                Some(Tone::Accent) => Tag::primary(),
-                Some(Tone::Danger) => Tag::danger(),
-                Some(Tone::Warning) => Tag::warning(),
-                Some(Tone::Success) => Tag::success(),
-                Some(Tone::Muted) => Tag::secondary().outline(),
-                Some(Tone::Default) | None => Tag::secondary(),
-            };
-            tag.child(env.text(&p.text)).into_any_element()
-        }
         NodeKind::RawJson(p) => raw_json(path::eval(&p.value, env.scope()), p.max_lines, cx),
         NodeKind::Textarea(p) => match (env.item.is_none(), env.inputs.get(&node.id)) {
             (true, Some(state)) => {
-                let disabled = p
-                    .disabled
-                    .as_ref()
-                    .is_some_and(|d| path::condition(d, env.scope()));
-                let mut d = div().child(Textarea::new(state).disabled(disabled));
+                let disabled = env.condition(&p.disabled);
+                let field = Textarea::new(state).disabled(disabled);
+                let mut d = match p.variant.unwrap_or(TextareaVariant::Field) {
+                    TextareaVariant::Field => div().child(field),
+                    TextareaVariant::Search => div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .pl(px(6.))
+                        .rounded(px(RADIUS))
+                        .bg(pal.quaternary.opacity(0.6))
+                        .child(icon_el(Symbol::Search, pal.secondary, 13.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(field.appearance(false).bordered(false).small()),
+                        ),
+                };
                 if p.grow {
                     d = d.flex_1().min_w_0();
                 }
-                d.into_any_element()
+                keep_mouse_down(d).into_any_element()
             }
             _ => unsupported("textarea", "only in the main layout", cx),
         },
@@ -462,26 +730,34 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 if p.grow {
                     d = d.flex_1().min_w_0();
                 }
-                d.into_any_element()
+                keep_mouse_down(d).into_any_element()
             }
             _ => unsupported("select", "only in the main layout", cx),
         },
         NodeKind::Button(p) => {
-            let mut b = Button::new(env.element_id(&node.id)).label(env.text(&p.label));
-            b = match p.variant {
-                Some(ButtonVariant::Primary) => b.primary(),
-                Some(ButtonVariant::Danger) => b.danger(),
-                Some(ButtonVariant::Ghost) => b.ghost(),
-                Some(ButtonVariant::Secondary) | None => b,
-            };
-            if let Some(d) = &p.disabled {
-                b = b.disabled(path::condition(d, env.scope()));
+            let b = button(
+                env.element_id(&node.id),
+                p.label.as_deref().map(|l| env.text(l)),
+                p.icon,
+                p.tooltip.as_deref().map(|t| env.text(t)),
+                p.variant.unwrap_or(ButtonVariant::Bordered),
+                env.condition(&p.disabled),
+                env.on_action(&p.action),
+                cx,
+            )
+            .test_support();
+            if p.hover_only {
+                div()
+                    .flex_none()
+                    .opacity(0.)
+                    .group_hover(HOVER_GROUP, |s| s.opacity(1.))
+                    .child(b)
+                    .into_any_element()
+            } else {
+                b.into_any_element()
             }
-            if let Some(handler) = env.on_action(&p.action) {
-                b = b.on_click(handler);
-            }
-            b.into_any_element()
         }
+        NodeKind::MenuButton(p) => menu_button(node, p, env, cx),
         NodeKind::VirtualList(p) => {
             let Some((state, items)) = env.lists.get(&node.id).cloned() else {
                 return unsupported("virtual_list", "no list state", cx);
@@ -499,6 +775,8 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 env.item = Some(Rc::new(item.clone()));
                 env.list_item = Some((list_id.clone(), ix));
                 let body = match select_template(&env.templates, item, &env.data) {
+                    // A hidden item takes no space, not even the gap.
+                    Some(t) if !shown(&t.layout, &env) => return div().into_any_element(),
                     Some(t) => render_node(&t.layout, &env, cx),
                     None => untemplated(item, &env, cx),
                 };
@@ -523,13 +801,13 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
 }
 
 fn unsupported(type_name: &str, reason: &str, cx: &App) -> AnyElement {
-    let t = cx.theme();
+    let p = Palette::global(cx);
     div()
         .border_1()
         .border_dashed()
-        .border_color(t.warning)
-        .text_color(t.warning)
-        .text_xs()
+        .border_color(p.orange)
+        .text_color(p.orange)
+        .text_size(px(11.))
         .p(px(4.))
         .child(format!("unsupported: {type_name} ({reason})"))
         .into_any_element()
