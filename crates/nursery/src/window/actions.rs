@@ -1,0 +1,277 @@
+//! Running the definition's actions: resolving their bindings, sending
+//! engine actions and handling the answers, carrying out window-only
+//! actions, and the window's notice (`$.view.notice`).
+
+use gpui_kit::component::input::{Position, TextareaState};
+use gpui_kit::*;
+use nursery_core::engine::Action;
+use nursery_core::transport::SessionRef;
+use nursery_core::ui::ActionProp;
+use nursery_core::ui::action::{self as ui_action, LocalAction, Resolved};
+use nursery_core::ui::path::Scope;
+use serde_json::Value;
+
+use super::WindowView;
+
+/// What to do when the engine answers an action.
+pub(super) enum Then {
+    Nothing,
+    /// Clear the textarea (its prompt was sent).
+    ClearInput(Entity<TextareaState>),
+    /// Put the texts taken from the queue (`abort`, `dequeue`) back in the
+    /// composer; `dequeue` says when there were none.
+    RestoreQueue {
+        composer: Option<Entity<TextareaState>>,
+        dequeue: bool,
+    },
+    /// Set controls to the values they bind to, once the data shows them.
+    ReapplyWidgets,
+    /// A list's `on_reach_start` action was answered.
+    ReachedStart(String),
+}
+
+impl WindowView {
+    /// Opens `session` (with the kind of its list row, once the list is
+    /// loaded).
+    pub fn open_session(&mut self, session: SessionRef, cx: &mut Context<Self>) {
+        self.send_action(
+            Action::OpenSession {
+                host: session.host,
+                id: session.id,
+            },
+            Then::Nothing,
+            cx,
+        );
+    }
+
+    /// Reopens the session opened last, if it is still listed.
+    pub fn restore_session(&mut self, cx: &mut Context<Self>) {
+        self.send_action(Action::RestoreSession, Then::Nothing, cx);
+    }
+
+    pub(super) fn set_local_notice(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.local_notice = Some(text.into());
+        self.compose();
+        cx.notify();
+    }
+
+    /// Sends a resolved action; `then` runs with the answer.
+    pub(super) fn send_action(&mut self, action: Action, then: Then, cx: &mut Context<Self>) {
+        let Some(engine) = &self.engine else {
+            return self.set_local_notice("no engine: actions do nothing here", cx);
+        };
+        let reply = engine.action(action);
+        let handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let result = reply.await;
+            let _ = cx.update_window(handle, |_, window, cx| {
+                this.update(cx, |v, cx| v.action_done(result, then, window, cx))
+            });
+        })
+        .detach();
+        if self.local_notice.take().is_some() {
+            self.compose();
+        }
+        cx.notify();
+    }
+
+    /// Errors are shown by the engine (notices).
+    fn action_done(
+        &mut self,
+        result: Result<Value, String>,
+        then: Then,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match (then, result) {
+            (Then::ClearInput(state), Ok(_)) => {
+                state.update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            (Then::RestoreQueue { composer, dequeue }, Ok(r)) => {
+                let texts = queued_texts(&r);
+                if texts.is_empty() {
+                    if dequeue {
+                        self.set_local_notice("No queued messages to restore", cx);
+                    }
+                    return;
+                }
+                let Some(state) = composer else { return };
+                state.update(cx, |s, cx| {
+                    let text = restored_text(&texts, &s.value());
+                    let end = text_end(&text);
+                    s.set_value(text, window, cx);
+                    s.set_cursor_position(end, window, cx);
+                });
+            }
+            (Then::ReapplyWidgets, Ok(r)) => {
+                let rev = r["rev"].as_u64().unwrap_or(0);
+                if self.rev >= rev {
+                    self.reapply_widget_values(window, cx);
+                } else {
+                    self.reapply_at = Some(rev);
+                }
+            }
+            (Then::ReachedStart(list), _) => {
+                if let Some(entry) = self.lists.get_mut(&list) {
+                    entry.reach_pending = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Runs an action from the definition: resolves its bindings (`$.input`,
+    /// `item`) here and sends the result to the engine, or carries out a
+    /// window-only one (the sheets, reading the composer, updating). `item`
+    /// is the template item the action was triggered from, if any.
+    pub fn run_action(
+        &mut self,
+        prop: &ActionProp,
+        default_input: Option<&str>,
+        item: Option<&Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(spec) = prop.spec() else {
+            let reason = prop.invalid_reason().unwrap_or_default();
+            return self.set_local_notice(reason, cx);
+        };
+        let input = self.input_values(cx);
+        let mut scope = Scope::new(&self.data).with_input(&input);
+        if let Some(item) = item {
+            scope = scope.with_item(item);
+        }
+        let resolved = ui_action::resolve(
+            spec,
+            ui_action::Context {
+                scope,
+                header: &self.header,
+                textarea: default_input,
+            },
+        );
+        let action = match resolved {
+            Err(e) => return self.set_local_notice(e, cx),
+            Ok(Resolved::Nothing) => return,
+            Ok(Resolved::Local(local)) => return self.run_local(local, window, cx),
+            Ok(Resolved::Engine(action)) => action,
+        };
+        let then = match &action {
+            // Starting or renaming closes its sheet.
+            Action::NewSession { .. } => {
+                self.new_session_host = None;
+                self.sheet_closed(window, cx);
+                Then::Nothing
+            }
+            Action::RenameSession { .. } => {
+                self.rename_target = None;
+                self.sheet_closed(window, cx);
+                Then::Nothing
+            }
+            // Controls that show the filter take its values again.
+            Action::ResetFilter => Then::ReapplyWidgets,
+            // The queued messages go back to the textarea that ran it, or
+            // the composer.
+            Action::Abort { .. } | Action::Dequeue { .. } => Then::RestoreQueue {
+                composer: default_input
+                    .and_then(|id| self.inputs.get(id).cloned())
+                    .or_else(|| self.composer_state()),
+                dequeue: matches!(action, Action::Dequeue { .. }),
+            },
+            _ => Then::Nothing,
+        };
+        self.send_action(action, then, cx);
+    }
+
+    /// Carries out a window-only action.
+    pub(super) fn run_local(
+        &mut self,
+        action: LocalAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            LocalAction::SendPrompt { input } => self.send_prompt(&input, cx),
+            LocalAction::BeginNewSession { host } => self.begin_new_session(host, window, cx),
+            LocalAction::CancelNewSession => {
+                self.new_session_host = None;
+                self.sheet_closed(window, cx);
+                cx.notify();
+            }
+            LocalAction::BeginRename { session, title } => {
+                self.begin_rename(session, title, window, cx)
+            }
+            LocalAction::CancelRename => {
+                self.rename_target = None;
+                self.sheet_closed(window, cx);
+                cx.notify();
+            }
+            LocalAction::ApplyUpdate => self.apply_update(cx),
+            LocalAction::DismissUpdate => self.dismiss_update(cx),
+        }
+    }
+
+    /// The open session, for an action on it (`name`); a notice when none
+    /// is open.
+    fn open_target(&mut self, name: &str, cx: &mut Context<Self>) -> Option<SessionRef> {
+        let s = self.current_session();
+        if s.is_none() {
+            self.set_local_notice(format!("{name}: no session is open"), cx);
+        }
+        s
+    }
+
+    /// Sends the text of textarea `input` to the open session; it is cleared
+    /// once written to the session (it stays when it could not be).
+    fn send_prompt(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(state) = self.inputs.get(id).cloned() else {
+            return self.set_local_notice(format!("send_prompt: no textarea `{id}`"), cx);
+        };
+        let text = state.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        let Some(s) = self.open_target("send_prompt", cx) else {
+            return;
+        };
+        self.send_action(
+            Action::SendPrompt {
+                host: s.host,
+                id: s.id,
+                text,
+            },
+            Then::ClearInput(state),
+            cx,
+        );
+    }
+}
+
+/// The texts an `abort` or `dequeue` reply says were taken from the
+/// queue: steering, then follow-up messages.
+fn queued_texts(reply: &Value) -> Vec<String> {
+    ["steering", "follow_up"]
+        .iter()
+        .filter_map(|k| reply[*k].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The composer's text with the queued messages put back, as pi's TUI
+/// does: the messages, then the text it held, separated by blank lines
+/// (blank parts dropped).
+fn restored_text(queued: &[String], current: &str) -> String {
+    let queued = queued.join("\n\n");
+    [queued.as_str(), current]
+        .into_iter()
+        .filter(|t| !t.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The position after the last character of `text`.
+fn text_end(text: &str) -> Position {
+    let line = text.matches('\n').count();
+    let last = text.rsplit('\n').next().unwrap_or_default();
+    Position::new(line as u32, last.chars().count() as u32)
+}

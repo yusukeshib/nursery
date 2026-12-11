@@ -1,0 +1,341 @@
+//! Keys and menus: the app's actions and key bindings, the app menus,
+//! and the keys a definition binds (a button's or textarea's `shortcut`,
+//! a textarea's `keys`, `shortcuts`) with what they run.
+
+use gpui_kit::component::input::{Delete, Enter, MoveToNextWord, MoveToPreviousWord};
+use gpui_kit::*;
+use nursery_core::ui::path::{self, Scope};
+use nursery_core::ui::{ActionProp, ActionSpec, Definition, Node, NodeKind, shortcut};
+
+use super::WindowView;
+use super::layout::{sheet_dismiss, sheet_shown, shown_nodes, shown_textareas};
+use crate::style::TextSize;
+
+actions!(
+    nursery,
+    [
+        /// Quit the app (⌘Q).
+        Quit,
+        /// File > New Session… without a key in the definition: runs
+        /// `begin_new_session`.
+        NewSessionSheet,
+        /// Close the sheet (Esc).
+        Dismiss,
+        /// One text size step up (⌘+).
+        MakeTextBigger,
+        /// One text size step down (⌘-).
+        MakeTextSmaller,
+        /// The default text size (⌘0).
+        MakeTextNormalSize,
+        /// Readline ⌃K: cut to the end of the line into the kill buffer.
+        KillToEndOfLine,
+        /// Readline ⌃U: cut to the start of the line into the kill buffer.
+        KillToStartOfLine,
+        /// Readline ⌃W: cut the word before the cursor into the kill buffer.
+        KillWordBackward,
+        /// Readline ⌃Y: insert the kill buffer.
+        Yank,
+        /// The open context menu: highlight the next / previous item.
+        MenuDown,
+        MenuUp,
+        /// The open context menu: choose the highlighted item.
+        MenuConfirm,
+    ]
+);
+
+/// A key the definition binds (a button's or textarea's `shortcut`, or a
+/// `shortcuts` entry), in its canonical form.
+#[derive(Clone, PartialEq, serde::Deserialize, Action)]
+#[action(namespace = nursery, no_json)]
+pub struct DefinitionKey {
+    key: String,
+}
+
+/// The keys bound to [`DefinitionKey`] so far (bindings stay for the
+/// app's life; a key a later definition dropped does nothing).
+#[derive(Default)]
+struct BoundKeys(std::collections::HashSet<String>);
+
+impl Global for BoundKeys {}
+
+/// Binds the keys `definition` binds that are not bound yet.
+pub(super) fn bind_definition_keys(definition: &Definition, cx: &mut App) {
+    let keys: Vec<String> = definition_keys(definition)
+        .into_iter()
+        .filter(|k| !cx.default_global::<BoundKeys>().0.contains(k))
+        .collect();
+    let bindings: Vec<KeyBinding> = keys
+        .iter()
+        .filter_map(|k| {
+            let action = Box::new(DefinitionKey { key: k.clone() });
+            KeyBinding::load(k, action, None, false, None, cx)
+                .inspect_err(|e| eprintln!("nursery: cannot bind `{k}`: {e}"))
+                .ok()
+        })
+        .collect();
+    cx.bind_keys(bindings);
+    cx.default_global::<BoundKeys>().0.extend(keys);
+}
+
+/// The key of `begin_new_session` (without a host) in `definition`, if it
+/// binds one: File > New Session… runs that key, and shows it.
+pub(super) fn new_session_key(definition: &Definition) -> Option<String> {
+    let new_session =
+        |a: &ActionProp| matches!(a.spec(), Some(ActionSpec::BeginNewSession { host: None }));
+    fn walk(n: &Node, f: &dyn Fn(&ActionProp) -> bool) -> Option<String> {
+        if let NodeKind::Button(p) = &n.kind
+            && f(&p.action)
+            && let Some(k) = &p.shortcut
+        {
+            return Some(k.clone());
+        }
+        n.children.iter().find_map(|c| walk(c, f))
+    }
+    walk(&definition.layout, &new_session)
+        .or_else(|| {
+            definition
+                .shortcuts
+                .iter()
+                .find(|s| s.when.is_none() && new_session(&s.action))
+                .map(|s| s.key.clone())
+        })
+        .and_then(|k| shortcut::parse(&k).ok())
+}
+
+/// The app's menus. File > New Session… runs the definition's key for
+/// `begin_new_session` (and shows it) when it binds one. Binds the
+/// definition's keys first: macOS reads an item's key from the keymap when
+/// the menus are set.
+pub fn set_menus(definition: &Definition, cx: &mut App) {
+    bind_definition_keys(definition, cx);
+    let new_session = match new_session_key(definition) {
+        Some(key) => MenuItem::action("New Session…", DefinitionKey { key }),
+        None => MenuItem::action("New Session…", NewSessionSheet),
+    };
+    cx.set_menus(vec![
+        Menu {
+            name: "nursery".into(),
+            items: vec![MenuItem::action("Quit nursery", Quit)],
+            disabled: false,
+        },
+        Menu {
+            name: "File".into(),
+            items: vec![new_session],
+            disabled: false,
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Make Text Bigger", MakeTextBigger),
+                MenuItem::action("Make Text Smaller", MakeTextSmaller),
+                MenuItem::action("Make Text Normal Size", MakeTextNormalSize),
+            ],
+            disabled: false,
+        },
+    ]);
+}
+
+/// The keys a definition binds, in canonical form (`ui check` rejects
+/// invalid ones).
+pub(super) fn definition_keys(definition: &Definition) -> Vec<String> {
+    fn walk(n: &Node, out: &mut Vec<String>) {
+        let key = match &n.kind {
+            NodeKind::Button(p) => p.shortcut.as_deref(),
+            NodeKind::Textarea(p) => {
+                out.extend(
+                    p.keys
+                        .iter()
+                        .filter_map(|k| shortcut::parse_focused(&k.key).ok()),
+                );
+                p.shortcut.as_deref()
+            }
+            _ => None,
+        };
+        out.extend(key.and_then(|k| shortcut::parse(k).ok()));
+        for c in &n.children {
+            walk(c, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&definition.layout, &mut out);
+    out.extend(
+        definition
+            .shortcuts
+            .iter()
+            .filter_map(|s| shortcut::parse(&s.key).ok()),
+    );
+    out
+}
+
+/// GPUI Kit's key context of text fields.
+const INPUT_CONTEXT: &str = "Input";
+/// GPUI Kit's key context of a (Markdown) text view.
+pub(super) const TEXT_VIEW_CONTEXT: &str = "TextView";
+
+/// Key bindings of the window itself (keys a definition cannot bind:
+/// see `nursery_core::ui::shortcut::RESERVED`). Call after
+/// `gpui_kit::init`: the readline keys here replace GPUI Kit's bindings of
+/// the same keys. The definition's keys are bound by each [`WindowView`].
+pub fn bind_keys(cx: &mut App) {
+    let input = Some(INPUT_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("escape", Dismiss, None),
+        // While a context menu is open the window holds focus (no text
+        // field), so these reach it.
+        KeyBinding::new("down", MenuDown, Some("ContextMenuOpen")),
+        KeyBinding::new("up", MenuUp, Some("ContextMenuOpen")),
+        KeyBinding::new("enter", MenuConfirm, Some("ContextMenuOpen")),
+        KeyBinding::new("space", MenuConfirm, Some("ContextMenuOpen")),
+        KeyBinding::new("cmd-=", MakeTextBigger, None),
+        KeyBinding::new("cmd-+", MakeTextBigger, None),
+        KeyBinding::new("cmd-shift-=", MakeTextBigger, None),
+        KeyBinding::new("cmd--", MakeTextSmaller, None),
+        KeyBinding::new("cmd-0", MakeTextNormalSize, None),
+        // Readline keys GPUI Kit's text fields lack on macOS (it binds
+        // ⌃A/E/B/F/H; ⌃K deletes without keeping the text, so it is
+        // replaced to feed ⌃Y).
+        KeyBinding::new("ctrl-k", KillToEndOfLine, input),
+        KeyBinding::new("ctrl-u", KillToStartOfLine, input),
+        KeyBinding::new("ctrl-w", KillWordBackward, input),
+        KeyBinding::new("ctrl-y", Yank, input),
+        KeyBinding::new("ctrl-d", Delete, input),
+        KeyBinding::new("alt-b", MoveToPreviousWord, input),
+        KeyBinding::new("alt-f", MoveToNextWord, input),
+        // ⌥Return inserts a line break, as ⇧Return does.
+        KeyBinding::new(
+            "alt-enter",
+            Enter {
+                secondary: false,
+                shift: true,
+            },
+            input,
+        ),
+    ]);
+}
+
+impl WindowView {
+    pub(super) fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.is_some() {
+            self.close_context_menu(cx);
+        } else if self.preview.is_some() {
+            self.close_preview(window, cx);
+        } else if self.new_session_host.take().is_some() | self.rename_target.take().is_some() {
+            self.sheet_closed(window, cx);
+            cx.notify();
+        } else if let Some(dismiss) = sheet_dismiss(&self.definition.layout, Scope::new(&self.data))
+        {
+            // A sheet the data shows: its `dismiss` action closes it.
+            self.run_action(&dismiss, None, None, window, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// A key the definition binds: runs the focused textarea's `keys`
+    /// entry (while it is enabled and no menu, preview or sheet is open),
+    /// else presses the button, or focuses the textarea, whose `shortcut`
+    /// it is while it is shown and enabled, else runs the `shortcuts`
+    /// entry's action. An entry runs only while its `when` holds. Passed
+    /// on when nothing takes it (e.g. to Esc's Dismiss).
+    pub(super) fn on_definition_key(
+        &mut self,
+        key: &DefinitionKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((input, action)) = self.focused_key(&key.key, window, cx) {
+            return self.run_action(&action, Some(&input), None, window, cx);
+        }
+        let input = self.input_values(cx);
+        let scope = Scope::new(&self.data).with_input(&input);
+        let binds = |k: &Option<String>| {
+            k.as_deref()
+                .is_some_and(|k| shortcut::parse(k).ok().as_ref() == Some(&key.key))
+        };
+        let enabled = |d: &Option<String>| !d.as_ref().is_some_and(|d| path::condition(d, scope));
+        let mut shown = Vec::new();
+        shown_nodes(&self.definition.layout, scope, &mut shown);
+        for node in shown {
+            match &node.kind {
+                NodeKind::Button(p) if binds(&p.shortcut) && enabled(&p.disabled) => {
+                    let action = p.action.clone();
+                    return self.run_action(&action, None, None, window, cx);
+                }
+                NodeKind::Textarea(p) if binds(&p.shortcut) && enabled(&p.disabled) => {
+                    if let Some(state) = self.inputs.get(&node.id).cloned() {
+                        state.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let entry = self.definition.shortcuts.iter().find(|s| {
+            binds(&Some(s.key.clone())) && s.when.as_ref().is_none_or(|w| path::condition(w, scope))
+        });
+        match entry.map(|s| s.action.clone()) {
+            Some(action) => self.run_action(&action, None, None, window, cx),
+            None => cx.propagate(),
+        }
+    }
+
+    /// The focused textarea and the action of its `keys` entry for `key`,
+    /// if it takes the key now (see [`Self::on_definition_key`]).
+    fn focused_key(&self, key: &str, window: &Window, cx: &App) -> Option<(String, ActionProp)> {
+        if self.context_menu.is_some() || self.preview.is_some() {
+            return None;
+        }
+        let input = self.input_values(cx);
+        let scope = Scope::new(&self.data).with_input(&input);
+        if sheet_shown(&self.definition.layout, scope) {
+            return None;
+        }
+        let mut shown = Vec::new();
+        shown_textareas(&self.definition.layout, scope, &mut shown);
+        let (id, props) = shown.into_iter().find(|(id, _)| {
+            self.inputs
+                .get(id)
+                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
+        })?;
+        if props
+            .disabled
+            .as_ref()
+            .is_some_and(|d| path::condition(d, scope))
+        {
+            return None;
+        }
+        let entry = props.keys.iter().find(|k| {
+            shortcut::parse_focused(&k.key).ok().as_deref() == Some(key)
+                && k.when.as_ref().is_none_or(|w| path::condition(w, scope))
+        })?;
+        Some((id, entry.action.clone()))
+    }
+
+    pub(super) fn on_text_bigger(
+        &mut self,
+        _: &MakeTextBigger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_text_size(TextSize::global(cx).bigger(), window, cx);
+    }
+
+    pub(super) fn on_text_smaller(
+        &mut self,
+        _: &MakeTextSmaller,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_text_size(TextSize::global(cx).smaller(), window, cx);
+    }
+
+    pub(super) fn on_text_normal(
+        &mut self,
+        _: &MakeTextNormalSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_text_size(TextSize::default(), window, cx);
+    }
+}

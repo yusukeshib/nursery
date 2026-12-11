@@ -26,8 +26,8 @@ use nursery_core::ui::{
 };
 use serde_json::Value;
 
-use crate::deck::{DeckView, OptionSelect};
 use crate::style::{MONO_FONT, Palette, RADIUS, ROW_HEIGHT, TITLEBAR_HEIGHT, text_metrics};
+use crate::window::{OptionSelect, WindowView};
 
 /// A list state and the items it was last synced to.
 pub type ListSnapshot = (ListState, Rc<Vec<Value>>);
@@ -42,7 +42,7 @@ pub struct Env {
     pub item: Option<Rc<Value>>,
     /// Element-id prefix (per list item).
     pub prefix: SharedString,
-    pub view: Option<WeakEntity<DeckView>>,
+    pub view: Option<WeakEntity<WindowView>>,
     pub inputs: Rc<HashMap<String, Entity<TextareaState>>>,
     pub selects: Rc<HashMap<String, Entity<OptionSelect>>>,
     pub templates: Rc<Vec<Template>>,
@@ -330,7 +330,7 @@ fn resize_handle(
     node: &Node,
     width: f32,
     limits: Resizable,
-    view: WeakEntity<DeckView>,
+    view: WeakEntity<WindowView>,
     env: &Env,
 ) -> Stateful<Div> {
     let id = node.id.clone();
