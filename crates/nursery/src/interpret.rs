@@ -964,8 +964,9 @@ fn tag_dots_row(
         .into_any_element()
 }
 
-/// A `spans` node: one line of runs, cut at the end; runs with a `url`
-/// are links in the link (accent) color.
+/// A `spans` node: one line of runs, cut at the end, with the node's
+/// `separator` (tertiary) between them; runs with a `url` are links in the
+/// link (accent) color.
 fn spans(node: &Node, p: &nursery_core::ui::SpansProps, env: &Env, cx: &App) -> AnyElement {
     let style = p.style.unwrap_or(TextStyle::Caption);
     let (size, weight, mono) = text_metrics(style);
@@ -996,10 +997,20 @@ fn spans(node: &Node, p: &nursery_core::ui::SpansProps, env: &Env, cx: &App) -> 
     }
     // Keeps the line's height while it has no runs.
     d = d.child(div().w(px(0.)).child("\u{200b}"));
+    let mut first = true;
     for (i, run) in runs.iter().enumerate() {
         let Some(text) = run.get("text").and_then(Value::as_str) else {
             continue;
         };
+        if let Some(sep) = p.separator.as_deref().filter(|_| !first) {
+            d = d.child(
+                div()
+                    .flex_none()
+                    .text_color(pal.tertiary)
+                    .child(SharedString::from(sep.to_owned())),
+            );
+        }
+        first = false;
         let tint = run
             .get("tint")
             .and_then(|t| serde_json::from_value::<Tint>(t.clone()).ok());
@@ -1012,6 +1023,7 @@ fn spans(node: &Node, p: &nursery_core::ui::SpansProps, env: &Env, cx: &App) -> 
         match run.get("url").and_then(Value::as_str) {
             Some(url) if !url.is_empty() => {
                 let url = url.to_owned();
+                let view = env.view.clone();
                 d = d.child(
                     s.id(SharedString::from(format!(
                         "{}-{}-{i}",
@@ -1020,7 +1032,12 @@ fn spans(node: &Node, p: &nursery_core::ui::SpansProps, env: &Env, cx: &App) -> 
                     )))
                     .text_color(pal.accent)
                     .cursor_pointer()
-                    .on_click(move |_, _, cx| open_link(&url, cx))
+                    .on_click(move |_, _, cx| {
+                        // The click is the link's alone (a collapsible's
+                        // header under it does not toggle).
+                        cx.stop_propagation();
+                        open_link(&url, view.as_ref(), cx);
+                    })
                     .test_support(),
                 );
             }
@@ -1030,10 +1047,20 @@ fn spans(node: &Node, p: &nursery_core::ui::SpansProps, env: &Env, cx: &App) -> 
     d.into_any_element()
 }
 
-/// Opens a link from a `spans` node: with the system, which hands
-/// `babysit://` URLs to the app registered for them.
-fn open_link(url: &str, cx: &mut App) {
-    cx.open_url(url);
+/// Opens a link from a `spans` node: a `babysit://open` URL opens its
+/// session in this window (as when the system hands such a URL to the
+/// app), any other URL is opened by the system.
+fn open_link(url: &str, view: Option<&WeakEntity<DeckView>>, cx: &mut App) {
+    use nursery_core::link::{self, Link, LinkError};
+    match (link::parse(url), view) {
+        (Ok(Link::Open(session)), Some(view)) => {
+            let _ = view.update(cx, |v, cx| v.open_session(session, cx));
+        }
+        (Ok(_), None) | (Err(LinkError::Scheme(_) | LinkError::Malformed(_)), _) => {
+            cx.open_url(url)
+        }
+        (Err(e), _) => eprintln!("nursery: ignoring URL {url}: {e}"),
+    }
 }
 
 /// A `tag` node: a small dot in the tag's color (none without a tag).

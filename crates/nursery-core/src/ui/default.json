@@ -612,6 +612,7 @@
                   { "id": "tool-name-file", "type": "text", "text": "{{ item.tool_name }}", "style": "code", "tint": "blue", "visible": "item.kind_file" },
                   { "id": "tool-name", "type": "text", "text": "{{ item.tool_name }}", "style": "code_secondary", "visible": "item.kind_other" },
                   { "id": "tool-summary", "type": "text", "text": "{{ item.summary }}", "style": "code", "truncate": true, "grow": true },
+                  { "id": "tool-links", "type": "spans", "value": "item.links", "separator": " · ", "style": "code", "visible": "item.has_links" },
                   { "id": "tool-status-running", "type": "text", "text": "{{ item.status_text }}", "style": "code", "tint": "accent", "visible": "item.running" },
                   { "id": "tool-status", "type": "text", "text": "{{ item.status_text }}", "style": "code_tertiary", "visible": "item.succeeded" },
                   { "id": "tool-status-interrupted", "type": "text", "text": "{{ item.status_text }}", "style": "code", "tint": "orange", "visible": "item.interrupted" },

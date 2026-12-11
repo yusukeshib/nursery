@@ -620,6 +620,86 @@ fn an_edit_block_starts_open_and_collapses_to_its_header(cx: &mut TestAppContext
     assert_eq!(height(cx, &ids, 0), open, "open again");
 }
 
+/// A tool result's links are drawn in the block's header, collapsed and
+/// open. A click on one opens it (a `babysit://open` link its session in
+/// the window) and does not toggle the block; a click elsewhere on the
+/// header does.
+#[gpui_kit::test]
+fn tool_links_in_the_header_open_without_toggling(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    fake.output(&json!({"type": "tool_execution_start", "toolCallId": "c1",
+        "toolName": "job", "args": {"command": "run it"}}));
+    fake.output(&json!({"type": "tool_execution_end", "toolCallId": "c1",
+        "toolName": "job", "isError": false, "result": {"content":
+        [{"type": "text", "text": "started"}], "details": {"links": [
+            {"text": "docs", "url": "https://example.com/docs"},
+            {"text": "s2", "url": "babysit://open?host=local&session=s2"}]}}}));
+    settle(cx, &view, "the tool", |v, _| {
+        v.data()["current"]["items"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["has_links"] == true))
+    });
+    redraw(cx, &view);
+    let key = data(cx, &view)["current"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "tool")
+        .unwrap()["key"]
+        .clone();
+    let block = format!("transcript-{key}-tool-block");
+    let toggle = format!("{block}-toggle");
+    let link = |i: usize| format!("transcript-{key}-tool-links-run-{i}");
+    let bounds = |cx: &mut VisualTestContext, id: &str| {
+        cx.update(|window, _| {
+            find(window, &[], &id.to_owned().into())
+                .unwrap_or_else(|| panic!("{id} is drawn"))
+                .bounds()
+        })
+    };
+    let expanded = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| v.expanded.get(block.as_str()).copied())
+    };
+    // Both links are in the header, the second after the first.
+    let head = bounds(cx, &toggle);
+    let (docs, s2) = (bounds(cx, &link(0)), bounds(cx, &link(1)));
+    for l in [docs, s2] {
+        assert!(
+            head.contains(&l.center()),
+            "a link is in the header: {l:?} in {head:?}"
+        );
+    }
+    assert!(s2.left() > docs.right(), "in order, apart: {docs:?} {s2:?}");
+
+    // A web link opens with the system; the block stays collapsed.
+    cx.simulate_click(docs.center(), gpui_kit::Modifiers::none());
+    redraw(cx, &view);
+    assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/docs"));
+    assert_eq!(expanded(cx), None, "a link click does not toggle");
+
+    // A click on the header elsewhere (its chevron) opens the block; the
+    // links stay in the header.
+    let chevron = gpui_kit::point(head.left() + gpui_kit::px(5.), head.center().y);
+    cx.simulate_click(chevron, gpui_kit::Modifiers::none());
+    redraw(cx, &view);
+    assert_eq!(expanded(cx), Some(true), "the header toggles");
+    let head = bounds(cx, &toggle);
+    let s2 = bounds(cx, &link(1));
+    assert!(head.contains(&s2.center()), "open, the links stay");
+
+    // A `babysit://open` link opens its session in this window.
+    cx.simulate_click(s2.center(), gpui_kit::Modifiers::none());
+    settle(cx, &view, "s2", |v, _| v.data()["session"]["id"] == "s2");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://example.com/docs"),
+        "not handed to the system"
+    );
+}
+
 #[gpui_kit::test]
 fn filter_controls_show_saved_and_reset_values(cx: &mut TestAppContext) {
     let dir = std::env::temp_dir().join(format!("nursery-window-{}", std::process::id()));

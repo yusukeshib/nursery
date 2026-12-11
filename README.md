@@ -118,7 +118,9 @@ is `local`, an SSH destination or `ts://<name>` and defaults to `local`) opens
 that session in the window, as a click on its row does, and brings nursery to
 the front. It works whether nursery is running or the link starts it. The
 babysit pi extension's widget rows link to these URLs, so clicking a running
-session in pi opens it in nursery. Links with another action or without a
+session in pi opens it in nursery. Such a link clicked inside nursery (in the
+status line or a tool block's header) opens its session in that window
+directly. Links with another action or without a
 `session` are ignored with a warning on stderr. Try one with
 `open 'babysit://open?host=local&session=<id>'`.
 

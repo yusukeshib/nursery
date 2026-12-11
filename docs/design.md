@@ -94,7 +94,11 @@ Decide details from these.
   a title). Renaming is in the session row's context menu.
 - **Transcript**: SF Mono. The user's messages are on an accent-tinted band.
   Thinking is dim italic. A tool call is a one-line header (tool name,
-  summary, status) that expands to its arguments and result on a click.
+  summary, links, status) that expands to its arguments and result on a
+  click. Links a tool result carries (`details.links`) are accent text
+  separated by a quiet ` · `, shown collapsed or open; a click on one
+  opens it and does not toggle the block. The summary is cut before the
+  links are.
   Collapsed, a block shows what pi's terminal interface shows for pi's
   built-in tools: an `edit` its diff (always), a `write` the first 10
   lines of the content, a `bash` the last 5 lines of its output (also
@@ -142,9 +146,9 @@ Decide details from these.
   thinking level (right). The line keeps its place and height while the
   composer shows, even before pi reports anything, so updates never move
   the composer. Escape sequences in extension texts are not shown; OSC 8
-  hyperlinks are links (accent color) that open on a click (with the
-  system, which hands `babysit://` links to the app registered for
-  them). A read-only session shows the line under its note while there
+  hyperlinks are links (accent color) that open on a click (a
+  `babysit://open` link opens its session in the window, other links
+  open with the system). A read-only session shows the line under its note while there
   is something to show.
 
 ## Focus, selection and drops
