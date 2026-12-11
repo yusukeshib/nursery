@@ -650,6 +650,7 @@ fn untemplated(item: &Value, env: &Env, cx: &App) -> AnyElement {
         false,
         true,
         false,
+        None,
         env,
         cx,
     );
@@ -703,6 +704,7 @@ fn text_with(
     italic: bool,
     truncate: bool,
     grow: bool,
+    url: Option<String>,
     env: &Env,
     cx: &App,
 ) -> AnyElement {
@@ -759,10 +761,62 @@ fn text_with(
     } else {
         text
     };
+    if let Some(url) = url {
+        return link_text(id, text, url, d, grow, env, cx);
+    }
     if grow {
         d = d.flex_1().min_w_0();
     }
     d.child(text_run(id, text, env)).into_any_element()
+}
+
+/// A `text` node with a `url`: `d` (the text's styled box) as a link in
+/// the accent color with the URL as its tooltip. A click opens it and
+/// does nothing else. With `grow`, an outer box takes the remaining room
+/// and the link is only as wide as its text (cut when the room is too
+/// narrow), so a click beside it still reaches what is under it (a
+/// collapsible's header toggles).
+fn link_text(
+    id: SharedString,
+    text: String,
+    url: String,
+    d: Div,
+    grow: bool,
+    env: &Env,
+    cx: &App,
+) -> AnyElement {
+    let accent = if env.on_accent {
+        Palette::global(cx).on_accent
+    } else {
+        Palette::global(cx).accent
+    };
+    let view = env.view.clone();
+    let tip = url.clone();
+    let link = d
+        .id(id)
+        .min_w_0()
+        .text_color(accent)
+        .cursor_pointer()
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .on_click(move |_, _, cx| {
+            // The click is the link's alone (a collapsible's header under
+            // it does not toggle).
+            cx.stop_propagation();
+            open_link(&url, view.as_ref(), cx);
+        })
+        .child(text)
+        .test_support();
+    if grow {
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .child(link)
+            .into_any_element()
+    } else {
+        link.into_any_element()
+    }
 }
 
 /// A macOS push / borderless button.
@@ -1290,6 +1344,10 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             p.italic,
             p.truncate,
             p.grow,
+            p.url
+                .as_deref()
+                .map(|u| env.text(u))
+                .filter(|u| !u.is_empty()),
             env,
             cx,
         ),

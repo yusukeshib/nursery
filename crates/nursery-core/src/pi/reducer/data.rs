@@ -141,6 +141,13 @@ pub struct ToolItemData<'a> {
     links: &'a [ToolLink],
     /// There are links.
     has_links: bool,
+    /// The `url` of the one link when the result carries exactly one
+    /// (the header's summary is then that link); empty otherwise.
+    summary_url: &'a str,
+    /// The links to show apart from the summary: all of `links` when
+    /// there are two or more, none when there is one (`summary_url`
+    /// carries it) or none.
+    links_shown: &'a [ToolLink],
     /// streaming, pending, running, done, error, interrupted.
     status: &'static str,
     /// `running…`, `1.2 s`, `error · 85 ms`, `interrupted`, ...
@@ -738,6 +745,14 @@ impl ToolItem {
             description: tool_description(&self.args).unwrap_or(""),
             links: &self.links,
             has_links: !self.links.is_empty(),
+            summary_url: match self.links.as_slice() {
+                [one] => &one.url,
+                _ => "",
+            },
+            links_shown: match self.links.as_slice() {
+                [_] => &[],
+                all => all,
+            },
             status: self.status(),
             status_text,
             running: !self.phase.is_finished(),

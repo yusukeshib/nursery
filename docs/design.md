@@ -95,10 +95,13 @@ Decide details from these.
 - **Transcript**: SF Mono. The user's messages are on an accent-tinted band.
   Thinking is dim italic. A tool call is a one-line header (tool name,
   summary, links, status) that expands to its arguments and result on a
-  click. Links a tool result carries (`details.links`) are accent text
-  separated by a quiet ` · `, shown collapsed or open; a click on one
-  opens it and does not toggle the block. The summary is cut before the
-  links are.
+  click. When a tool result carries exactly one link (`details.links`),
+  the summary itself is that link (accent text, the URL as its tooltip).
+  Two or more are accent text after the summary, separated by a quiet
+  ` · `. Either way they show collapsed or open, and a click on a link
+  opens it and does not toggle the block; the rest of the header (the
+  chevron, the tool name, the room beside the summary, the status) still
+  toggles it. The summary is cut before the links are.
   Collapsed, a block shows what pi's terminal interface shows for pi's
   built-in tools: an `edit` its diff (always), a `write` the first 10
   lines of the content, a `bash` the last 5 lines of its output (also
