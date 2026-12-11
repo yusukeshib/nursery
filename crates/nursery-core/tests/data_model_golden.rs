@@ -11,7 +11,11 @@
 //! built with the app), key for key in the same order.
 //!
 //! The golden copy was captured from the engine as it built `$` with
-//! `json!`. To capture it again, after a deliberate change of `$`:
+//! `json!`, before `$` was built from typed structs. Two deliberate
+//! changes were made to it since, by hand: `$.session.stop_pending` is
+//! gone (the pending Stop is `$.deck.confirm_stop`), and `$.session`
+//! without an open session has its keys in the same order as with one.
+//! To capture it again, after a deliberate change of `$`:
 //! `NURSERY_UPDATE_GOLDEN=1 cargo test --workspace --test data_model_golden`.
 
 mod common;

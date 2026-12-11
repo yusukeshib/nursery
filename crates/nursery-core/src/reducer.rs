@@ -12,16 +12,19 @@
 //! `tool_execution_*` events and the `toolResult` message, all correlated by
 //! `toolCallId`. The assistant message keeps its tool-call blocks too.
 
+pub mod data;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde_json::{Map, Value, json};
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_json::{Value, json};
 
 use crate::protocol::{
     AssistantEvent, Content, ContentBlock, ExtensionUiRequest, Kind, Line, Message, QueueUpdate,
     Record, ToolExecution,
 };
-use crate::ui::DataUses;
 
 /// Item revisions, unique in the process (across transcripts).
 static NEXT_REV: AtomicU64 = AtomicU64::new(1);
@@ -190,21 +193,14 @@ impl ToolPhase {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How serious a notice is: of a transcript (`notice` items) or of an
+/// action (`$.deck.notice`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum NoticeLevel {
     Info,
     Warning,
     Error,
-}
-
-impl NoticeLevel {
-    fn as_str(self) -> &'static str {
-        match self {
-            NoticeLevel::Info => "info",
-            NoticeLevel::Warning => "warning",
-            NoticeLevel::Error => "error",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -756,81 +752,6 @@ impl Transcript {
             follow_up: q.follow_up.clone(),
         };
     }
-
-    /// JSON view of the transcript for UI bindings (`$.current`), with
-    /// every optional field.
-    pub fn to_value(&self) -> Value {
-        self.to_value_with(DataUses::ALL)
-    }
-
-    /// [`Self::to_value`] with only the optional fields in `uses`.
-    pub fn to_value_with(&self, uses: DataUses) -> Value {
-        let mut v = self.to_value_without_items();
-        v["items"] = Value::Array(self.items.iter().map(|i| i.to_value_with(uses)).collect());
-        v
-    }
-
-    /// [`Self::to_value`] with `items` set to `null` (filled by the caller).
-    pub fn to_value_without_items(&self) -> Value {
-        let ext = &self.extension;
-        let statuses: Vec<Value> = ext
-            .statuses
-            .iter()
-            .map(|(k, v)| json!({"key": k, "text": v}))
-            .collect();
-        let widgets: Vec<Value> = ext
-            .widgets
-            .iter()
-            .map(|(k, w)| {
-                json!({"key": k, "lines": w.lines,
-                    "placement": if w.below { "belowEditor" } else { "aboveEditor" }})
-            })
-            .collect();
-        let widget_text = |below: bool| {
-            ext.widgets
-                .values()
-                .filter(|w| w.below == below)
-                .flat_map(|w| w.lines.iter().map(String::as_str))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let status_text = ext
-            .statuses
-            .values()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let above = widget_text(false);
-        let below = widget_text(true);
-        let lines = |q: &[String]| {
-            q.iter()
-                .map(|m| one_line(m, 200))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        json!({
-            "items": Value::Null,
-            "streaming": self.streaming,
-            "state": self.state.clone().unwrap_or(Value::Null),
-            "extension": {
-                "statuses": statuses,
-                "status_text": status_text,
-                "widgets": widgets,
-                "widgets_above_text": above,
-                "widgets_below_text": below,
-                "title": ext.title,
-                "toast": ext.toast,
-                "visible": !status_text.is_empty() || !above.is_empty(),
-            },
-            "queue": {
-                "steering": self.queue.steering,
-                "follow_up": self.queue.follow_up,
-                "steering_text": lines(&self.queue.steering),
-                "follow_up_text": lines(&self.queue.follow_up),
-                "pending": !self.queue.steering.is_empty() || !self.queue.follow_up.is_empty(),
-            },
-        })
-    }
 }
 
 enum ExecPhase {
@@ -1073,87 +994,6 @@ impl ToolItem {
             ToolPhase::Interrupted => "interrupted",
         }
     }
-
-    fn to_value(&self, m: &mut Map<String, Value>, uses: DataUses) {
-        let mut put = |k: &str, v: Value| {
-            m.insert(k.into(), v);
-        };
-        let args_text = if self.args.is_null() {
-            self.args_stream.clone()
-        } else {
-            serde_json::to_string_pretty(&self.args).unwrap_or_default()
-        };
-        let result_text = self
-            .result
-            .as_ref()
-            .or(self.partial.as_ref())
-            .map(result_content_text)
-            .unwrap_or_default();
-        let duration = self.duration_ms.map(format_duration);
-        let status = self.status();
-        let status_text = match self.phase {
-            ToolPhase::Streaming => "preparing…".to_owned(),
-            ToolPhase::Pending => "waiting…".to_owned(),
-            ToolPhase::Running => "running…".to_owned(),
-            ToolPhase::Interrupted => "interrupted".to_owned(),
-            ToolPhase::Done => match (&duration, self.is_error) {
-                (Some(d), true) => format!("error · {d}"),
-                (Some(d), false) => d.clone(),
-                (None, true) => "error".to_owned(),
-                (None, false) => "done".to_owned(),
-            },
-        };
-        put("kind", json!("tool"));
-        put("tool_call_id", json!(self.tool_call_id));
-        put("tool_name", json!(self.tool_name));
-        if uses.args {
-            put("args", self.args.clone());
-        }
-        put("args_text", json!(cap_lines(&args_text, 200, 20_000)));
-        put(
-            "summary",
-            json!(tool_summary(&self.args, &self.args_stream)),
-        );
-        put("status", json!(status));
-        put("status_text", json!(status_text));
-        put("running", json!(!self.phase.is_finished()));
-        put("done", json!(self.phase.is_finished()));
-        put("interrupted", json!(self.phase == ToolPhase::Interrupted));
-        put(
-            "succeeded",
-            json!(self.phase == ToolPhase::Done && !self.is_error),
-        );
-        if uses.partial {
-            put("partial", self.partial.clone().unwrap_or(Value::Null));
-        }
-        let images: Vec<&Value> = self
-            .result
-            .as_ref()
-            .and_then(|r| r.get("content"))
-            .and_then(Value::as_array)
-            .map(|c| c.iter().filter(|b| b["type"] == "image").collect())
-            .unwrap_or_default();
-        if uses.result {
-            put("result", self.result.clone().unwrap_or(Value::Null));
-        } else if uses.result_images && !images.is_empty() {
-            // Only what an `images` node on `result.content` shows.
-            put("result", json!({ "content": images }));
-        }
-        put("result_text", json!(cap_lines(&result_text, 200, 20_000)));
-        put("result_preview", json!(one_line(&result_text, 120)));
-        put("is_error", json!(self.is_error));
-        put("duration_ms", json!(self.duration_ms));
-        put("duration", json!(duration));
-        let kind = tool_kind(&self.tool_name);
-        put("tool_kind", json!(kind));
-        for k in ["shell", "file", "agent", "other"] {
-            put(&format!("kind_{k}"), json!(kind == k));
-        }
-        let diff = edit_diff(&self.args);
-        put("has_diff", json!(!diff.is_empty()));
-        put("diff_text", json!(cap_lines(&diff, 200, 20_000)));
-        put("has_images", json!(!images.is_empty()));
-    }
 }
 
 /// What a tool does, for coloring its name: `shell` (runs commands),
@@ -1193,152 +1033,6 @@ pub fn edit_diff(args: &Value) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n\n")
-}
-
-impl Item {
-    /// JSON view used by UI bindings, with every optional field. `kind`
-    /// selects the template.
-    pub fn to_value(&self) -> Value {
-        self.to_value_with(DataUses::ALL)
-    }
-
-    /// [`Self::to_value`] with only the optional fields in `uses`.
-    pub fn to_value_with(&self, uses: DataUses) -> Value {
-        let mut m = Map::new();
-        m.insert("key".into(), json!(self.key));
-        let put = |m: &mut Map<String, Value>, k: &str, v: Value| {
-            m.insert(k.into(), v);
-        };
-        match &self.body {
-            ItemBody::User { text } => {
-                put(&mut m, "kind", json!("user"));
-                put(&mut m, "text", json!(text));
-            }
-            ItemBody::Assistant {
-                blocks,
-                streaming,
-                placeholder,
-                stop_reason,
-                error,
-            } => {
-                let text: String = blocks
-                    .iter()
-                    .filter_map(|b| match b {
-                        Block::Text(t) => Some(t.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                let thinking: String = blocks
-                    .iter()
-                    .filter_map(|b| match b {
-                        Block::Thinking(t) => Some(t.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                let text = text.trim_end().to_owned();
-                let thinking = thinking.trim_end().to_owned();
-                let has_content =
-                    !text.is_empty() || !thinking.is_empty() || error.is_some() || *streaming;
-                put(&mut m, "kind", json!("assistant"));
-                put(&mut m, "has_content", json!(has_content));
-                put(&mut m, "text", json!(text));
-                put(&mut m, "thinking", json!(thinking));
-                if uses.blocks {
-                    put(
-                        &mut m,
-                        "blocks",
-                        Value::Array(blocks.iter().map(Block::to_value).collect()),
-                    );
-                }
-                put(&mut m, "streaming", json!(streaming));
-                put(&mut m, "placeholder", json!(placeholder));
-                put(&mut m, "stop_reason", json!(stop_reason));
-                put(&mut m, "error", json!(error));
-            }
-            ItemBody::Message { role, text, raw } => {
-                put(&mut m, "kind", json!("message"));
-                put(&mut m, "role", json!(role));
-                put(&mut m, "text", json!(text));
-                put(&mut m, "record", raw.clone());
-            }
-            ItemBody::Tool(t) => t.to_value(&mut m, uses),
-            ItemBody::ExtensionDialog {
-                request_id,
-                method,
-                raw,
-                response,
-            } => {
-                let s = |k: &str| raw.get(k).cloned().unwrap_or(Value::Null);
-                let options = raw
-                    .get("options")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .map(|o| o.as_str().map_or_else(|| o.to_string(), str::to_owned))
-                            .collect::<Vec<_>>()
-                            .join(" · ")
-                    })
-                    .unwrap_or_default();
-                put(&mut m, "kind", json!("extension_ui"));
-                put(&mut m, "request_id", json!(request_id));
-                put(&mut m, "method", json!(method));
-                put(&mut m, "title", s("title"));
-                put(&mut m, "message", s("message"));
-                put(&mut m, "options", s("options"));
-                put(&mut m, "options_text", json!(options));
-                put(&mut m, "input_placeholder", s("placeholder"));
-                put(&mut m, "prefill", s("prefill"));
-                put(&mut m, "timeout_ms", s("timeout"));
-                put(&mut m, "response", json!(response));
-                put(&mut m, "pending", json!(response.is_none()));
-                put(&mut m, "record", raw.clone());
-            }
-            ItemBody::Raw { records, reason } => {
-                let last = records.last().cloned().unwrap_or(Value::Null);
-                put(&mut m, "kind", json!("raw"));
-                put(
-                    &mut m,
-                    "type",
-                    last.get("type").cloned().unwrap_or(Value::Null),
-                );
-                put(&mut m, "reason", json!(reason));
-                put(&mut m, "count", json!(records.len()));
-                put(&mut m, "grouped", json!(records.len() > 1));
-                put(&mut m, "records", json!(records));
-                put(&mut m, "record", last);
-            }
-            ItemBody::Text { text } => {
-                put(&mut m, "kind", json!("text"));
-                put(&mut m, "text", json!(text));
-            }
-            ItemBody::Notice { level, text } => {
-                put(&mut m, "kind", json!("notice"));
-                put(&mut m, "level", json!(level.as_str()));
-                put(&mut m, "is_warning", json!(*level == NoticeLevel::Warning));
-                put(&mut m, "is_info", json!(*level == NoticeLevel::Info));
-                put(&mut m, "is_error", json!(*level == NoticeLevel::Error));
-                put(&mut m, "text", json!(text));
-            }
-        }
-        Value::Object(m)
-    }
-}
-
-impl Block {
-    fn to_value(&self) -> Value {
-        match self {
-            Block::Text(t) => json!({"type": "text", "text": t}),
-            Block::Thinking(t) => json!({"type": "thinking", "text": t}),
-            Block::ToolCall {
-                id,
-                name,
-                arguments,
-            } => json!({"type": "toolCall", "id": id, "name": name, "arguments": arguments}),
-            Block::Other(v) => v.clone(),
-        }
-    }
 }
 
 #[cfg(test)]

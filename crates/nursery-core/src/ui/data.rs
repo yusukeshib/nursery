@@ -1,16 +1,19 @@
 //! The data model `$` that bindings read, and its shape.
 //!
-//! The types below describe `$` for the JSON Schema (`x-data-model` in
-//! `nursery schema`) and for the checker: [`shape`] turns their schema
-//! into a [`Shape`], which [`super::check()`] resolves every `$.` and `item.`
-//! path against. They are not used to build `$`: the engine builds it as
-//! JSON (`engine::Engine::data`, the reducer's and the session list's
-//! `to_value`), and the window adds `input`, `ui`, `deck.new_session` and
-//! `deck.rename`. A test (`tests/data_model.rs`) compares the two.
+//! [`DataModel`] describes `$` for the JSON Schema (`x-data-model` in
+//! `nursery schema`) and for the checker: [`shape`] turns its schema into
+//! a [`Shape`], which [`super::check()`] resolves every `$.` and `item.`
+//! path against. It is made of the types the engine builds `$` from
+//! (`engine::data`, the reducer's `reducer::data`, the session list's
+//! rows, the filter's and the log's data), so the schema is what the
+//! engine serializes; only `input`, `ui`, `deck.new_session` and
+//! `deck.rename`, which the window adds, are described here alone. A test
+//! (`tests/data_model.rs`) checks the two against each other.
 //!
 //! List items carry a `kind` (the template `match.kind`): the item types
-//! are enums tagged by `kind`, so an `item.` path resolves against the
-//! fields of the kinds its template matches.
+//! are unions of structs with a constant `kind` ([`const_str`]), so an
+//! `item.` path resolves against the fields of the kinds its template
+//! matches.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
@@ -20,6 +23,40 @@ use serde_json::{Map, Value};
 
 use super::check::Issue;
 use super::path::Segment;
+use crate::engine::data::{CurrentData, DeckData, ScreenData, SessionData};
+use crate::filter::FilterData;
+use crate::sessions::SidebarItem;
+use crate::tail::LogData;
+
+/// Declares a unit type that serializes as the string `$value` and whose
+/// schema is that constant: the `kind` of a list item (which templates
+/// match on), and other fixed strings of `$`.
+macro_rules! const_str {
+    ($name:ident = $value:literal) => {
+        #[doc = concat!("Always `", $value, "`.")]
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+        pub struct $name;
+
+        impl ::serde::Serialize for $name {
+            fn serialize<S: ::serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str($value)
+            }
+        }
+
+        impl ::schemars::JsonSchema for $name {
+            fn inline_schema() -> bool {
+                true
+            }
+            fn schema_name() -> ::std::borrow::Cow<'static, str> {
+                $value.into()
+            }
+            fn json_schema(_: &mut ::schemars::SchemaGenerator) -> ::schemars::Schema {
+                ::schemars::json_schema!({"type": "string", "const": $value})
+            }
+        }
+    };
+}
+pub(crate) use const_str;
 
 /// The data bindings evaluate against (`$`).
 #[allow(dead_code)]
@@ -28,7 +65,7 @@ pub struct DataModel {
     /// The open session.
     session: SessionData,
     /// The open session's transcript.
-    current: CurrentData,
+    current: CurrentData<'static>,
     /// Text of each textarea and the value of each select, by node id (set
     /// by the window).
     input: BTreeMap<String, String>,
@@ -38,198 +75,32 @@ pub struct DataModel {
     /// (none while the host's section is closed). Kept current from each
     /// host's `babysit events` (or `babysit list` every 5 s where a host
     /// has no events); a host's last rows are kept while it is unreachable.
-    sessions: Vec<SessionRowData>,
+    sessions: Vec<SidebarItem<'static>>,
     /// The session list filter (persisted in `~/.config/nursery/state.json`).
-    filter: FilterData,
+    filter: FilterData<'static>,
     /// The open process session's Log view.
-    log: LogData,
+    log: LogData<'static>,
     /// The open process session's Screen view.
-    screen: ScreenData,
+    screen: ScreenData<'static>,
     /// Hosts a session can be started on: `local`, then `babysit hosts`
     /// (read again every minute).
     hosts: Vec<String>,
     /// Session list and action status.
-    deck: DeckData,
+    deck: DeckModel,
     /// Definition load status (set by the window).
     ui: UiData,
 }
 
+/// `$.deck`: what the engine sets, and the sheets the window sets.
 #[allow(dead_code)]
 #[derive(JsonSchema)]
-struct SessionData {
-    /// A session is open.
-    open: bool,
-    /// The host as the sidebar names it (`This Mac`, node name, ...).
-    host_label: String,
-    /// `pi`, `pi (read-only)` or `process (read-only)`.
-    kind_label: String,
-    /// The transcript view is shown and its history has loaded.
-    show_transcript: bool,
-    /// A read-only session's history is still being read.
-    loading: bool,
-    /// Stop applies (running, no confirmation pending).
-    can_stop: bool,
-    /// The open session has not exited (connecting, live or reconnecting).
-    running: bool,
-    /// Synced and attached to a deck session that runs: commands can be
-    /// sent (status `live`).
-    connected: bool,
-    /// Status flags, one per status, for conditions.
-    connecting: bool,
-    reconnecting: bool,
-    exited: bool,
-    /// Connected and pi is streaming (Abort makes sense).
-    can_abort: bool,
-    /// The output stream is attached (any kind; `connected` also needs
-    /// `writable`).
-    live: bool,
-    /// deck, pi_rpc or process (empty when none is open).
-    kind: String,
-    /// nursery controls this kind of session (deck): prompts, abort,
-    /// dialogs, while `connected`. A deck session that no longer runs is
-    /// replayed from its output and never `connected`.
-    writable: bool,
-    /// nursery only reads this session (kinds pi_rpc and process).
-    read_only: bool,
-    /// transcript (deck, pi_rpc), log or screen (process).
-    view: String,
-    /// One flag per view.
-    view_transcript: bool,
-    view_log: bool,
-    view_screen: bool,
-    /// The open session is a process (Log and Screen views).
-    is_process: bool,
-    /// Stop was clicked once for this read-only session; the next Stop
-    /// kills it.
-    stop_pending: bool,
-    /// `Stop`, or `Confirm Stop` while `stop_pending`.
-    stop_label: String,
-    /// `local`, an SSH destination, or `ts://<name>` (empty when none is open).
-    host: String,
-    /// babysit session id (empty when none is open).
-    id: String,
-    /// The open session's title from its list row, null without one.
-    title: Option<String>,
-    /// The title, else the id (empty when none is open).
-    label: String,
-    /// Byte offset read so far.
-    offset: u64,
-    /// none, connecting, loading (a read-only backlog is being read),
-    /// live, reconnecting, exited, error.
-    status: String,
-    /// Human-readable status, e.g. `reconnecting from offset 1234`,
-    /// `loading history… 40%` or `session exited (killed, exit code 143)`.
-    status_text: String,
-    /// reconnecting: the offset it resumes from.
-    reconnect_offset: Option<u64>,
-    /// exited: babysit state and exit code.
-    exit_state: Option<String>,
-    exit_code: Option<i64>,
-    /// error: what failed (status or attach).
-    error: Option<String>,
-}
-
-/// A row of `$.sessions`; `kind` picks the template.
-// Only for the schema: never built.
-#[allow(dead_code, clippy::large_enum_variant)]
-#[derive(JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum SessionRowData {
-    /// The heading of a host's section.
-    Host {
-        /// `host:<host>`.
-        key: String,
-        host: String,
-        /// The host as the sidebar names it (`This Mac`, node name, ...).
-        label: String,
-        /// The host is `local`.
-        local: bool,
-        /// The section is closed (its sessions are left out).
-        collapsed: bool,
-        /// The host's sessions that pass the filter, and whether there
-        /// are none.
-        count: u64,
-        empty: bool,
-    },
-    /// A session.
-    Session {
-        /// `host/id`.
-        key: String,
-        /// deck (namespace pi-rpc), pi_rpc (another `pi --mode rpc`, e.g. a
-        /// pi-babysit subagent) or process (anything else).
-        session_kind: String,
-        /// One flag per kind.
-        deck: bool,
-        pi_rpc: bool,
-        process: bool,
-        /// nursery only reads this session (not deck).
-        read_only: bool,
-        host: String,
-        id: String,
-        /// Human-readable title (babysit 0.22.0 `run --title` / `babysit
-        /// title`), null without one.
-        title: Option<String>,
-        /// The title, else the id.
-        label: String,
-        namespace: Option<String>,
-        /// The command line on one line (an exec wrapper is left out).
-        command: String,
-        /// Working directory, when babysit reports one (0.20.0 does not).
-        cwd: Option<String>,
-        /// babysit state: running, exited, killed, ...
-        state: String,
-        running: bool,
-        /// Ended on its own with a non-zero exit code (not killed).
-        failed: bool,
-        /// Stop applies (running, no confirmation pending).
-        can_stop: bool,
-        /// Stop was clicked once for this read-only session; the next Stop
-        /// kills it.
-        stop_pending: bool,
-        exit_code: Option<i64>,
-        /// RFC 3339 start time.
-        started_at: Option<String>,
-        /// Start time as `YYYY-MM-DD HH:MM` (UTC).
-        started: Option<String>,
-        /// This is the open session.
-        selected: bool,
-        /// The babysit list row as is. Only when the definition reads it
-        /// (see ui-definition.md).
-        raw: Option<Value>,
-    },
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct DeckData {
-    /// Hosts whose session list is unreachable, with why (their last rows
-    /// are kept).
-    list_error: Option<String>,
-    /// `babysit hosts` failed (the last hosts are kept; at first only
-    /// `local`).
-    hosts_error: Option<String>,
-    /// Every known host (`local` and `babysit hosts`) has reported its list
-    /// or an error at least once.
-    list_loaded: bool,
-    /// A started action is in progress (e.g. starting a session).
-    busy: Option<String>,
-    /// Result of the last session action.
-    notice: Option<NoticeData>,
-    /// A Stop waiting for its confirming click.
-    confirm_stop: Option<ConfirmStopData>,
+struct DeckModel {
+    #[serde(flatten)]
+    engine: DeckData<'static>,
     /// The new-session sheet is open (set by the window).
     new_session: Option<NewSessionData>,
     /// The Rename sheet is open (set by the window).
     rename: Option<RenameData>,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct ConfirmStopData {
-    host: String,
-    id: String,
-    /// deck, pi_rpc or process.
-    kind: String,
 }
 
 #[allow(dead_code)]
@@ -250,315 +121,6 @@ struct RenameData {
     label: String,
     /// Its title, null without one.
     title: Option<String>,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct FilterData {
-    /// Whitespace-separated terms matched against id, command and namespace.
-    query: String,
-    /// Hosts shown (empty: every host).
-    hosts: Vec<String>,
-    /// Kinds shown: deck, pi_rpc, process.
-    kinds: Vec<String>,
-    /// Only running sessions.
-    running_only: bool,
-    /// Namespace prefix (empty: any).
-    namespace: String,
-    /// One flag per kind in `kinds`.
-    kind_deck: bool,
-    kind_pi_rpc: bool,
-    kind_process: bool,
-    /// No host restriction (`hosts` is empty).
-    all_hosts: bool,
-    /// One entry per known host, e.g. for a menu's `for_each`.
-    host_items: Vec<HostItemData>,
-    /// `all`, the one host shown, or `N hosts`.
-    host_choice: String,
-    /// Options for a host select: `all`, `local`, then every known host.
-    host_choices: Vec<String>,
-    /// The filter equals the default (deck + pi_rpc, running only).
-    is_default: bool,
-    /// Rows shown, rows listed, rows hidden by the filter.
-    shown: u64,
-    total: u64,
-    hidden: u64,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct HostItemData {
-    host: String,
-    /// The host as the sidebar names it.
-    label: String,
-    /// The filter names this host.
-    checked: bool,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct LogData {
-    /// The last lines, escapes stripped.
-    lines: Vec<LogLineData>,
-    count: u64,
-    /// Lines dropped from the front (at most 5000 are kept).
-    dropped: u64,
-    truncated: bool,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum LogLineData {
-    /// A line of a process's output.
-    LogLine { key: u64, text: String },
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct ScreenData {
-    /// A screenshot has arrived.
-    loaded: bool,
-    /// The screen as text (trailing blank rows removed).
-    text: String,
-    cols: u64,
-    rows: u64,
-    seq: Option<u64>,
-    hash: Option<String>,
-    alternate: bool,
-    /// The last screenshot failed.
-    error: Option<String>,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct NoticeData {
-    /// info or error.
-    level: String,
-    /// `level` is error.
-    error: bool,
-    text: String,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct CurrentData {
-    /// Transcript items. A read-only transcript that does not start at the
-    /// beginning of the output has an `earlier` row first. Keys stay the
-    /// same when earlier output is loaded.
-    items: Vec<ItemData>,
-    /// A run is active (between agent_start and agent_settled).
-    streaming: bool,
-    /// Last `get_state` data from pi.
-    state: Value,
-    /// What extensions set with setStatus / setWidget / setTitle.
-    extension: ExtensionData,
-    /// Pending steering and follow-up messages (`queue_update`).
-    queue: QueueData,
-    /// How far the items moved down in `items` since the session opened,
-    /// by loading earlier output (negative when only the `earlier` row
-    /// went): clients keep their scroll position with it.
-    prepended: i64,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct ExtensionData {
-    /// From setStatus.
-    statuses: Vec<StatusData>,
-    /// The status texts joined with ` · `.
-    status_text: String,
-    /// From setWidget.
-    widgets: Vec<WidgetData>,
-    /// Lines of the widgets placed above / below the editor.
-    widgets_above_text: String,
-    widgets_below_text: String,
-    /// Last setTitle.
-    title: Option<String>,
-    /// Last info notify (pi shows it as a transient toast).
-    toast: Option<String>,
-    /// There is a status or an above-editor widget to show.
-    visible: bool,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct StatusData {
-    key: String,
-    text: String,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct WidgetData {
-    key: String,
-    lines: Vec<String>,
-    /// aboveEditor or belowEditor.
-    placement: String,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct QueueData {
-    steering: Vec<String>,
-    follow_up: Vec<String>,
-    /// One line per message (first line of each).
-    steering_text: String,
-    follow_up_text: String,
-    /// Something is queued.
-    pending: bool,
-}
-
-/// A transcript item; `kind` picks the template and decides the other
-/// fields. `key` is stable.
-// Only for the schema: never built.
-#[allow(dead_code, clippy::large_enum_variant)]
-#[derive(JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum ItemData {
-    /// Output not loaded yet before a read-only transcript (the first
-    /// item; loaded when scrolled to).
-    Earlier {
-        /// Always `earlier`.
-        key: String,
-        /// The earlier output is being read.
-        loading: bool,
-    },
-    User {
-        key: u64,
-        text: String,
-    },
-    Assistant {
-        key: u64,
-        /// Has text, thinking or an error, or is streaming (false for a
-        /// message that only holds tool calls).
-        has_content: bool,
-        text: String,
-        thinking: String,
-        /// The content blocks (`{type: text|thinking|toolCall, ...}`).
-        /// Only when the definition reads them (see ui-definition.md).
-        blocks: Option<Vec<Value>>,
-        /// Still streaming.
-        streaming: bool,
-        /// Created mid-stream before its message_start was seen.
-        placeholder: bool,
-        stop_reason: Option<String>,
-        error: Option<String>,
-    },
-    /// Another message (system, bashExecution, custom, ...).
-    Message {
-        key: u64,
-        role: String,
-        text: String,
-        /// The record.
-        record: Value,
-    },
-    Tool {
-        key: u64,
-        tool_call_id: String,
-        tool_name: String,
-        /// The arguments (`Null` while they stream). Only when the
-        /// definition reads them (see ui-definition.md).
-        args: Option<Value>,
-        /// The arguments as pretty JSON, or the streamed argument text.
-        args_text: String,
-        /// One-line description from the arguments (command, path, ...).
-        summary: String,
-        /// streaming, pending, running, done, error, interrupted.
-        status: String,
-        /// `running…`, `1.2 s`, `error · 85 ms`, `interrupted`, ...
-        status_text: String,
-        /// Not finished yet.
-        running: bool,
-        /// Finished (done, error or interrupted).
-        done: bool,
-        interrupted: bool,
-        /// Finished without an error.
-        succeeded: bool,
-        /// The latest partial result as sent by pi. Only when the
-        /// definition reads it (see ui-definition.md).
-        partial: Option<Value>,
-        /// The final result as sent by pi, when the definition reads
-        /// `result`. When it reads only `result.content` with an `images`
-        /// node, `{"content": [...]}` with just the image blocks, and absent
-        /// without images (see ui-definition.md).
-        result: Option<Value>,
-        /// Text of the result (or partial result), at most 200 lines.
-        result_text: String,
-        /// First line of the result text.
-        result_preview: String,
-        /// The result is an error.
-        is_error: bool,
-        duration_ms: Option<u64>,
-        /// `85 ms`, `1.2 s`.
-        duration: Option<String>,
-        /// shell, file, agent or other, with one flag per kind.
-        tool_kind: String,
-        kind_shell: bool,
-        kind_file: bool,
-        kind_agent: bool,
-        kind_other: bool,
-        /// edit: the changes as `- old` / `+ new` lines.
-        diff_text: String,
-        has_diff: bool,
-        /// The result has image blocks (show them with an `images` node on
-        /// `item.result.content`).
-        has_images: bool,
-    },
-    /// A dialog an extension asked for (`extension_ui_request`).
-    ExtensionUi {
-        key: u64,
-        /// The request id the response must carry.
-        request_id: String,
-        /// select, confirm, input, editor, ...
-        method: String,
-        /// Request fields.
-        title: Value,
-        message: Value,
-        options: Value,
-        /// The options joined with ` · `.
-        options_text: String,
-        /// input: the request's `placeholder`.
-        input_placeholder: Value,
-        prefill: Value,
-        timeout_ms: Value,
-        /// How nursery answered (`cancelled`, ...), null while pending.
-        response: Option<String>,
-        pending: bool,
-        /// The request record.
-        record: Value,
-    },
-    /// Records shown as JSON: consecutive unknown records of one type are
-    /// grouped.
-    Raw {
-        key: u64,
-        /// The record type.
-        #[serde(rename = "type")]
-        record_type: Value,
-        /// Why it is shown raw.
-        reason: String,
-        /// How many records, whether more than one, all of them and the
-        /// last one.
-        count: u64,
-        grouped: bool,
-        records: Vec<Value>,
-        record: Value,
-    },
-    /// A line that is not JSON.
-    Text {
-        key: u64,
-        text: String,
-    },
-    /// A message from nursery (e.g. a failed command).
-    Notice {
-        key: u64,
-        /// info, warning, error, with one flag per level.
-        level: String,
-        is_warning: bool,
-        is_info: bool,
-        is_error: bool,
-        text: String,
-    },
 }
 
 #[allow(dead_code)]
@@ -650,14 +212,34 @@ impl Shape {
         }
         for key in ["anyOf", "oneOf"] {
             if let Some(variants) = o.get(key).and_then(Value::as_array) {
-                let mut shapes: Vec<Shape> = variants
+                let mut shapes = Vec::new();
+                for v in variants
                     .iter()
                     .filter(|v| v.get("type").and_then(Value::as_str) != Some("null"))
-                    .map(|v| Self::build(v, defs, depth + 1))
-                    .collect();
+                {
+                    match Self::build(v, defs, depth + 1) {
+                        // A union of unions (a list item type made of
+                        // other item types) is one union.
+                        Shape::Union(inner) => shapes.extend(inner),
+                        s => shapes.push(s),
+                    }
+                }
+                let leaves =
+                    !shapes.is_empty() && shapes.iter().all(|s| matches!(s, Shape::Leaf(_)));
                 return match shapes.len() {
                     1 => shapes.remove(0),
                     _ if shapes.contains(&Shape::Any) => Shape::Any,
+                    // Constants (an enum whose values are documented one
+                    // by one): a leaf of their types.
+                    _ if leaves => Shape::Leaf(
+                        shapes
+                            .into_iter()
+                            .flat_map(|s| match s {
+                                Shape::Leaf(types) => types,
+                                _ => BTreeSet::new(),
+                            })
+                            .collect(),
+                    ),
                     _ => Shape::Union(shapes),
                 };
             }

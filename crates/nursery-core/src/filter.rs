@@ -7,8 +7,9 @@
 
 use std::borrow::Borrow;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::sessions::{SessionKind, classify, command_text, host_label};
 use crate::transport::SessionInfo;
@@ -183,15 +184,25 @@ impl Filter {
         Ok(())
     }
 
-    /// `$.filter`: the criteria, one flag per kind, the host choice for a
-    /// host select (`all`, or the one host chosen) and its options (`all`,
-    /// `local`, known hosts, hosts seen in the list), and the counts.
+    /// `$.filter` as JSON (see [`Self::data`]).
     pub fn to_value<S: Borrow<SessionInfo>>(
         &self,
         list: &[S],
         hosts: &[String],
         shown: usize,
     ) -> Value {
+        serde_json::to_value(self.data(list, hosts, shown)).expect("the filter serializes")
+    }
+
+    /// `$.filter`: the criteria, one flag per kind, the host choice for a
+    /// host select (`all`, or the one host chosen) and its options (`all`,
+    /// `local`, known hosts, hosts seen in the list), and the counts.
+    pub fn data<S: Borrow<SessionInfo>>(
+        &self,
+        list: &[S],
+        hosts: &[String],
+        shown: usize,
+    ) -> FilterData<'_> {
         let mut choices = vec![ALL_HOSTS.to_owned(), "local".to_owned()];
         for h in hosts
             .iter()
@@ -208,36 +219,78 @@ impl Filter {
             many => format!("{} hosts", many.len()),
         };
         let has = |k: SessionKind| self.kinds.contains(&k);
-        let host_items: Vec<Value> = choices
+        let host_items = choices
             .iter()
             .filter(|h| *h != ALL_HOSTS)
-            .map(|h| {
-                json!({
-                    "host": h,
-                    "label": host_label(h),
-                    "checked": self.hosts.contains(h),
-                })
+            .map(|h| HostItemData {
+                host: h.clone(),
+                label: host_label(h),
+                checked: self.hosts.contains(h),
             })
             .collect();
-        json!({
-            "all_hosts": self.hosts.is_empty(),
-            "host_items": host_items,
-            "query": self.query,
-            "hosts": self.hosts,
-            "kinds": self.kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
-            "running_only": self.running_only,
-            "namespace": self.namespace,
-            "kind_deck": has(SessionKind::Deck),
-            "kind_pi_rpc": has(SessionKind::PiRpc),
-            "kind_process": has(SessionKind::Process),
-            "host_choice": host_choice,
-            "host_choices": choices,
-            "is_default": *self == Filter::default(),
-            "shown": shown,
-            "total": list.len(),
-            "hidden": list.len() - shown.min(list.len()),
-        })
+        FilterData {
+            all_hosts: self.hosts.is_empty(),
+            host_items,
+            query: &self.query,
+            hosts: &self.hosts,
+            kinds: &self.kinds,
+            running_only: self.running_only,
+            namespace: &self.namespace,
+            kind_deck: has(SessionKind::Deck),
+            kind_pi_rpc: has(SessionKind::PiRpc),
+            kind_process: has(SessionKind::Process),
+            host_choice,
+            host_choices: choices,
+            is_default: *self == Filter::default(),
+            shown,
+            total: list.len(),
+            hidden: list.len() - shown.min(list.len()),
+        }
     }
+}
+
+/// `$.filter`: the session list filter (persisted in
+/// `~/.config/nursery/state.json`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FilterData<'a> {
+    /// No host restriction (`hosts` is empty).
+    all_hosts: bool,
+    /// One entry per known host, e.g. for a menu's `for_each`.
+    host_items: Vec<HostItemData>,
+    /// Whitespace-separated terms matched against id, command and namespace.
+    query: &'a str,
+    /// Hosts shown (empty: every host).
+    hosts: &'a [String],
+    /// Kinds shown: deck, pi_rpc, process.
+    kinds: &'a [SessionKind],
+    /// Only running sessions.
+    running_only: bool,
+    /// Namespace prefix (empty: any).
+    namespace: &'a str,
+    /// One flag per kind in `kinds`.
+    kind_deck: bool,
+    kind_pi_rpc: bool,
+    kind_process: bool,
+    /// `all`, the one host shown, or `N hosts`.
+    host_choice: String,
+    /// Options for a host select: `all`, `local`, then every known host.
+    host_choices: Vec<String>,
+    /// The filter equals the default (deck + pi_rpc, running only).
+    is_default: bool,
+    /// Rows shown, rows listed, rows hidden by the filter.
+    shown: usize,
+    total: usize,
+    hidden: usize,
+}
+
+/// A known host in `$.filter.host_items`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HostItemData {
+    host: String,
+    /// The host as the sidebar names it.
+    label: String,
+    /// The filter names this host.
+    checked: bool,
 }
 
 fn unknown_field(f: &str) -> String {
@@ -278,6 +331,7 @@ impl DeckState {
 mod tests {
     use super::*;
     use crate::transport::parse_list as parse_rows;
+    use serde_json::json;
 
     fn row(host: &str, id: &str, ns: &str, state: &str, cmd: &[&str]) -> SessionInfo {
         SessionInfo::from_value(json!({

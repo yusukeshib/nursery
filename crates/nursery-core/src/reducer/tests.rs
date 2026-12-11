@@ -1,5 +1,6 @@
 use super::*;
 use crate::framing::Framer;
+use crate::ui::DataUses;
 
 const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/pi-session.jsonl");
 /// Recorded on yusuke-t4-3 (pi 1.9.0): a shell tool call with output, a read

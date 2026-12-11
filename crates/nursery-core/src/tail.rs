@@ -27,7 +27,9 @@ use futures::AsyncReadExt as _;
 use futures::channel::mpsc::UnboundedSender;
 use futures::future::{Either, FutureExt as _, select};
 use futures::pin_mut;
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::framing::{Frame, Framer};
 use crate::reducer::NoticeLevel;
@@ -35,6 +37,7 @@ use crate::sync::{
     ConnState, EndSignal, RETRY_MIN, Update, ended, next_delay, status_with_retries,
 };
 use crate::transport::{SessionRef, SessionStatus, Transport};
+use crate::ui::data::const_str;
 
 /// Bytes of a Log line kept (the rest is dropped; the Log view shows
 /// [`MAX_LINE_CHARS`] characters anyway).
@@ -249,20 +252,66 @@ impl LogBuffer {
         }
     }
 
-    /// `$.log`: `lines` (`{key, kind: "log_line", text}`), `count`,
-    /// `dropped` and `truncated` (lines were dropped from the front).
+    /// `$.log` as JSON (see [`Self::data`]).
     pub fn to_value(&self) -> Value {
-        json!({
-            "lines": self
-                .lines
-                .iter()
-                .map(|(k, t)| json!({"key": k, "kind": "log_line", "text": t}))
-                .collect::<Vec<_>>(),
-            "count": self.lines.len(),
-            "dropped": self.dropped,
-            "truncated": self.dropped > 0,
-        })
+        serde_json::to_value(self.data(true)).expect("the log serializes")
     }
+
+    /// `$.log`, with its `lines` only when `with_lines` (else none, the
+    /// counts stay).
+    pub fn data(&self, with_lines: bool) -> LogData<'_> {
+        let lines = if with_lines {
+            self.lines
+                .iter()
+                .map(|(key, text)| LogLineData {
+                    key: *key,
+                    kind: LogLineKind,
+                    text,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        LogData {
+            lines,
+            count: self.lines.len(),
+            dropped: self.dropped,
+            truncated: self.dropped > 0,
+        }
+    }
+}
+
+const_str!(LogLineKind = "log_line");
+
+/// `$.log`: the open process session's Log view.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LogData<'a> {
+    /// The last lines, escapes stripped.
+    lines: Vec<LogLineData<'a>>,
+    count: usize,
+    /// Lines dropped from the front (at most 5000 are kept).
+    dropped: u64,
+    truncated: bool,
+}
+
+impl LogData<'static> {
+    /// No log (no process is open).
+    pub fn empty() -> Self {
+        Self {
+            lines: Vec::new(),
+            count: 0,
+            dropped: 0,
+            truncated: false,
+        }
+    }
+}
+
+/// A line of a process's output.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LogLineData<'a> {
+    key: u64,
+    kind: LogLineKind,
+    text: &'a str,
 }
 
 /// The lines of a session's output before `until`, reading from about
@@ -499,6 +548,7 @@ mod tests {
     use super::*;
     use crate::protocol::Line;
     use crate::reducer::{Transcript, apply};
+    use serde_json::json;
 
     fn texts(frames: &[Frame]) -> Vec<String> {
         frames
