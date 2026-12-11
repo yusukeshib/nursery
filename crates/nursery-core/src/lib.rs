@@ -10,8 +10,11 @@
 //! - [`sessions`]: the session list across hosts, session kinds and
 //!   new-session specs.
 //! - [`filter`]: session list filters and the persisted deck state.
+//! - [`engine`]: all state and behavior below the views, and its control
+//!   protocol.
 //! - [`ui`]: UI definition model, validation, bindings, templates, schema.
 
+pub mod engine;
 pub mod filter;
 pub mod framing;
 pub mod protocol;

@@ -5051,6 +5051,7 @@ name = "nursery-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-executor",
  "async-io",
  "async-process",
  "futures",
