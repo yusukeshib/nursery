@@ -103,7 +103,10 @@ Decide details from these.
   first 10 lines of its result. Lines left out are named in quiet text,
   `... (N more lines)` below or, for `bash`, `... (N earlier lines)`
   above. So a running tool grows by a few lines at most, and the
-  transcript does not jump. Images in a
+  transcript does not jump. A call that states its purpose in a
+  `description` argument, whatever the tool, shows that description as
+  its summary and, collapsed, the header alone; its command, other
+  arguments and result are in the body. Images in a
   result (e.g. `read` of a screenshot) show below the header even while it
   is collapsed, as in pi's TUI. Clicking an image opens a preview sheet
   with the image as large as fits the window (its aspect kept); Esc, a

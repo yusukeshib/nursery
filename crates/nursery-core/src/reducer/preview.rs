@@ -12,6 +12,10 @@
 //! - any other tool: the first 10 lines of the result
 //!   (`FALLBACK_PREVIEW_LINES`).
 //!
+//! A call that states its purpose in a `description` argument, whatever
+//! the tool, shows nothing: its header carries the description, and its
+//! arguments and result are in the body.
+//!
 //! The lines left out are named by pi's hint, `... (N more lines)` or, for
 //! the tail of `bash`, `... (N earlier lines)` above the lines.
 
@@ -53,6 +57,9 @@ enum Pick {
 /// The preview of tool `name` with arguments `args` and result (or partial
 /// result) text `result`.
 pub fn tool_preview(name: &str, args: &Value, result: &str, is_error: bool) -> Preview {
+    if super::tool_description(args).is_some() {
+        return Preview::default();
+    }
     let (source, pick): (&str, Pick) = match name {
         "edit" | "read" if !is_error => ("", Pick::None),
         "write" if !is_error => (
@@ -167,6 +174,27 @@ mod tests {
             tool_preview("x", &json!({}), "\n\n", false),
             Preview::default()
         );
+    }
+
+    #[test]
+    fn a_described_call_shows_only_the_header() {
+        let described = json!({"command": "make", "description": "Build it"});
+        for is_error in [false, true] {
+            assert_eq!(
+                tool_preview("run", &described, &numbered(30), is_error),
+                Preview::default()
+            );
+        }
+        // The same call without a description keeps the fallback preview,
+        // and so does one whose description is blank.
+        for args in [
+            json!({"command": "make"}),
+            json!({"command": "make", "description": "  \n "}),
+        ] {
+            let p = tool_preview("run", &args, &numbered(30), false);
+            assert_eq!(p.text.lines().count(), 10, "{args}");
+            assert_eq!(p.hint, "... (20 more lines)", "{args}");
+        }
     }
 
     #[test]

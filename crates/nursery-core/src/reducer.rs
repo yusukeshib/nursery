@@ -944,8 +944,22 @@ fn cap_lines(s: &str, max_lines: usize, max_chars: usize) -> String {
     out
 }
 
-/// A one-line description of a tool call from its arguments.
+/// The purpose a tool call states in its arguments: a `description`
+/// string, trimmed, when it is not empty. Any tool's call can have one.
+fn tool_description(args: &Value) -> Option<&str> {
+    args.get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+}
+
+/// A one-line description of a tool call from its arguments: the
+/// description it states (see [`tool_description`]), else its command,
+/// path, pattern, ...
 fn tool_summary(args: &Value, stream: &str) -> String {
+    if let Some(d) = tool_description(args) {
+        return one_line(d, 120);
+    }
     const KEYS: &[&str] = &[
         "command",
         "path",
