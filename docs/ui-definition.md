@@ -138,7 +138,7 @@ refused.
   template). Items without a template show as
   a collapsed raw-JSON row, so new pi record types stay visible.
 - **Actions** (a name, or an object with `name` and arguments):
-  `send_prompt`, `abort`, `send_rpc`, `open_session`, `new_session`,
+  `send_prompt`, `abort`, `dequeue`, `send_rpc`, `open_session`, `new_session`,
   `stop_session`, `cancel_stop`, `rename_session`, `set_filter`, `toggle_filter`,
   `reset_filter`, `toggle_host`, `set_tag`, `set_view`, and the window-only
   `begin_new_session` / `cancel_new_session` (the New Session sheet) and
@@ -168,7 +168,12 @@ refused.
   then. `send_prompt`, `abort` and `send_rpc` are refused (with a
   transcript notice) unless the session is controlled and live
   (`$.session.connected`); the composer's text stays until the prompt is
-  written. ⌘. runs `abort` only while `$.session.can_abort`. A confirming
+  written. `abort` interrupts as pi's Esc does (`clear_queue`, then
+  `abort`) and `dequeue` only takes the queue (`clear_queue`); the texts
+  taken go back to the composer (the first `autofocus` textarea), before
+  its text. ⌘., and Esc in the composer with nothing to dismiss, run
+  `abort` only while `$.session.can_abort`; ⌥↑ in the composer runs
+  `dequeue`. A confirming
   `stop_session` less than 500 ms after the first is ignored (the second
   click of a double-click); the Stop stays pending.
 - **Data model**: `$.sessions` (the sidebar: a `host` item per host, then

@@ -331,6 +331,10 @@ pub struct QueueData<'a> {
     /// One line per message (first line of each).
     steering_text: String,
     follow_up_text: String,
+    /// Every queued message on a line of its own (its first line, cut at
+    /// 200 characters), as pi's TUI lists them: `Steering: …` lines, then
+    /// `Follow-up: …` lines.
+    text: String,
     /// Something is queued.
     pending: bool,
 }
@@ -510,7 +514,19 @@ impl Transcript {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        let text = q
+            .steering
+            .iter()
+            .map(|m| format!("Steering: {}", one_line(m, 200)))
+            .chain(
+                q.follow_up
+                    .iter()
+                    .map(|m| format!("Follow-up: {}", one_line(m, 200))),
+            )
+            .collect::<Vec<_>>()
+            .join("\n");
         QueueData {
+            text,
             steering: &q.steering,
             follow_up: &q.follow_up,
             steering_text: lines(&q.steering),

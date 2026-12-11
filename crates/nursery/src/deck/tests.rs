@@ -800,6 +800,135 @@ fn abort_key_follows_can_abort(cx: &mut TestAppContext) {
     assert_eq!(aborts(), 1, "only the abort while it could abort");
 }
 
+/// Esc in the composer (when there is nothing to dismiss), ⌘. and the
+/// Interrupt button interrupt the run as pi does: `clear_queue`, then
+/// `abort`, and the queued texts go back to the composer before its text,
+/// the cursor at the end. ⌥↑ takes them back without aborting.
+#[gpui_kit::test]
+fn interrupt_puts_the_queue_back_in_the_composer(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::Position;
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    live_s1(cx, &view, &fake);
+    redraw(cx, &view);
+    let count = |ty: &str| fake.log(|l| l.writes.iter().filter(|w| w["type"] == ty).count());
+    // pi answers the last clear_queue.
+    let answer = |steering: Value, follow_up: Value| {
+        let id = fake.log(|l| {
+            l.writes
+                .iter()
+                .rev()
+                .find(|w| w["type"] == "clear_queue")
+                .map(|w| w["id"].clone())
+                .unwrap()
+        });
+        fake.output(
+            &json!({"type": "response", "command": "clear_queue", "id": id,
+            "success": true, "data": {"steering": steering, "followUp": follow_up}}),
+        );
+    };
+
+    // No run: Esc interrupts nothing.
+    assert!(focused(cx, &view, "input"));
+    cx.simulate_keystrokes("escape");
+    redraw(cx, &view);
+    assert_eq!(count("clear_queue") + count("abort"), 0);
+
+    fake.output(&json!({"type": "agent_start"}));
+    settle(cx, &view, "the run", |v, _| {
+        v.data()["session"]["can_abort"] == true
+    });
+    // A sheet is open: Esc closes it and interrupts nothing.
+    action(
+        cx,
+        &view,
+        json!({"name": "begin_new_session", "host": "local"}),
+        None,
+    );
+    redraw(cx, &view);
+    cx.simulate_keystrokes("escape");
+    redraw(cx, &view);
+    assert_eq!(data(cx, &view)["deck"]["new_session"], Value::Null);
+    assert_eq!(count("clear_queue") + count("abort"), 0);
+    // The Filter has focus: Esc there does not interrupt either.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.on_focus_filter(&super::FocusFilter, window, cx)
+        })
+    });
+    redraw(cx, &view);
+    cx.simulate_keystrokes("escape");
+    redraw(cx, &view);
+    assert_eq!(count("clear_queue") + count("abort"), 0);
+
+    // Esc in the composer: clear_queue, then abort; the texts come back
+    // before the draft.
+    let input = view.read_with(cx, |v, _| v.inputs["input"].clone());
+    cx.update(|window, cx| input.update(cx, |s, cx| s.focus(window, cx)));
+    set_input(cx, &view, "input", "draft");
+    cx.simulate_keystrokes("escape");
+    settle(cx, &view, "the interrupt", |_, _| {
+        count("clear_queue") == 1 && count("abort") == 1
+    });
+    let order: Vec<Value> = fake.log(|l| {
+        l.writes
+            .iter()
+            .map(|w| w["type"].clone())
+            .filter(|t| t == "clear_queue" || t == "abort")
+            .collect()
+    });
+    assert_eq!(order, [json!("clear_queue"), json!("abort")]);
+    answer(json!(["one"]), json!(["two\nlines"]));
+    settle(cx, &view, "the restored texts", |v, cx| {
+        v.inputs["input"].read(cx).value() == "one\n\ntwo\nlines\n\ndraft"
+    });
+    view.read_with(cx, |v, cx| {
+        assert_eq!(
+            v.inputs["input"].read(cx).cursor_position(),
+            Position::new(5, 5)
+        )
+    });
+
+    // ⌥↑: clear_queue only.
+    set_input(cx, &view, "input", "");
+    cx.simulate_keystrokes("alt-up");
+    settle(cx, &view, "the dequeue", |_, _| count("clear_queue") == 2);
+    answer(json!(["three"]), json!([]));
+    settle(cx, &view, "the dequeued text", |v, cx| {
+        v.inputs["input"].read(cx).value() == "three"
+    });
+    assert_eq!(count("abort"), 1);
+    // Nothing queued: said so, the text stays.
+    cx.simulate_keystrokes("alt-up");
+    settle(cx, &view, "the second dequeue", |_, _| {
+        count("clear_queue") == 3
+    });
+    answer(json!([]), json!([]));
+    settle(cx, &view, "the notice", |v, _| {
+        v.local_notice.as_deref() == Some("No queued messages to restore")
+    });
+    assert_eq!(input_text(cx, &view, "input"), "three");
+
+    // The Interrupt button and ⌘. do the same as Esc.
+    action(cx, &view, json!("abort"), None);
+    settle(cx, &view, "the button's interrupt", |_, _| {
+        count("clear_queue") == 4 && count("abort") == 2
+    });
+    answer(json!(["four"]), json!([]));
+    settle(cx, &view, "the button's texts", |v, cx| {
+        v.inputs["input"].read(cx).value() == "four\n\nthree"
+    });
+    cx.simulate_keystrokes("cmd-.");
+    settle(cx, &view, "⌘.'s interrupt", |_, _| {
+        count("clear_queue") == 5 && count("abort") == 3
+    });
+    answer(json!([]), json!(["five"]));
+    settle(cx, &view, "⌘.'s texts", |v, cx| {
+        v.inputs["input"].read(cx).value() == "five\n\nfour\n\nthree"
+    });
+}
+
 /// A patch that does not apply makes the window subscribe again: the next
 /// snapshot replaces its copy of the data model.
 #[gpui_kit::test]

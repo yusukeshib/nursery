@@ -43,8 +43,8 @@ pub enum Method {
 /// ([`crate::ui::action::ActionSpec`]) resolve to these (or to window-only
 /// ones).
 ///
-/// Actions on the open session (`send_prompt`, `abort`, `send_rpc`,
-/// `set_view`, `load_earlier`) name it with `host` and `id`; the engine
+/// Actions on the open session (`send_prompt`, `abort`, `dequeue`,
+/// `send_rpc`, `set_view`, `load_earlier`) name it with `host` and `id`; the engine
 /// refuses them when another session is open (the client's view of the open
 /// session can lag behind the engine's).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,8 +92,21 @@ pub enum Action {
         id: String,
         text: String,
     },
-    /// Abort the open session's run.
+    /// Interrupt the open session's run as pi's TUI does (Esc): send
+    /// `clear_queue`, then `abort` (also when `clear_queue` fails; `abort`
+    /// alone would go on with the queued messages). The reply holds the
+    /// texts taken from the queue, for the client to put back in its
+    /// editor: `{"steering": [...], "follow_up": [...]}` (empty when
+    /// `clear_queue` failed, which is a transcript notice). An error only
+    /// when neither command was written.
     Abort {
+        host: String,
+        id: String,
+    },
+    /// Take the queued steering and follow-up messages back without
+    /// interrupting (pi's `app.message.dequeue`, Alt+Up): send
+    /// `clear_queue`; the reply holds their texts as for [`Action::Abort`].
+    Dequeue {
         host: String,
         id: String,
     },
@@ -147,6 +160,7 @@ impl Action {
         match self {
             Action::SendPrompt { host, id, .. }
             | Action::Abort { host, id }
+            | Action::Dequeue { host, id }
             | Action::SendRpc { host, id, .. }
             | Action::SetView { host, id, .. }
             | Action::LoadEarlier { host, id } => Some((host, id)),
@@ -246,6 +260,13 @@ mod tests {
                 },
             ),
             (
+                json!({"name": "dequeue", "host": "local", "id": "x"}),
+                Action::Dequeue {
+                    host: "local".into(),
+                    id: "x".into(),
+                },
+            ),
+            (
                 json!({"name": "send_rpc", "host": "local", "id": "x", "rpc": {"type": "get_state"}}),
                 Action::SendRpc {
                     host: "local".into(),
@@ -303,6 +324,7 @@ mod tests {
             json!({"name": "set_view"}),
             // The open session's actions name it.
             json!({"name": "abort"}),
+            json!({"name": "dequeue"}),
             json!({"name": "send_prompt", "text": "hi"}),
             json!({"name": "load_earlier"}),
             json!({"name": "fly"}),

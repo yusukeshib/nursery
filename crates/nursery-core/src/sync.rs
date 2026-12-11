@@ -200,7 +200,7 @@ pub(crate) async fn ended(end: EndSignal) -> SessionStatus {
 
 /// A prefix for command ids that no other client uses: responses are
 /// matched by id, and every client of a session sees every response.
-fn client_prefix() -> String {
+pub(crate) fn client_prefix() -> String {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u32(std::process::id());
     format!("nursery-{:08x}", h.finish() as u32)

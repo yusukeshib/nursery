@@ -297,8 +297,8 @@
                 "gap": 2,
                 "visible": "$.current.queue.pending",
                 "children": [
-                  { "id": "queue-steering-text", "type": "text", "text": "Steering: {{ $.current.queue.steering_text }}", "style": "caption", "truncate": true, "visible": "$.current.queue.steering" },
-                  { "id": "queue-follow-up-text", "type": "text", "text": "Queued: {{ $.current.queue.follow_up_text }}", "style": "caption", "truncate": true, "visible": "$.current.queue.follow_up" }
+                  { "id": "queue-text", "type": "text", "text": "{{ $.current.queue.text }}", "style": "caption" },
+                  { "id": "queue-hint", "type": "text", "text": "↳ ⌥↑ to edit all queued messages", "style": "caption" }
                 ]
               },
               { "id": "extension-widgets-above", "type": "text", "text": "{{ $.current.extension.widgets_above_text }}", "style": "code_tertiary", "visible": "$.current.extension.widgets_above_text" },
@@ -321,7 +321,7 @@
                   },
                   { "id": "send", "type": "button", "label": "Send", "variant": "default", "action": { "name": "send_prompt", "input": "input" }, "visible": "!$.current.streaming", "disabled": "!$.session.connected" },
                   { "id": "steer", "type": "button", "label": "Steer", "variant": "bordered", "action": { "name": "send_prompt", "input": "input" }, "visible": "$.current.streaming", "disabled": "!$.session.connected" },
-                  { "id": "abort", "type": "button", "label": "Stop Run", "variant": "bordered", "tooltip": "Abort the current run (⌘.)", "action": "abort", "visible": "$.session.can_abort" }
+                  { "id": "abort", "type": "button", "label": "Interrupt", "variant": "bordered", "tooltip": "Interrupt the current run (Esc, ⌘.); queued messages return to the composer", "action": "abort", "visible": "$.session.can_abort" }
                 ]
               },
               { "id": "extension-widgets-below", "type": "text", "text": "{{ $.current.extension.widgets_below_text }}", "style": "code_tertiary", "visible": "$.current.extension.widgets_below_text" },

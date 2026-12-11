@@ -343,6 +343,9 @@ pub mod command {
     pub fn abort() -> Value {
         json!({"type": "abort"})
     }
+    pub fn clear_queue() -> Value {
+        json!({"type": "clear_queue"})
+    }
     pub fn get_state() -> Value {
         json!({"type": "get_state"})
     }

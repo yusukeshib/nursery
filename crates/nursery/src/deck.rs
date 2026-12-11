@@ -12,7 +12,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use futures::StreamExt as _;
 use gpui_kit::component::input::{
-    Delete, Enter, InputEvent, MoveToNextWord, MoveToPreviousWord, TextareaState,
+    Delete, Enter, InputEvent, MoveToNextWord, MoveToPreviousWord, Position, TextareaState,
 };
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::{Icon, IconName, Sizable as _};
@@ -55,8 +55,12 @@ actions!(
         NewSessionSheet,
         /// Close the sheet (Esc).
         Dismiss,
-        /// Abort the run of the open session (⌘.).
+        /// Interrupt the run of the open session (⌘., and Esc in the
+        /// composer): its queued messages go back to the composer.
         AbortRun,
+        /// Put the open session's queued messages back in the composer
+        /// (⌥↑, pi's `app.message.dequeue`).
+        DequeueMessages,
         /// Focus the sidebar filter (⌘F).
         FocusFilter,
         /// One text size step up (⌘+).
@@ -114,6 +118,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-w", KillWordBackward, input),
         KeyBinding::new("ctrl-y", Yank, input),
         KeyBinding::new("ctrl-d", Delete, input),
+        KeyBinding::new("alt-up", DequeueMessages, input),
         KeyBinding::new("alt-b", MoveToPreviousWord, input),
         KeyBinding::new("alt-f", MoveToNextWord, input),
         // ⌥Return inserts a line break, as ⇧Return does.
@@ -136,6 +141,12 @@ enum Then {
     Nothing,
     /// Clear the textarea (its prompt was sent).
     ClearInput(Entity<TextareaState>),
+    /// Put the texts taken from the queue (`abort`, `dequeue`) back in the
+    /// composer; `dequeue` says when there were none.
+    RestoreQueue {
+        composer: Option<Entity<TextareaState>>,
+        dequeue: bool,
+    },
     /// Set controls to the values they bind to, once the data shows them.
     ReapplyWidgets,
     /// Earlier output was loaded (or not).
@@ -823,6 +834,22 @@ impl DeckView {
             (Then::ClearInput(state), Ok(_)) => {
                 state.update(cx, |s, cx| s.set_value("", window, cx));
             }
+            (Then::RestoreQueue { composer, dequeue }, Ok(r)) => {
+                let texts = queued_texts(&r);
+                if texts.is_empty() {
+                    if dequeue {
+                        self.set_local_notice("No queued messages to restore", cx);
+                    }
+                    return;
+                }
+                let Some(state) = composer else { return };
+                state.update(cx, |s, cx| {
+                    let text = restored_text(&texts, &s.value());
+                    let end = text_end(&text);
+                    s.set_value(text, window, cx);
+                    s.set_cursor_position(end, window, cx);
+                });
+            }
             (Then::ReapplyWidgets, Ok(r)) => {
                 let rev = r["rev"].as_u64().unwrap_or(0);
                 if self.rev >= rev {
@@ -908,6 +935,14 @@ impl DeckView {
             }
             // Controls that show the filter take its values again.
             Action::ResetFilter => Then::ReapplyWidgets,
+            // The queued messages go back to the textarea that ran it, or
+            // the composer.
+            Action::Abort { .. } | Action::Dequeue { .. } => Then::RestoreQueue {
+                composer: default_input
+                    .and_then(|id| self.inputs.get(id).cloned())
+                    .or_else(|| self.composer_state()),
+                dequeue: matches!(action, Action::Dequeue { .. }),
+            },
             _ => Then::Nothing,
         };
         self.send_action(action, then, cx);
@@ -1137,25 +1172,79 @@ impl DeckView {
         {
             // A sheet the data shows: its `dismiss` action closes it.
             self.run_action(&dismiss, None, None, window, cx);
+        } else if self.can_abort() && self.composer_focused(window, cx) {
+            // Nothing else to dismiss: Esc in the composer interrupts the
+            // run, as in pi.
+            self.interrupt(cx);
         } else {
             cx.propagate();
         }
     }
 
-    /// ⌘.: aborts the open session's run while it can be aborted.
+    /// ⌘.: interrupts the open session's run while it can be aborted.
     fn on_abort_run(&mut self, _: &AbortRun, _: &mut Window, cx: &mut Context<Self>) {
-        if self.data["session"]["can_abort"] == true
-            && let Some(s) = self.current_session()
-        {
-            self.send_action(
-                Action::Abort {
+        if self.can_abort() {
+            self.interrupt(cx);
+        }
+    }
+
+    /// ⌥↑ in the composer: its queued messages go back to it.
+    fn on_dequeue_messages(
+        &mut self,
+        _: &DequeueMessages,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let composer = self.composer(cx);
+        let focused = composer
+            .as_ref()
+            .is_some_and(|c| c.read(cx).focus_handle(cx).is_focused(window));
+        match self.current_session() {
+            Some(s) if focused => self.send_action(
+                Action::Dequeue {
                     host: s.host,
                     id: s.id,
                 },
-                Then::Nothing,
+                Then::RestoreQueue {
+                    composer,
+                    dequeue: true,
+                },
                 cx,
-            );
+            ),
+            _ => cx.propagate(),
         }
+    }
+
+    /// The open session has a run to abort.
+    fn can_abort(&self) -> bool {
+        self.data["session"]["can_abort"] == true
+    }
+
+    /// The composer has focus (and can take it: see [`Self::composer`]).
+    fn composer_focused(&self, window: &Window, cx: &App) -> bool {
+        self.composer(cx)
+            .is_some_and(|c| c.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// Interrupts the open session's run as pi does: its queued messages
+    /// are taken (`clear_queue`) and go back to the composer, then it is
+    /// aborted.
+    fn interrupt(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.current_session() else {
+            return;
+        };
+        let composer = self.composer_state();
+        self.send_action(
+            Action::Abort {
+                host: s.host,
+                id: s.id,
+            },
+            Then::RestoreQueue {
+                composer,
+                dequeue: false,
+            },
+            cx,
+        );
     }
 
     fn on_focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
@@ -1217,6 +1306,21 @@ impl DeckView {
     }
 
     // -- Composer focus -------------------------------------------------------
+
+    /// The composer's state (the first `autofocus` textarea of the
+    /// definition), shown or not: the queued messages go back to it even
+    /// while a sheet hides it.
+    fn composer_state(&self) -> Option<Entity<TextareaState>> {
+        let mut textareas = Vec::new();
+        collect(
+            &self.definition.layout,
+            &mut textareas,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        let (id, _) = textareas.into_iter().find(|(_, p)| p.autofocus)?;
+        self.inputs.get(&id).cloned()
+    }
 
     /// The composer (the first `autofocus` textarea) while it can take
     /// focus: shown and enabled, with no sheet and no preview open.
@@ -1977,6 +2081,37 @@ fn sheet_textarea(node: &Node, scope: Scope<'_>) -> Option<String> {
 }
 
 /// `session`'s title from its sidebar row in `data`.
+/// The texts an `abort` or `dequeue` reply says were taken from the
+/// queue: steering, then follow-up messages.
+fn queued_texts(reply: &Value) -> Vec<String> {
+    ["steering", "follow_up"]
+        .iter()
+        .filter_map(|k| reply[*k].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The composer's text with the queued messages put back, as pi's TUI
+/// does: the messages, then the text it held, separated by blank lines
+/// (blank parts dropped).
+fn restored_text(queued: &[String], current: &str) -> String {
+    let queued = queued.join("\n\n");
+    [queued.as_str(), current]
+        .into_iter()
+        .filter(|t| !t.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The position after the last character of `text`.
+fn text_end(text: &str) -> Position {
+    let line = text.matches('\n').count();
+    let last = text.rsplit('\n').next().unwrap_or_default();
+    Position::new(line as u32, last.chars().count() as u32)
+}
+
 fn session_title(data: &Value, session: &SessionRef) -> Option<String> {
     data["sessions"]
         .as_array()?
@@ -2015,6 +2150,7 @@ impl Render for DeckView {
             .on_action(cx.listener(Self::on_new_session_sheet))
             .on_action(cx.listener(Self::on_dismiss))
             .on_action(cx.listener(Self::on_abort_run))
+            .on_action(cx.listener(Self::on_dequeue_messages))
             .on_action(cx.listener(Self::on_focus_filter))
             .on_action(cx.listener(Self::on_text_bigger))
             .on_action(cx.listener(Self::on_text_smaller))

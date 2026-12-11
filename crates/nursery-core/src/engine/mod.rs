@@ -67,7 +67,6 @@ use futures::channel::oneshot;
 use serde_json::{Value, json};
 
 use crate::filter::Filter;
-use crate::protocol::command;
 use crate::reducer::NoticeLevel;
 use crate::transport::{SessionRef, SharedTransport};
 use crate::ui::DataUses;
@@ -261,6 +260,7 @@ impl Engine {
                     | Action::RenameSession { .. }
                     | Action::SendPrompt { .. }
                     | Action::Abort { .. }
+                    | Action::Dequeue { .. }
                     | Action::SendRpc { .. }
             )
         {
@@ -283,7 +283,8 @@ impl Engine {
         }
         let result = match action {
             Action::SendPrompt { text, .. } => return self.send_prompt(&text, reply),
-            Action::Abort { .. } => return self.send(command::abort(), reply),
+            Action::Abort { .. } => return self.take_queue(true, reply),
+            Action::Dequeue { .. } => return self.take_queue(false, reply),
             Action::SendRpc { rpc, .. } => return self.send(rpc, reply),
             Action::OpenSession { host, id } => {
                 self.open_session(SessionRef::new(host, id));
