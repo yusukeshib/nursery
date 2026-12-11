@@ -933,41 +933,6 @@ pub fn one_line(s: &str, max: usize) -> String {
 const SUB_BITS: u32 = 20;
 const SUB_MASK: u64 = (1 << SUB_BITS) - 1;
 
-/// At most `max_lines` lines and about `max_chars` bytes of `s`, with a
-/// note on what was left out. A first line longer than `max_chars` is cut
-/// (`…`) rather than dropped.
-fn cap_lines(s: &str, max_lines: usize, max_chars: usize) -> String {
-    let total = s.lines().count();
-    let mut out = String::new();
-    let mut shown = 0;
-    for l in s.lines() {
-        if shown == max_lines {
-            break;
-        }
-        if out.len() + l.len() > max_chars {
-            if shown == 0 {
-                let mut end = max_chars.min(l.len());
-                while !l.is_char_boundary(end) {
-                    end -= 1;
-                }
-                out.push_str(&l[..end]);
-                out.push('…');
-                shown = 1;
-            }
-            break;
-        }
-        if shown > 0 {
-            out.push('\n');
-        }
-        out.push_str(l);
-        shown += 1;
-    }
-    if shown < total {
-        out.push_str(&format!("\n… ({} more lines)", total - shown));
-    }
-    out
-}
-
 /// The purpose a tool call states in its arguments: a `description`
 /// string, trimmed, when it is not empty. Any tool's call can have one.
 fn tool_description(args: &Value) -> Option<&str> {
@@ -975,43 +940,6 @@ fn tool_description(args: &Value) -> Option<&str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|d| !d.is_empty())
-}
-
-/// A one-line description of a tool call from its arguments: the
-/// description it states (see [`tool_description`]), else its command,
-/// path, pattern, ...
-fn tool_summary(args: &Value, stream: &str) -> String {
-    if let Some(d) = tool_description(args) {
-        return one_line(d, 120);
-    }
-    const KEYS: &[&str] = &[
-        "command",
-        "path",
-        "file_path",
-        "pattern",
-        "query",
-        "url",
-        "description",
-    ];
-    let s = match args {
-        Value::Object(o) => KEYS
-            .iter()
-            .find_map(|k| o.get(*k).and_then(Value::as_str))
-            .or_else(|| o.values().find_map(Value::as_str))
-            .map(str::to_owned)
-            .unwrap_or_else(|| args.to_string()),
-        Value::Null => stream.to_owned(),
-        other => other.to_string(),
-    };
-    one_line(&s, 120)
-}
-
-fn format_duration(ms: u64) -> String {
-    if ms < 1000 {
-        format!("{ms} ms")
-    } else {
-        format!("{:.1} s", ms as f64 / 1000.)
-    }
 }
 
 /// The links a tool result (partial or final) carries: its
@@ -1036,78 +964,6 @@ fn result_links(result: &Value) -> Option<Vec<ToolLink>> {
             })
             .collect(),
     )
-}
-
-/// Text of a tool result's `content` blocks.
-fn result_content_text(r: &Value) -> String {
-    let Some(c) = r.get("content") else {
-        return String::new();
-    };
-    match c {
-        Value::String(s) => s.clone(),
-        Value::Array(a) => a
-            .iter()
-            .cloned()
-            .map(ContentBlock::from_value)
-            .map(|b| match b {
-                ContentBlock::Text { text } => text,
-                ContentBlock::Image { mime_type } => format!("[image {mime_type}]"),
-                other => block_value(&other).to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        other => other.to_string(),
-    }
-}
-
-impl ToolItem {
-    fn status(&self) -> &'static str {
-        match self.phase {
-            ToolPhase::Streaming => "streaming",
-            ToolPhase::Pending => "pending",
-            ToolPhase::Running => "running",
-            ToolPhase::Done if self.is_error => "error",
-            ToolPhase::Done => "done",
-            ToolPhase::Interrupted => "interrupted",
-        }
-    }
-}
-
-/// What one of pi's built-in tools does, for coloring its name: `shell`
-/// (`bash`), `file` (`read`, `edit`, `write`, `grep`, `find`, `ls`), and
-/// `other` for every other tool (e.g. ones extensions add).
-pub fn tool_kind(name: &str) -> &'static str {
-    match name {
-        "bash" => "shell",
-        "read" | "edit" | "write" | "grep" | "find" | "ls" => "file",
-        _ => "other",
-    }
-}
-
-/// An edit call's changes as a diff: `- ` old lines, `+ ` new lines, a
-/// blank line between edits. Empty for other calls. Reads `edits:
-/// [{oldText, newText}]` or top-level `oldText` / `newText`.
-pub fn edit_diff(args: &Value) -> String {
-    let pair = |e: &Value| {
-        let old = e.get("oldText").or_else(|| e.get("old_string"))?.as_str()?;
-        let new = e.get("newText").or_else(|| e.get("new_string"))?.as_str()?;
-        Some((old.to_owned(), new.to_owned()))
-    };
-    let edits: Vec<(String, String)> = match args.get("edits").and_then(Value::as_array) {
-        Some(a) => a.iter().filter_map(pair).collect(),
-        None => pair(args).into_iter().collect(),
-    };
-    edits
-        .iter()
-        .map(|(old, new)| {
-            old.lines()
-                .map(|l| format!("- {l}"))
-                .chain(new.lines().map(|l| format!("+ {l}")))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n")
 }
 
 #[cfg(test)]
