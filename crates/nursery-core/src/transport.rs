@@ -53,12 +53,14 @@ impl SessionStatus {
     }
 }
 
-/// A row of `babysit list --all-hosts --json`.
+/// A row of `babysit list --json` (or of a `babysit events` snapshot).
 ///
-/// babysit 0.20.0 rows: `id`, `host` (`local` or `ts://<name>`), `namespace`,
-/// `state`, `alive`, `exit_code`, `started_at`, `last_change`, `cmd`, `note`.
-/// There is no working directory in 0.20.0; `cwd` is read when a later
-/// version adds it. `title` (babysit 0.22.0, `run --title` or `babysit
+/// babysit 0.21.0 rows: `id`, `host` (`local` or `ts://<name>`, with
+/// `--all-hosts`), `namespace`, `state`, `status`, `alive`, `exit_code`,
+/// `started_at`, `last_change`, `cmd`, `note`. `status` accounts for a dead
+/// owner (`dead`), while `state` (and `babysit status`) can still say
+/// `running` for such a session. There is no working directory; `cwd` is
+/// read when a later version adds it. `title` (babysit 0.22.0, `run --title` or `babysit
 /// title`) is a human-readable name. The whole row is kept in `raw`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
@@ -66,7 +68,9 @@ pub struct SessionInfo {
     pub host: String,
     pub id: String,
     pub namespace: Option<String>,
-    /// `running`, `exited`, `killed`, ... (`unknown` when absent).
+    /// `running`, `exited`, `killed`, `dead`, ... (`unknown` when absent):
+    /// babysit's `status`, else derived from `state` and `alive`. This is
+    /// what nursery trusts for liveness.
     pub state: String,
     pub alive: Option<bool>,
     pub exit_code: Option<i64>,
@@ -125,6 +129,26 @@ impl SessionInfo {
     pub fn is_running(&self) -> bool {
         self.state == "running"
     }
+
+    /// The row as the [`SessionStatus`] of a session that does not run
+    /// (`None` while it runs). `output_bytes` is unknown here (0).
+    pub fn ended_status(&self) -> Option<SessionStatus> {
+        (!self.is_running()).then(|| SessionStatus {
+            state: SessionState::Stopped(self.state.clone()),
+            output_bytes: 0,
+            exit_code: self.exit_code,
+        })
+    }
+}
+
+/// Parses `babysit --host HOST list --json`: every row's `host` is `host`.
+pub fn parse_host_list(json: &[u8], host: &str) -> Result<Vec<SessionInfo>> {
+    let mut rows = parse_list(json)?;
+    for r in &mut rows {
+        r.host = host.to_owned();
+        r.raw["host"] = Value::String(host.to_owned());
+    }
+    Ok(rows)
 }
 
 /// Parses `babysit list [--all-hosts] --json`. Rows without an id are skipped.
@@ -195,23 +219,28 @@ pub struct LogStream {
 }
 
 pub trait Transport: Send + Sync + 'static {
+    /// The session's state and output size. babysit 0.21.0 reports
+    /// `running` for a session whose owner died; the list row's status
+    /// ([`SessionInfo::state`]) says `dead`.
     fn status(&self, session: &SessionRef) -> impl Future<Output = Result<SessionStatus>> + Send;
     /// Streams the session output from byte `since` on, with stdin attached.
     fn attach(&self, session: &SessionRef, since: u64) -> Result<Attachment>;
-    /// Streams the session's raw output from byte `since` on and follows it
-    /// until the session exits. Read-only by construction: nothing is ever
-    /// written to the session.
-    fn log(&self, session: &SessionRef, since: u64) -> Result<LogStream>;
+    /// Streams the session's raw output from byte `since` on. With `follow`
+    /// it follows the output until the session exits; without, it ends at
+    /// the current end of the output. Read-only by construction: nothing is
+    /// ever written to the session.
+    fn log(&self, session: &SessionRef, since: u64, follow: bool) -> Result<LogStream>;
     /// The session's current rendered terminal screen.
     fn screenshot(&self, session: &SessionRef) -> impl Future<Output = Result<Screen>> + Send;
-    /// `babysit events` of `host`: a snapshot of its sessions, then their
-    /// changes, as JSON lines (see [`crate::watch`]). Transports without it
-    /// return an error and the app polls [`Self::list`] instead.
+    /// `babysit events` of `host`: `hello`, a snapshot of its sessions, then
+    /// their changes, as JSON lines (see [`crate::watch`]). A host whose
+    /// stream ends before `hello` does not have it (or is down), and its list
+    /// is polled with [`Self::list`] while that works.
     fn events(&self, host: &str) -> Result<LogStream> {
         bail!("no session events on {host}")
     }
-    /// Every session on every known host (local included), any namespace.
-    fn list(&self) -> impl Future<Output = Result<Vec<SessionInfo>>> + Send;
+    /// Every session of `host`, any namespace (rows have `host` set).
+    fn list(&self, host: &str) -> impl Future<Output = Result<Vec<SessionInfo>>> + Send;
     /// Remote hosts, as `--host` values (`local` is not included).
     fn hosts(&self) -> impl Future<Output = Result<Vec<String>>> + Send;
     fn run(&self, spec: &RunSpec) -> impl Future<Output = Result<SessionRef>> + Send;
@@ -236,10 +265,10 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 trait DynTransport: Send + Sync + 'static {
     fn dyn_status<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, SessionStatus>;
     fn dyn_attach(&self, session: &SessionRef, since: u64) -> Result<Attachment>;
-    fn dyn_log(&self, session: &SessionRef, since: u64) -> Result<LogStream>;
+    fn dyn_log(&self, session: &SessionRef, since: u64, follow: bool) -> Result<LogStream>;
     fn dyn_events(&self, host: &str) -> Result<LogStream>;
     fn dyn_screenshot<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, Screen>;
-    fn dyn_list(&self) -> BoxFuture<'_, Vec<SessionInfo>>;
+    fn dyn_list<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Vec<SessionInfo>>;
     fn dyn_hosts(&self) -> BoxFuture<'_, Vec<String>>;
     fn dyn_run<'a>(&'a self, spec: &'a RunSpec) -> BoxFuture<'a, SessionRef>;
     fn dyn_kill<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, ()>;
@@ -257,8 +286,8 @@ impl<T: Transport> DynTransport for T {
     fn dyn_attach(&self, session: &SessionRef, since: u64) -> Result<Attachment> {
         self.attach(session, since)
     }
-    fn dyn_log(&self, session: &SessionRef, since: u64) -> Result<LogStream> {
-        self.log(session, since)
+    fn dyn_log(&self, session: &SessionRef, since: u64, follow: bool) -> Result<LogStream> {
+        self.log(session, since, follow)
     }
     fn dyn_events(&self, host: &str) -> Result<LogStream> {
         self.events(host)
@@ -266,8 +295,8 @@ impl<T: Transport> DynTransport for T {
     fn dyn_screenshot<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, Screen> {
         Box::pin(self.screenshot(session))
     }
-    fn dyn_list(&self) -> BoxFuture<'_, Vec<SessionInfo>> {
-        Box::pin(self.list())
+    fn dyn_list<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Vec<SessionInfo>> {
+        Box::pin(self.list(host))
     }
     fn dyn_hosts(&self) -> BoxFuture<'_, Vec<String>> {
         Box::pin(self.hosts())
@@ -310,8 +339,8 @@ impl Transport for SharedTransport {
     fn attach(&self, session: &SessionRef, since: u64) -> Result<Attachment> {
         self.0.dyn_attach(session, since)
     }
-    fn log(&self, session: &SessionRef, since: u64) -> Result<LogStream> {
-        self.0.dyn_log(session, since)
+    fn log(&self, session: &SessionRef, since: u64, follow: bool) -> Result<LogStream> {
+        self.0.dyn_log(session, since, follow)
     }
     fn events(&self, host: &str) -> Result<LogStream> {
         self.0.dyn_events(host)
@@ -319,8 +348,8 @@ impl Transport for SharedTransport {
     async fn screenshot(&self, session: &SessionRef) -> Result<Screen> {
         self.0.dyn_screenshot(session).await
     }
-    async fn list(&self) -> Result<Vec<SessionInfo>> {
-        self.0.dyn_list().await
+    async fn list(&self, host: &str) -> Result<Vec<SessionInfo>> {
+        self.0.dyn_list(host).await
     }
     async fn hosts(&self) -> Result<Vec<String>> {
         self.0.dyn_hosts().await
@@ -522,22 +551,19 @@ impl Transport for CliTransport {
         })
     }
 
-    fn log(&self, session: &SessionRef, since: u64) -> Result<LogStream> {
+    fn log(&self, session: &SessionRef, since: u64, follow: bool) -> Result<LogStream> {
         let mut c = self.command(&session.host);
-        c.args([
-            "log",
-            "-s",
-            &session.id,
-            "--raw",
-            "--follow",
-            "--since",
-            &since.to_string(),
-        ])
-        // No stdin pipe at all: this connection cannot write to the session.
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        c.args(["log", "-s", &session.id, "--raw"]);
+        if follow {
+            c.arg("--follow");
+        }
+        c.args(["--since", &since.to_string()])
+            // No stdin pipe at all: this connection cannot write to the
+            // session.
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
         let mut child =
             spawn_clean(&mut c).with_context(|| format!("spawning {} log", self.program))?;
         let reader = child.stdout.take().expect("piped stdout");
@@ -589,10 +615,10 @@ impl Transport for CliTransport {
         parse_screenshot(&self.output(c).await?)
     }
 
-    async fn list(&self) -> Result<Vec<SessionInfo>> {
-        let mut c = async_process::Command::new(&self.program);
-        c.args(["list", "--all-hosts", "--json"]).kill_on_drop(true);
-        parse_list(&self.output(c).await?)
+    async fn list(&self, host: &str) -> Result<Vec<SessionInfo>> {
+        let mut c = self.command(host);
+        c.args(["list", "--json"]);
+        parse_host_list(&self.output(c).await?, host)
     }
 
     async fn hosts(&self) -> Result<Vec<String>> {
@@ -708,6 +734,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.state, "dead");
+    }
+
+    #[test]
+    fn host_lists_name_their_host_and_rows_tell_liveness() {
+        let rows = parse_host_list(
+            br#"[{"id":"a","state":"running","status":"dead","exit_code":null},
+                 {"id":"b","state":"running","status":"running"}]"#,
+            "ts://h",
+        )
+        .unwrap();
+        assert!(
+            rows.iter()
+                .all(|r| r.host == "ts://h" && r.raw["host"] == "ts://h")
+        );
+        // `babysit status` would say running for `a`; its row says dead.
+        assert_eq!(
+            rows[0].ended_status(),
+            Some(SessionStatus {
+                state: SessionState::Stopped("dead".into()),
+                output_bytes: 0,
+                exit_code: None,
+            })
+        );
+        assert_eq!(rows[1].ended_status(), None);
     }
 
     #[test]

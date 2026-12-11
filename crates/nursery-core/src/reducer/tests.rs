@@ -726,3 +726,53 @@ fn optional_fields_are_left_out_unless_used() {
         assert!(seen.contains(&k), "the fixture has {k}");
     }
 }
+
+#[test]
+fn cap_lines_cuts_a_long_first_line_instead_of_dropping_it() {
+    // A 30,000-character one-line result (minified JSON, a long log line).
+    let long = "a".repeat(30_000);
+    let out = cap_lines(&long, 200, 20_000);
+    assert_eq!(out.len(), 20_000 + '…'.len_utf8());
+    assert!(out.ends_with('…'));
+    assert!(!out.contains("more lines"));
+    // With more lines after it, the note counts them.
+    let out = cap_lines(&format!("{long}\nsecond\nthird"), 200, 20_000);
+    assert!(out.starts_with(&"a".repeat(20_000)));
+    assert!(
+        out.ends_with("… (2 more lines)"),
+        "{}",
+        &out[out.len() - 30..]
+    );
+    // The cut stays on a character boundary.
+    let wide = "é".repeat(15_000);
+    let out = cap_lines(&wide, 200, 20_001);
+    assert!(out.ends_with('…'));
+    assert_eq!(out.chars().filter(|c| *c == 'é').count(), 10_000);
+    // Short text is unchanged; later long lines still end the text.
+    assert_eq!(cap_lines("a\nb", 200, 20_000), "a\nb");
+    assert_eq!(
+        cap_lines(&format!("a\n{long}"), 200, 20_000),
+        "a\n… (1 more lines)"
+    );
+}
+
+#[test]
+fn keys_derive_from_their_source() {
+    let mut t = Transcript::new();
+    t.push_notice(NoticeLevel::Info, "first");
+    t.set_source(7);
+    t.push_notice(NoticeLevel::Info, "a");
+    t.push_notice(NoticeLevel::Info, "b");
+    t.set_source(7); // the same source: counting goes on
+    t.push_notice(NoticeLevel::Info, "c");
+    let keys: Vec<u64> = t.items.iter().map(|i| i.key).collect();
+    assert_eq!(
+        keys,
+        [0, 7 << SUB_BITS, (7 << SUB_BITS) | 1, (7 << SUB_BITS) | 2]
+    );
+    // Rebuilt from the same sources: the same keys.
+    let mut again = Transcript::new();
+    again.set_source(7);
+    again.push_notice(NoticeLevel::Info, "a");
+    assert_eq!(again.items[0].key, keys[1]);
+}

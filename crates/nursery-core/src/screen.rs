@@ -29,7 +29,12 @@ const MAX_CELLS: usize = 1 << 20;
 /// Parses `babysit screenshot --format json`.
 pub fn parse_screenshot(json: &[u8]) -> Result<Screen> {
     let v: Value = serde_json::from_slice(json).context("screenshot JSON")?;
-    let num = |k: &str| v.get(k).and_then(Value::as_u64).map(|n| n as usize);
+    let num = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_u64)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+    };
+    let index = |c: &Value, k: &str| usize::try_from(c.get(k)?.as_u64()?).ok();
     let cells = v
         .get("cells")
         .and_then(Value::as_array)
@@ -39,17 +44,19 @@ pub fn parse_screenshot(json: &[u8]) -> Result<Screen> {
     let placed: Vec<(usize, usize, &str)> = cells
         .iter()
         .filter_map(|c| {
-            let row = c.get("row")?.as_u64()? as usize;
-            let col = c.get("col")?.as_u64()? as usize;
+            let row = index(c, "row")?;
+            let col = index(c, "col")?;
             let ch = c.get("char")?.as_str()?;
             Some((row, col, ch))
         })
         .collect();
+    // A corrupt position (e.g. u64::MAX) must not overflow.
     for (row, col, _) in &placed {
-        rows = rows.max(row + 1);
-        cols = cols.max(col + 1);
+        rows = rows.max(row.saturating_add(1));
+        cols = cols.max(col.saturating_add(1));
     }
-    if rows.saturating_mul(cols) > MAX_CELLS {
+    // `max(1)`: a grid of many empty rows allocates too.
+    if rows.saturating_mul(cols.max(1)) > MAX_CELLS || cols > MAX_CELLS {
         return Err(anyhow!("screenshot too large: {cols}x{rows}"));
     }
     // `None` marks a wide character's continuation cell.
@@ -68,12 +75,9 @@ pub fn parse_screenshot(json: &[u8]) -> Result<Screen> {
                 .to_owned()
         })
         .collect();
-    let cursor = v.get("cursor").and_then(|c| {
-        Some((
-            c.get("row")?.as_u64()? as usize,
-            c.get("col")?.as_u64()? as usize,
-        ))
-    });
+    let cursor = v
+        .get("cursor")
+        .and_then(|c| Some((index(c, "row")?, index(c, "col")?)));
     Ok(Screen {
         cols,
         rows,
@@ -144,5 +148,10 @@ mod tests {
         assert!(parse_screenshot(b"nope").is_err());
         let huge = br#"{"cells":[{"char":"x","col":100000,"row":100000}]}"#;
         assert!(parse_screenshot(huge).is_err());
+        // Positions at the end of the integer range do not overflow.
+        let corrupt = br#"{"cells":[{"char":"x","col":0,"row":18446744073709551615}]}"#;
+        assert!(parse_screenshot(corrupt).is_err());
+        let corrupt = br#"{"cols":18446744073709551615,"rows":18446744073709551615,"cells":[]}"#;
+        assert!(parse_screenshot(corrupt).is_err());
     }
 }

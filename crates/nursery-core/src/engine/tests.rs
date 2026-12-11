@@ -1,10 +1,12 @@
 //! Engine tests against a fake transport (no processes, no GPUI).
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
+
+use std::rc::Rc;
 
 use anyhow::Result;
 use futures::io::{AsyncRead, AsyncWrite};
@@ -31,6 +33,8 @@ struct Log {
     attaches: Vec<SessionRef>,
     /// `log` calls: session and offset.
     logs: Vec<(SessionRef, u64)>,
+    /// Whether each `log` call follows the output.
+    follows: Vec<bool>,
     screenshots: Vec<SessionRef>,
     runs: Vec<RunSpec>,
     kills: Vec<SessionRef>,
@@ -42,13 +46,25 @@ struct Log {
     writes: Vec<(SessionRef, Value)>,
 }
 
-/// A transport without processes. Attachments never produce output; their
-/// writes are recorded and `open` counts attachments not yet dropped.
+/// A transport without processes and without `babysit events` (every
+/// host's list is polled). Attachments never produce output; their writes
+/// are recorded (or fail while `fail_writes` is set) and `open` counts
+/// attachments and log streams not yet dropped. `babysit log` reads a
+/// session's `outputs` (empty by default) and then, when following, waits
+/// forever. `babysit status` says what the row's babysit `state` says (as
+/// babysit 0.21.0 does: `running` for a dead session).
 #[derive(Clone)]
 struct Fake {
     log: Arc<Mutex<Log>>,
     open: Arc<AtomicUsize>,
     rows: Arc<Mutex<Vec<SessionInfo>>>,
+    outputs: Arc<Mutex<std::collections::HashMap<SessionRef, Vec<u8>>>>,
+    /// Remote hosts (`babysit hosts`).
+    hosts: Arc<Mutex<Vec<String>>>,
+    fail_writes: Arc<AtomicBool>,
+    /// `babysit events` starts and ends at once, before `hello` (an older
+    /// babysit), instead of failing to start.
+    events_eof: Arc<AtomicBool>,
 }
 
 impl Fake {
@@ -66,12 +82,40 @@ impl Fake {
         }
         Self::with_rows(rows)
     }
+    /// `rows`; the remote hosts are `ts://h1`, `ts://h2` and the rows'.
     fn with_rows(rows: Vec<SessionInfo>) -> Self {
+        let mut hosts = vec!["ts://h1".to_owned(), "ts://h2".to_owned()];
+        for r in &rows {
+            if r.host != "local" && !hosts.contains(&r.host) {
+                hosts.push(r.host.clone());
+            }
+        }
         Self {
             log: Arc::default(),
             open: Arc::default(),
             rows: Arc::new(Mutex::new(rows)),
+            outputs: Arc::default(),
+            hosts: Arc::new(Mutex::new(hosts)),
+            fail_writes: Arc::default(),
+            events_eof: Arc::default(),
         }
+    }
+    /// Adds (or replaces) a row.
+    fn put_row(&self, row: Value) {
+        let row = SessionInfo::from_value(row).unwrap();
+        let mut rows = self.rows.lock().unwrap();
+        rows.retain(|r| !(r.host == row.host && r.id == row.id));
+        rows.push(row);
+    }
+    /// Sets the output of `session`.
+    fn set_output(&self, session: &SessionRef, bytes: Vec<u8>) {
+        self.outputs.lock().unwrap().insert(session.clone(), bytes);
+    }
+    /// `$.hosts` once the host list has loaded.
+    fn host_options(&self) -> Vec<String> {
+        let mut out = vec!["local".to_owned()];
+        out.extend(self.hosts.lock().unwrap().iter().cloned());
+        out
     }
     /// Every kind (recorded all-hosts list).
     fn all_kinds() -> Self {
@@ -97,10 +141,37 @@ impl AsyncRead for Silent {
     }
 }
 
+/// Bytes, then the end of the stream (or, when `follow`, nothing more).
+struct Output {
+    bytes: Vec<u8>,
+    follow: bool,
+}
+
+impl AsyncRead for Output {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut TaskContext<'_>,
+        buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.bytes.is_empty() {
+            return if self.follow {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(0))
+            };
+        }
+        let n = buf.len().min(self.bytes.len());
+        buf[..n].copy_from_slice(&self.bytes[..n]);
+        self.bytes.drain(..n);
+        Poll::Ready(Ok(n))
+    }
+}
+
 struct Recorder {
     session: SessionRef,
     log: Arc<Mutex<Log>>,
     buf: Vec<u8>,
+    fail: Arc<AtomicBool>,
 }
 
 impl AsyncWrite for Recorder {
@@ -109,9 +180,16 @@ impl AsyncWrite for Recorder {
         _: &mut TaskContext<'_>,
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
         self.buf.extend_from_slice(data);
         while let Some(p) = self.buf.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = self.buf.drain(..=p).collect();
+            // The LF that ends a torn line after a failed write.
+            if line == b"\n" {
+                continue;
+            }
             let v: Value = serde_json::from_slice(&line).unwrap();
             let s = self.session.clone();
             self.log.lock().unwrap().writes.push((s, v));
@@ -135,7 +213,8 @@ impl Drop for OpenGuard {
 }
 
 impl Transport for Fake {
-    /// The state of the session's row (running when it has none).
+    /// The babysit `state` of the session's row (running when it has
+    /// none), and the size of its output.
     async fn status(&self, s: &SessionRef) -> Result<SessionStatus> {
         self.log.lock().unwrap().statuses += 1;
         let state = self
@@ -144,16 +223,38 @@ impl Transport for Fake {
             .unwrap()
             .iter()
             .find(|r| r.host == s.host && r.id == s.id)
-            .map(|r| r.state.clone())
+            .map(|r| {
+                r.raw["state"]
+                    .as_str()
+                    .map_or_else(|| r.state.clone(), str::to_owned)
+            })
             .unwrap_or_else(|| "running".into());
+        let output_bytes = self
+            .outputs
+            .lock()
+            .unwrap()
+            .get(s)
+            .map_or(0, |o| o.len() as u64);
         Ok(SessionStatus {
             state: if state == "running" {
                 SessionState::Running
             } else {
                 SessionState::Stopped(state)
             },
-            output_bytes: 0,
+            output_bytes,
             exit_code: None,
+        })
+    }
+    fn events(&self, host: &str) -> Result<LogStream> {
+        if !self.events_eof.load(Ordering::SeqCst) {
+            anyhow::bail!("no session events on {host}");
+        }
+        Ok(LogStream {
+            reader: Box::pin(Output {
+                bytes: Vec::new(),
+                follow: false,
+            }),
+            guard: Box::new(()),
         })
     }
     fn attach(&self, session: &SessionRef, _since: u64) -> Result<Attachment> {
@@ -165,15 +266,24 @@ impl Transport for Fake {
                 session: session.clone(),
                 log: self.log.clone(),
                 buf: Vec::new(),
+                fail: self.fail_writes.clone(),
             }),
             guard: Box::new(OpenGuard(self.open.clone())),
         })
     }
-    fn log(&self, session: &SessionRef, since: u64) -> Result<LogStream> {
-        self.log.lock().unwrap().logs.push((session.clone(), since));
+    fn log(&self, session: &SessionRef, since: u64, follow: bool) -> Result<LogStream> {
+        {
+            let mut l = self.log.lock().unwrap();
+            l.logs.push((session.clone(), since));
+            l.follows.push(follow);
+        }
         self.open.fetch_add(1, Ordering::SeqCst);
+        let output = self.outputs.lock().unwrap().get(session).cloned();
+        let bytes = output
+            .map(|o| o.get(since as usize..).unwrap_or_default().to_vec())
+            .unwrap_or_default();
         Ok(LogStream {
-            reader: Box::pin(Silent),
+            reader: Box::pin(Output { bytes, follow }),
             guard: Box::new(OpenGuard(self.open.clone())),
         })
     }
@@ -184,12 +294,19 @@ impl Transport for Fake {
                 "cells":[{"char":"o","col":0,"row":0},{"char":"k","col":1,"row":0}]}"#,
         )
     }
-    async fn list(&self) -> Result<Vec<SessionInfo>> {
+    async fn list(&self, host: &str) -> Result<Vec<SessionInfo>> {
         self.log.lock().unwrap().lists += 1;
-        Ok(self.rows.lock().unwrap().clone())
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.host == host)
+            .cloned()
+            .collect())
     }
     async fn hosts(&self) -> Result<Vec<String>> {
-        Ok(vec!["ts://h1".into(), "ts://h2".into()])
+        Ok(self.hosts.lock().unwrap().clone())
     }
     async fn run(&self, spec: &RunSpec) -> Result<SessionRef> {
         self.log.lock().unwrap().runs.push(spec.clone());
@@ -207,6 +324,7 @@ impl Transport for Fake {
         for r in self.rows.lock().unwrap().iter_mut() {
             if r.host == session.host && r.id == session.id {
                 r.state = "killed".into();
+                r.raw["state"] = json!("killed");
             }
         }
         Ok(())
@@ -247,12 +365,29 @@ impl Deck {
             fake: fake.clone(),
             h,
         };
+        let hosts = json!(fake.host_options());
         d.wait_data("the first list and the hosts", |d| {
-            d["deck"]["list_loaded"] == true && d["hosts"].as_array().unwrap().len() == 3
+            d["deck"]["list_loaded"] == true && d["hosts"] == hosts
         });
         d
     }
-    fn act(&self, action: Value) -> Result<Value, String> {
+    /// Runs an action. One on the open session that does not name it names
+    /// the session the data model shows open, as the window does.
+    fn act(&self, mut action: Value) -> Result<Value, String> {
+        let on_open = [
+            "send_prompt",
+            "abort",
+            "send_rpc",
+            "set_view",
+            "load_earlier",
+        ];
+        if on_open.contains(&action["name"].as_str().unwrap_or_default())
+            && action.get("id").is_none()
+        {
+            let d = self.data();
+            action["host"] = d["session"]["host"].clone();
+            action["id"] = d["session"]["id"].clone();
+        }
         let action: Action = serde_json::from_value(action).unwrap();
         futures::executor::block_on(self.h.action(action))
     }
@@ -291,8 +426,11 @@ impl Deck {
         self.wait("the driver", |f| {
             f.log(|l| l.attaches.len() + l.logs.len()) > before
         });
-        // A deck driver has sent its sync commands.
-        if self.data()["session"]["kind"] == "deck" {
+        // A deck driver (a controlled session) has sent its sync commands.
+        if self
+            .h
+            .with(|e| e.connection.as_ref().is_some_and(|c| c.control))
+        {
             let s = SessionRef::new(host, id);
             self.wait("the sync commands", |f| {
                 f.log(|l| l.writes.iter().filter(|(w, _)| *w == s).count() >= 2)
@@ -411,7 +549,10 @@ fn polls_sessions_and_hosts() {
     assert!(rows.iter().all(|r| r["kind"] == "session"));
     assert!(rows.iter().any(|r| r["host"] == "local"));
     assert!(rows.iter().any(|r| r["host"] == "ts://yusuke-t4-3"));
-    assert_eq!(d["hosts"], json!(["local", "ts://h1", "ts://h2"]));
+    assert_eq!(
+        d["hosts"],
+        json!(["local", "ts://h1", "ts://h2", "ts://yusuke-t4-3"])
+    );
     assert_eq!(d["deck"]["list_loaded"], true);
     assert_eq!(d["session"]["open"], false);
     assert!(deck.driver_session().is_none());
@@ -470,7 +611,8 @@ fn open_switch_and_back_keeps_one_driver() {
     assert_eq!(row(&d, &b_ref.host, &b_ref.id)["selected"], true);
     assert_eq!(deck.driver_session(), Some(b_ref.clone()));
 
-    // Commands go to B only.
+    // Commands go to B only (once it is live).
+    deck.inject(vec![Update::Reset { messages: vec![] }]);
     deck.act(json!({"name": "send_rpc", "rpc": {"type": "get_state"}}))
         .unwrap();
     deck.wait("the command", |f| f.log(|l| l.writes.len()) == 5);
@@ -478,9 +620,15 @@ fn open_switch_and_back_keeps_one_driver() {
     assert_eq!(last.0, b_ref);
     assert_eq!(last.1["type"], "get_state");
 
-    // Opening the open session again is a no-op.
+    // Opening the open session again is a no-op: the same driver (checked
+    // on the engine thread after the action, not after a pause).
+    let driver = || {
+        deck.h
+            .with(|e| e.driver.as_ref().map(|d| Rc::as_ptr(&d.done) as usize))
+    };
+    let before = driver();
     deck.act(target("open_session", &b)).unwrap();
-    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(driver(), before);
     assert_eq!(fake.log(|l| l.attaches.len()), 2);
 
     // And back to A.
@@ -679,7 +827,8 @@ fn cancel_answers_an_extension_dialog() {
     let cond = button.disabled.clone().unwrap();
     assert!(!path::condition(&cond, Scope::new(&d).with_item(&item)));
     run_builtin(&deck, &button.action, &d, &item).unwrap();
-    // Exactly the documented response, with the request's id (not a pd-<n>).
+    // Exactly the documented response, with the request's id (not an id of
+    // ours).
     deck.wait("the response", |f| {
         !writes_of(f, "extension_ui_response").is_empty()
     });
@@ -728,11 +877,13 @@ fn prompts_are_sent_only_while_connected() {
     );
     deck.act(json!({"name": "send_prompt", "text": "hello"}))
         .unwrap();
-    deck.wait("the prompt", |f| !writes_of(f, "prompt").is_empty());
-    assert_eq!(
-        writes_of(&fake, "prompt"),
-        [json!({"type": "prompt", "message": "hello", "id": "pd-3"})]
-    );
+    // The reply came once it was written.
+    let prompts = writes_of(&fake, "prompt");
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["message"], "hello");
+    // Ids have a prefix of this client's own.
+    let id = prompts[0]["id"].as_str().unwrap();
+    assert!(id.starts_with("nursery-") && id.ends_with("-3"), "{id}");
     // The first prompt names the untitled session, and the label follows.
     deck.wait("the title", |f| !f.log(|l| l.titles.is_empty()));
     assert_eq!(
@@ -764,12 +915,25 @@ fn prompts_are_sent_only_while_connected() {
     for id in ["input", "steer"] {
         assert!(disabled(&d, id), "{id} enabled while reconnecting");
     }
-    assert!(
-        deck.act(json!({"name": "send_prompt", "text": "later"}))
-            .is_err()
+    // Refused at once, with the reason in the transcript; never queued.
+    let e = deck
+        .act(json!({"name": "send_prompt", "text": "later"}))
+        .unwrap_err();
+    assert_eq!(
+        e,
+        "not connected (reconnecting from offset 4242): prompt not sent"
     );
-    std::thread::sleep(Duration::from_millis(20));
+    assert!(
+        deck.data()["current"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["text"] == e.as_str())
+    );
+    let e = deck.act(json!({"name": "abort"})).unwrap_err();
+    assert!(e.starts_with("not connected"), "{e}");
     assert_eq!(writes_of(&fake, "prompt").len(), 2);
+    assert!(writes_of(&fake, "abort").is_empty());
 
     // Live again, then the session exits.
     deck.inject(vec![Update::State(ConnState::Live)]);
@@ -979,7 +1143,14 @@ fn stop_needs_a_confirming_call_unless_deck() {
     assert_eq!(d["deck"]["notice"], Value::Null);
     deck.act(target("stop_session", &sub)).unwrap();
     assert!(fake.log(|l| l.kills.is_empty()));
+    // The second click of a double-click (on the place where Confirm Stop
+    // appears) is ignored: the Stop stays pending.
+    let r = deck.act(target("stop_session", &sub)).unwrap();
+    assert_eq!(r["confirm"], true);
+    assert!(fake.log(|l| l.kills.is_empty()));
+    assert_eq!(deck.data()["session"]["stop_pending"], true);
     // The confirming call kills it.
+    std::thread::sleep(super::CONFIRM_DELAY);
     deck.act(target("stop_session", &sub)).unwrap();
     assert_eq!(
         fake.log(|l| l.kills.clone()),
@@ -1009,6 +1180,7 @@ fn stop_needs_a_confirming_call_unless_deck() {
         .unwrap();
     deck.act(target("stop_session", &proc_row)).unwrap();
     assert_eq!(fake.log(|l| l.kills.len()), 1);
+    std::thread::sleep(super::CONFIRM_DELAY);
     deck.act(target("stop_session", &proc_row)).unwrap();
     assert_eq!(
         fake.log(|l| l.kills.last().cloned()),
@@ -1360,9 +1532,9 @@ fn patches_equal_the_full_diff_on_recorded_sessions() {
             }])
         });
         for f in late {
-            let bytes = f.bytes.clone();
+            let (bytes, start) = (f.bytes.clone(), f.start);
             step(&deck, &mut rx, &mut client, move |e| {
-                e.apply_updates(vec![Update::Frame(bytes)])
+                e.apply_updates(vec![Update::Frame { bytes, start }])
             });
         }
         let d = deck.data();
@@ -1391,15 +1563,36 @@ fn patches_equal_the_full_diff_on_recorded_sessions() {
         });
         let mut parsed = Transcript::new();
         for f in &frames {
-            apply(&mut parsed, &Line::parse(&f.bytes));
+            Update::Frame {
+                bytes: f.bytes.clone(),
+                start: f.start,
+            }
+            .apply_to(&mut parsed);
         }
+        // The same items as applying the parsed lines plainly (only the
+        // keys differ).
+        let mut plain = Transcript::new();
+        for f in &frames {
+            apply(&mut plain, &Line::parse(&f.bytes));
+        }
+        let shown = |t: &Transcript| {
+            t.items
+                .iter()
+                .map(|i| {
+                    let mut v = i.to_value();
+                    v.as_object_mut().unwrap().remove("key");
+                    v
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&parsed), shown(&plain));
         let all_bytes: Vec<u8> = frames
             .iter()
             .flat_map(|f| f.bytes.iter().copied().chain(*b"\n"))
             .collect();
         assert!(
             deck.h
-                .with(move |e| e.transcript == parsed && e.history == all_bytes)
+                .with(move |e| e.transcript == parsed && e.history.bytes == all_bytes)
         );
         // Items change in place (settle), the filter and the list change.
         step(&deck, &mut rx, &mut client, |e| e.transcript.settle());
@@ -1416,7 +1609,7 @@ fn patches_equal_the_full_diff_on_recorded_sessions() {
             let mut row = (*rows[i]).clone();
             row.title = Some("Renamed".into());
             rows[i] = Arc::new(row);
-            e.set_sessions(Ok(rows), true);
+            e.set_sessions(rows, true);
         });
         assert_eq!(deck.data()["session"]["label"], "Renamed", "{name}");
         step(&deck, &mut rx, &mut client, move |e| {
@@ -1429,7 +1622,7 @@ fn patches_equal_the_full_diff_on_recorded_sessions() {
         step(&deck, &mut rx, &mut client, |e| {
             let mut rows = e.sessions.clone();
             rows.pop();
-            e.set_sessions(Ok(rows), true);
+            e.set_sessions(rows, true);
         });
         step(&deck, &mut rx, &mut client, |e| {
             e.collapsed_hosts.push("local".into())
@@ -1447,6 +1640,8 @@ struct Events {
         Mutex<std::collections::HashMap<String, futures::channel::mpsc::UnboundedSender<Vec<u8>>>>,
     >,
     hosts_released: Arc<std::sync::atomic::AtomicBool>,
+    /// `list` calls (none while each stream starts with `hello`).
+    lists: Arc<AtomicUsize>,
 }
 
 impl Events {
@@ -1474,7 +1669,7 @@ impl Transport for Events {
     fn attach(&self, _: &SessionRef, _: u64) -> Result<Attachment> {
         anyhow::bail!("not here")
     }
-    fn log(&self, _: &SessionRef, _: u64) -> Result<LogStream> {
+    fn log(&self, _: &SessionRef, _: u64, _: bool) -> Result<LogStream> {
         anyhow::bail!("not here")
     }
     async fn screenshot(&self, _: &SessionRef) -> Result<Screen> {
@@ -1489,7 +1684,8 @@ impl Transport for Events {
             guard: Box::new(()),
         })
     }
-    async fn list(&self) -> Result<Vec<SessionInfo>> {
+    async fn list(&self, _: &str) -> Result<Vec<SessionInfo>> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
         anyhow::bail!("events instead")
     }
     async fn hosts(&self) -> Result<Vec<String>> {
@@ -1532,6 +1728,7 @@ fn host_lists_show_at_once_and_load_when_every_host_reported() {
     let listed = |d: &Value, id: &str| sessions(d).iter().any(|r| r["id"] == id);
 
     let sent = Instant::now();
+    t.send("local", json!({"type": "hello", "protocol": 1}));
     t.send(
         "local",
         json!({"type": "snapshot", "sessions": [row("a", "running")]}),
@@ -1550,12 +1747,17 @@ fn host_lists_show_at_once_and_load_when_every_host_reported() {
     assert_eq!(d["deck"]["list_loaded"], false);
 
     t.hosts_released.store(true, Ordering::SeqCst);
+    t.send("ts://h1", json!({"type": "hello", "protocol": 1}));
     t.send(
         "ts://h1",
         json!({"type": "snapshot", "sessions": [row("b", "running")]}),
     );
     let d = wait("the list of h1", &|d| listed(d, "b"));
     assert_eq!(d["deck"]["list_loaded"], false, "h2 has not reported");
+    // Hosts with events are never polled.
+    assert_eq!(t.lists.load(Ordering::SeqCst), 0);
+    // A stream that ends before `hello`: the host is tried with `babysit
+    // list` (which fails here, so it is down).
     t.end("ts://h2");
     let d = wait("every host", &|d| d["deck"]["list_loaded"] == true);
     assert!(
@@ -1574,4 +1776,463 @@ fn host_lists_show_at_once_and_load_when_every_host_reported() {
     );
     wait("the change", &|d| !listed(d, "a"));
     assert!(sent.elapsed() >= super::LIST_COALESCE / 2);
+}
+
+// -- Correctness fixes --------------------------------------------------------
+
+/// One pi RPC record as an output line.
+fn rec(v: Value) -> Vec<u8> {
+    let mut b = v.to_string().into_bytes();
+    b.push(b'\n');
+    b
+}
+
+fn user_rec(text: &str) -> Vec<u8> {
+    rec(json!({"type": "message_end", "message": {"role": "user",
+        "content": [{"type": "text", "text": text}]}}))
+}
+
+fn assistant_rec(text: &str) -> Vec<u8> {
+    rec(
+        json!({"type": "message_end", "message": {"role": "assistant",
+        "content": [{"type": "text", "text": text}], "stopReason": "stop"}}),
+    )
+}
+
+/// A tool call that starts and never ends.
+fn running_tool_recs(id: &str) -> Vec<u8> {
+    let mut b = rec(
+        json!({"type": "message_end", "message": {"role": "assistant",
+        "content": [{"type": "toolCall", "id": id, "name": "bash",
+            "arguments": {"command": "sleep 100"}}], "stopReason": "toolUse"}}),
+    );
+    b.extend(rec(
+        json!({"type": "tool_execution_start", "toolCallId": id,
+        "toolName": "bash", "args": {"command": "sleep 100"}}),
+    ));
+    b
+}
+
+/// A row of `host/id`: `namespace`, `cmd`, babysit `state` and `status`.
+fn row_json(id: &str, namespace: &str, cmd: &[&str], state: &str, status: &str) -> Value {
+    json!({"id": id, "host": "local", "namespace": namespace, "cmd": cmd,
+        "state": state, "status": status, "started_at": "2020-01-01T00:00:00Z"})
+}
+
+const PI: &[&str] = &["pi", "--mode", "rpc"];
+
+fn items(d: &Value) -> Vec<Value> {
+    d["current"]["items"].as_array().unwrap().clone()
+}
+
+fn has_text(d: &Value, text: &str) -> bool {
+    items(d).iter().any(|i| i["text"] == text)
+}
+
+/// Runs an action, giving up after [`TIMEOUT`] (it must not hang).
+fn act_within(deck: &Deck, action: Value) -> Result<Value, String> {
+    let action: Action = serde_json::from_value(action).unwrap();
+    let reply = Box::pin(deck.h.action(action));
+    let timer = async_io::Timer::after(TIMEOUT);
+    match futures::executor::block_on(futures::future::select(reply, timer)) {
+        futures::future::Either::Left((r, _)) => r,
+        futures::future::Either::Right(_) => panic!("the action did not answer"),
+    }
+}
+
+/// A deck session whose owner died: babysit's `status` says running, its
+/// row says dead. It is replayed to the end of its output, never followed
+/// and never attached, and shows as exited and read-only.
+#[test]
+fn dead_sessions_are_replayed_not_followed() {
+    let fake = Fake::new();
+    fake.put_row(row_json("dead1", "pi-rpc", PI, "running", "dead"));
+    let dead = SessionRef::new("local", "dead1");
+    let mut out = user_rec("what happened?");
+    out.extend(assistant_rec("it died"));
+    fake.set_output(&dead, out);
+    let deck = Deck::new(&fake);
+    deck.act(json!({"name": "open_session", "host": "local", "id": "dead1"}))
+        .unwrap();
+    let d = deck.wait_data("exited", |d| d["session"]["status"] == "exited");
+    assert_eq!(fake.log(|l| l.follows.clone()), [false]);
+    assert_eq!(fake.log(|l| l.attaches.len()), 0);
+    assert_eq!(d["session"]["kind"], "deck");
+    assert_eq!(d["session"]["exit_state"], "dead");
+    assert_eq!(d["session"]["running"], false);
+    // nursery's kind (the composer shows), never connected.
+    assert_eq!(d["session"]["writable"], true);
+    assert_eq!(d["session"]["connected"], false);
+    assert_eq!(d["session"]["can_abort"], false);
+    assert!(has_text(&d, "what happened?") && has_text(&d, "it died"));
+    // The definition disables the composer through `$.session`.
+    assert!(disabled(&d, "input"));
+    let e = deck
+        .act(json!({"name": "send_prompt", "text": "hello"}))
+        .unwrap_err();
+    assert!(e.starts_with("read-only session"), "{e}");
+    assert!(fake.log(|l| l.writes.is_empty()));
+}
+
+/// An exited deck session opens with its transcript (replayed read-only),
+/// not empty.
+#[test]
+fn exited_deck_sessions_replay_their_transcript() {
+    let fake = Fake::new();
+    fake.put_row(row_json("done1", "pi-rpc", PI, "exited", "exited"));
+    let done = SessionRef::new("local", "done1");
+    let mut out = user_rec("hello");
+    out.extend(assistant_rec("hi there"));
+    fake.set_output(&done, out);
+    let deck = Deck::new(&fake);
+    deck.act(json!({"name": "open_session", "host": "local", "id": "done1"}))
+        .unwrap();
+    let d = deck.wait_data("exited", |d| d["session"]["status"] == "exited");
+    assert!(has_text(&d, "hello") && has_text(&d, "hi there"), "{d:#}");
+    assert_eq!(d["session"]["connected"], false);
+    assert_eq!(d["session"]["show_transcript"], true);
+    assert!(disabled(&d, "input"));
+    assert_eq!(fake.log(|l| l.attaches.len()), 0);
+}
+
+/// A session followed while it runs is read to its end and shown as exited
+/// once its row says it died, read-only or controlled.
+#[test]
+fn a_session_whose_row_dies_stops_being_followed() {
+    let fake = Fake::new();
+    fake.put_row(row_json("sub", "pi/parent", PI, "running", "running"));
+    let sub = SessionRef::new("local", "sub");
+    fake.set_output(&sub, user_rec("working"));
+    let deck = Deck::new(&fake);
+    deck.open("local", "sub");
+    deck.wait_data("the transcript", |d| has_text(d, "working"));
+    assert_eq!(fake.log(|l| l.follows.clone()), [true]);
+    // Its owner dies; `babysit status` still says running.
+    fake.put_row(row_json("sub", "pi/parent", PI, "running", "dead"));
+    let d = deck.wait_data("exited", |d| d["session"]["status"] == "exited");
+    assert_eq!(d["session"]["exit_state"], "dead");
+    // The rest is read without following.
+    assert_eq!(fake.log(|l| l.follows.clone()), [true, false]);
+
+    // A controlled deck session: its driver ends too.
+    deck.open("local", "s1");
+    deck.inject(vec![Update::Reset { messages: vec![] }]);
+    assert_eq!(deck.data()["session"]["connected"], true);
+    fake.put_row(row_json("s1", "pi-rpc", PI, "running", "dead"));
+    let d = deck.wait_data("s1 exited", |d| d["session"]["status"] == "exited");
+    assert_eq!(d["session"]["connected"], false);
+    assert!(disabled(&d, "input"));
+    wait_for("the attachment to end", || fake.open() == 0);
+}
+
+/// `deck` needs the `pi-rpc` namespace and a `pi --mode rpc` command line:
+/// anything else there is opened read-only.
+#[test]
+fn only_pi_rpc_commands_in_the_namespace_are_controlled() {
+    let fake = Fake::new();
+    fake.put_row(row_json(
+        "sleeper",
+        "pi-rpc",
+        &["sleep", "100"],
+        "running",
+        "running",
+    ));
+    let deck = Deck::new(&fake);
+    deck.open("local", "sleeper");
+    let d = deck.data();
+    assert_eq!(d["session"]["kind"], "process");
+    assert_eq!(d["session"]["writable"], false);
+    assert_eq!(fake.log(|l| l.attaches.len()), 0);
+    assert!(fake.log(|l| l.writes.is_empty()));
+}
+
+/// Actions on the open session name it; one that names another session is
+/// refused (the window may not know yet that another one was opened).
+#[test]
+fn session_actions_must_name_the_open_session() {
+    let fake = Fake::new();
+    let deck = Deck::new(&fake);
+    deck.open("local", "s1");
+    deck.inject(vec![
+        Update::Reset { messages: vec![] },
+        line(json!({"type": "agent_start"})),
+    ]);
+    for a in [
+        json!({"name": "abort", "host": "local", "id": "s2"}),
+        json!({"name": "send_prompt", "host": "local", "id": "s2", "text": "hi"}),
+        json!({"name": "send_rpc", "host": "local", "id": "s2", "rpc": {"type": "get_state"}}),
+        json!({"name": "set_view", "host": "local", "id": "s2", "view": "transcript"}),
+        json!({"name": "load_earlier", "host": "ts://h1", "id": "s1"}),
+    ] {
+        let e = deck.act(a.clone()).unwrap_err();
+        assert!(e.contains("is not the open session"), "{a}: {e}");
+        assert_eq!(deck.data()["deck"]["notice"]["text"], e.as_str());
+    }
+    assert!(writes_of(&fake, "abort").is_empty());
+    assert!(writes_of(&fake, "prompt").is_empty());
+    deck.act(json!({"name": "abort", "host": "local", "id": "s1"}))
+        .unwrap();
+    assert_eq!(writes_of(&fake, "abort").len(), 1);
+}
+
+/// A prompt is answered once written: a failed write is an error (the
+/// window keeps the text) with a transcript notice, and the driver attaches
+/// again, sending the sync commands again while it is not synced.
+#[test]
+fn failed_writes_are_reported_and_sync_is_sent_again() {
+    let fake = Fake::new();
+    let deck = Deck::new(&fake);
+    deck.open("local", "s1");
+    deck.inject(vec![Update::Reset { messages: vec![] }]);
+    fake.fail_writes.store(true, Ordering::SeqCst);
+    let e = deck
+        .act(json!({"name": "send_prompt", "text": "lost?"}))
+        .unwrap_err();
+    assert!(e.starts_with("prompt not sent"), "{e}");
+    assert!(has_text(&deck.data(), &e));
+    assert!(writes_of(&fake, "prompt").is_empty());
+    // No title from a prompt that was not written.
+    assert!(fake.log(|l| l.titles.is_empty()));
+    fake.fail_writes.store(false, Ordering::SeqCst);
+    deck.wait("a second attach", |f| f.log(|l| l.attaches.len()) == 2);
+    deck.wait("the sync commands again", |f| {
+        writes_of(f, "get_messages").len() == 2
+    });
+}
+
+/// `ui render --live`: an engine that only observes opens a running deck
+/// session read-only and refuses everything that would write to or change
+/// a session.
+#[test]
+fn an_observing_engine_never_writes() {
+    let fake = Fake::new();
+    let h = Engine::spawn_with(
+        SharedTransport::new(fake.clone()),
+        super::Options {
+            state: None,
+            observe_only: true,
+        },
+    );
+    let deck = Deck {
+        fake: fake.clone(),
+        h,
+    };
+    let hosts = json!(fake.host_options());
+    deck.wait_data("the list", |d| {
+        d["deck"]["list_loaded"] == true && d["hosts"] == hosts
+    });
+    deck.open("local", "s1");
+    let d = deck.data();
+    assert_eq!(d["session"]["kind"], "deck");
+    assert_eq!(d["session"]["connected"], false);
+    assert!(disabled(&d, "input"));
+    assert_eq!(fake.log(|l| l.follows.clone()), [true]);
+    for a in [
+        json!({"name": "send_prompt", "text": "hi"}),
+        json!({"name": "abort"}),
+        json!({"name": "send_rpc", "rpc": {"type": "get_state"}}),
+        json!({"name": "new_session", "host": "local"}),
+        json!({"name": "stop_session", "host": "local", "id": "s1"}),
+        json!({"name": "rename_session", "host": "local", "id": "s1", "title": "x"}),
+    ] {
+        let e = deck.act(a.clone()).unwrap_err();
+        assert!(e.contains("only observes"), "{a}: {e}");
+    }
+    fake.log(|l| {
+        assert!(l.attaches.is_empty() && l.writes.is_empty());
+        assert!(l.runs.is_empty() && l.kills.is_empty() && l.titles.is_empty());
+    });
+}
+
+/// A session opened before its row arrives opens as a process after the
+/// wait (one timer however often it is asked), and reopens as a deck
+/// session once its row says so.
+#[test]
+fn a_pending_open_reopens_when_its_row_arrives() {
+    let fake = Fake::new();
+    let deck = Deck::new(&fake);
+    for _ in 0..3 {
+        deck.act(json!({"name": "open_session", "host": "local", "id": "late"}))
+            .unwrap();
+    }
+    // A list change while it waits starts no other timer.
+    fake.put_row(row_json("other", "pi-rpc", PI, "running", "running"));
+    deck.wait_data("the other row", |d| {
+        d["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "other")
+    });
+    assert_eq!(deck.h.with(|e| e.pending_open_seq), 1);
+    let d = deck.wait_data("the fallback", |d| d["session"]["id"] == "late");
+    assert_eq!(d["session"]["kind"], "process");
+    deck.wait("the log", |f| f.log(|l| l.logs.len()) == 1);
+    // The row arrives: a running deck session.
+    fake.put_row(row_json("late", "pi-rpc", PI, "running", "running"));
+    deck.wait_data("reopened", |d| d["session"]["kind"] == "deck");
+    deck.wait("the attach", |f| {
+        f.log(|l| l.attaches.clone()) == [SessionRef::new("local", "late")]
+    });
+}
+
+/// Load earlier rebuilds the transcript with the earlier lines in front:
+/// items keep their keys, notices and the session's end stay, and
+/// `$.current.prepended` is exactly how far the shown items moved.
+#[test]
+fn load_earlier_keeps_keys_notices_and_the_end() {
+    let fake = Fake::new();
+    fake.put_row(row_json("sub", "pi/parent", PI, "running", "running"));
+    let sub = SessionRef::new("local", "sub");
+    let mut out = Vec::new();
+    let pad = "x".repeat(200);
+    let mut n = 0;
+    while out.len() < (super::TRANSCRIPT_STEP_BYTES as usize) * 3 / 2 {
+        out.extend(user_rec(&format!("early {n} {pad}")));
+        n += 1;
+    }
+    out.extend(user_rec("late question"));
+    out.extend(running_tool_recs("t1"));
+    fake.set_output(&sub, out);
+    let deck = Deck::new(&fake);
+    deck.open("local", "sub");
+    deck.wait_data("the tail", |d| {
+        d["session"]["status"] == "live" && has_text(d, "late question")
+    });
+    deck.inject(vec![
+        Update::Notice {
+            level: NoticeLevel::Info,
+            text: "a notice".into(),
+        },
+        Update::State(ConnState::Exited(SessionStatus {
+            state: SessionState::Stopped("killed".into()),
+            output_bytes: 0,
+            exit_code: None,
+        })),
+    ]);
+    let before = deck.data();
+    let old = items(&before);
+    assert_eq!(old[0]["kind"], "earlier");
+    let tool = |d: &Value| {
+        items(d)
+            .into_iter()
+            .find(|i| i["kind"] == "tool")
+            .expect("tool item")
+    };
+    assert_eq!(tool(&before)["interrupted"], true);
+    assert_eq!(before["current"]["prepended"], 0);
+
+    deck.act(json!({"name": "load_earlier"})).unwrap();
+    let after = deck.data();
+    let new = items(&after);
+    // Everything was read (from 0): no `earlier` row any more.
+    assert_ne!(new[0]["kind"], "earlier");
+    assert!(new.len() > old.len());
+    assert!(new.iter().any(|i| {
+        i["text"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("early 0 "))
+    }));
+    // The shown items keep their keys (and so their expanded state).
+    for o in &old[1..] {
+        let same = new
+            .iter()
+            .find(|i| i["key"] == o["key"])
+            .unwrap_or_else(|| panic!("{} lost its key", o["key"]));
+        assert_eq!(same["kind"], o["kind"]);
+        assert_eq!(same["text"], o["text"]);
+    }
+    assert!(has_text(&after, "a notice"));
+    assert!(has_text(&after, "session killed"));
+    assert_eq!(tool(&after)["interrupted"], true, "still ended");
+    assert_eq!(after["current"]["streaming"], false);
+    // The first shown item was row 1 (after `earlier`).
+    let first = new.iter().position(|i| i["key"] == old[1]["key"]).unwrap();
+    assert_eq!(after["current"]["prepended"], json!(first as i64 - 1));
+}
+
+/// Loading earlier output of a running session ends even when no line
+/// starts after the start of what is shown (one long last line).
+#[test]
+fn load_earlier_ends_without_a_later_line() {
+    let fake = Fake::new();
+    fake.put_row(row_json("sub", "pi/parent", PI, "running", "running"));
+    let sub = SessionRef::new("local", "sub");
+    let step = super::TRANSCRIPT_STEP_BYTES as usize;
+    let mut out = Vec::new();
+    let mut n = 0;
+    while out.len() < step * 2 {
+        out.extend(user_rec(&format!("early {n} {}", "y".repeat(200))));
+        n += 1;
+    }
+    // One last line longer than the first read: what is shown starts in it.
+    out.extend(assistant_rec(&format!("big {}", "z".repeat(step + 1000))));
+    fake.set_output(&sub, out);
+    let deck = Deck::new(&fake);
+    deck.open("local", "sub");
+    let d = deck.wait_data("the tail", |d| {
+        d["session"]["status"] == "live" && items(d).first().is_some_and(|i| i["kind"] == "earlier")
+    });
+    assert_eq!(items(&d).len(), 1, "the cut line is not shown");
+    act_within(
+        &deck,
+        json!({"name": "load_earlier", "host": "local", "id": "sub"}),
+    )
+    .unwrap();
+    let d = deck.data();
+    assert!(
+        items(&d)
+            .iter()
+            .any(|i| i["text"].as_str().is_some_and(|t| t.starts_with("big "))),
+        "the long line is shown"
+    );
+    // The earlier output was read to its end, not followed.
+    assert_eq!(fake.log(|l| l.follows.last().copied()), Some(false));
+}
+
+/// A host whose `babysit events` ends before `hello` (an older babysit) has
+/// its list polled.
+#[test]
+fn hosts_without_events_are_polled() {
+    let fake = Fake::new();
+    fake.events_eof.store(true, Ordering::SeqCst);
+    let deck = Deck::new(&fake);
+    assert!(sessions(&deck.data()).iter().any(|r| r["id"] == "s1"));
+    let lists = fake.log(|l| l.lists);
+    deck.wait("more polls", |f| f.log(|l| l.lists) > lists);
+    // Polled rows change the list.
+    fake.put_row(row_json("polled", "pi-rpc", PI, "running", "running"));
+    deck.wait_data("the polled row", |d| {
+        sessions(d).iter().any(|r| r["id"] == "polled")
+    });
+}
+
+/// The list watcher owns the host set: `$.hosts`, the watchers and the
+/// rows follow `babysit hosts` as hosts come and go.
+#[test]
+fn the_host_set_follows_babysit_hosts() {
+    let fake = Fake::new();
+    let deck = Deck::new(&fake);
+    deck.show_all();
+    assert!(
+        sessions(&deck.data())
+            .iter()
+            .any(|r| r["host"] == "ts://yusuke-t4-3")
+    );
+    // A host goes, another comes with a session.
+    fake.hosts
+        .lock()
+        .unwrap()
+        .retain(|h| h != "ts://yusuke-t4-3");
+    let mut row = row_json("remote1", "pi-rpc", PI, "running", "running");
+    row["host"] = json!("ts://h3");
+    fake.put_row(row);
+    fake.hosts.lock().unwrap().push("ts://h3".into());
+    deck.wait_data("the new host set", |d| {
+        d["hosts"] == json!(["local", "ts://h1", "ts://h2", "ts://h3"])
+    });
+    deck.wait_data("the rows of the new host set", |d| {
+        sessions(d).iter().any(|r| r["host"] == "ts://h3")
+            && !sessions(d).iter().any(|r| r["host"] == "ts://yusuke-t4-3")
+    });
 }

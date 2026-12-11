@@ -35,13 +35,19 @@ struct Log {
 }
 
 /// A transport without processes. A deck session's attachment answers
-/// `get_messages` when told to ([`Fake::sync`]).
+/// `get_messages` when told to ([`Fake::sync`]). Each host's `babysit
+/// events` stream sends `hello` and a snapshot, and a new snapshot whenever
+/// its rows change.
 #[derive(Clone)]
 struct Fake {
     log: Arc<Mutex<Log>>,
     rows: Arc<Mutex<Vec<SessionInfo>>>,
     output: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+    events: Arc<Mutex<Vec<HostStream>>>,
 }
+
+/// A host and one of its `babysit events` streams.
+type HostStream = (String, mpsc::UnboundedSender<Vec<u8>>);
 
 impl Fake {
     fn new() -> Self {
@@ -58,6 +64,30 @@ impl Fake {
             log: Arc::default(),
             rows: Arc::new(Mutex::new(rows)),
             output: Arc::default(),
+            events: Arc::default(),
+        }
+    }
+    /// A `snapshot` event line of `host`'s rows.
+    fn snapshot(&self, host: &str) -> Vec<u8> {
+        let rows: Vec<Value> = self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.host == host)
+            .map(|r| r.raw.clone())
+            .collect();
+        let mut line = serde_json::to_vec(&json!({"type": "snapshot", "sessions": rows})).unwrap();
+        line.push(b'\n');
+        line
+    }
+    /// Sends `host`'s rows on its event streams again.
+    fn changed(&self, host: &str) {
+        let line = self.snapshot(host);
+        for (h, tx) in self.events.lock().unwrap().iter() {
+            if h == host {
+                let _ = tx.unbounded_send(line.clone());
+            }
         }
     }
     fn log<R>(&self, f: impl FnOnce(&Log) -> R) -> R {
@@ -73,9 +103,14 @@ impl Fake {
                 .map(|w| w["id"].clone())
                 .unwrap()
         });
-        let line = json!({"type": "response", "command": "get_messages", "id": id,
-            "success": true, "data": {"messages": []}});
-        let mut bytes = serde_json::to_vec(&line).unwrap();
+        self.output(
+            &json!({"type": "response", "command": "get_messages", "id": id,
+            "success": true, "data": {"messages": []}}),
+        );
+    }
+    /// The open attachment prints `line`.
+    fn output(&self, line: &Value) {
+        let mut bytes = serde_json::to_vec(line).unwrap();
         bytes.push(b'\n');
         let tx = self.output.lock().unwrap();
         tx.as_ref().unwrap().unbounded_send(bytes).unwrap();
@@ -168,7 +203,7 @@ impl Transport for Fake {
             guard: Box::new(()),
         })
     }
-    fn log(&self, _: &SessionRef, _since: u64) -> Result<LogStream> {
+    fn log(&self, _: &SessionRef, _since: u64, _follow: bool) -> Result<LogStream> {
         Ok(LogStream {
             reader: Box::pin(Silent),
             guard: Box::new(()),
@@ -177,11 +212,32 @@ impl Transport for Fake {
     async fn screenshot(&self, _: &SessionRef) -> Result<Screen> {
         anyhow::bail!("no screen")
     }
-    async fn list(&self) -> Result<Vec<SessionInfo>> {
-        Ok(self.rows.lock().unwrap().clone())
+    fn events(&self, host: &str) -> Result<LogStream> {
+        let (tx, rx) = mpsc::unbounded();
+        tx.unbounded_send(b"{\"type\":\"hello\",\"protocol\":1}\n".to_vec())
+            .unwrap();
+        tx.unbounded_send(self.snapshot(host)).unwrap();
+        self.events.lock().unwrap().push((host.to_owned(), tx));
+        Ok(LogStream {
+            reader: Box::pin(Reader {
+                rx,
+                pending: Vec::new(),
+            }),
+            guard: Box::new(()),
+        })
     }
+    async fn list(&self, _: &str) -> Result<Vec<SessionInfo>> {
+        anyhow::bail!("events instead")
+    }
+    /// `ts://h1` and the remote hosts of the rows.
     async fn hosts(&self) -> Result<Vec<String>> {
-        Ok(vec!["ts://h1".into()])
+        let mut hosts = vec!["ts://h1".to_owned()];
+        for r in self.rows.lock().unwrap().iter() {
+            if r.host != "local" && !hosts.contains(&r.host) {
+                hosts.push(r.host.clone());
+            }
+        }
+        Ok(hosts)
     }
     async fn run(&self, spec: &RunSpec) -> Result<SessionRef> {
         self.log.lock().unwrap().runs.push(spec.clone());
@@ -200,8 +256,15 @@ impl Transport for Fake {
         for r in self.rows.lock().unwrap().iter_mut() {
             if r.host == session.host && r.id == session.id {
                 r.title = title.map(str::to_owned);
+                match title {
+                    Some(t) => r.raw["title"] = json!(t),
+                    None => {
+                        r.raw.as_object_mut().unwrap().remove("title");
+                    }
+                }
             }
         }
+        self.changed(&session.host);
         Ok(())
     }
 }
@@ -331,8 +394,14 @@ fn composer_clears_only_what_was_sent(cx: &mut TestAppContext) {
         json!({"name": "send_prompt", "input": "input"}),
         None,
     );
-    std::thread::sleep(Duration::from_millis(50));
-    cx.run_until_parked();
+    // The refusal is shown (an ordered answer, not a pause).
+    settle(cx, &view, "the refusal", |v, _| {
+        v.data()["current"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["text"] == "not connected (connecting…): prompt not sent")
+    });
     assert_eq!(input_text(cx, &view, "input"), "hello");
     assert!(fake.log(|l| !l.writes.iter().any(|w| w["type"] == "prompt")));
 
@@ -432,6 +501,8 @@ fn sheet_stop_and_unresolved_actions(cx: &mut TestAppContext) {
         v.data()["deck"]["confirm_stop"]["id"] == proc_row["id"]
     });
     assert!(fake.log(|l| l.kills.is_empty()));
+    // A double-click's second click is not the confirmation.
+    std::thread::sleep(nursery_core::engine::CONFIRM_DELAY);
     action(cx, &view, json!("stop_session"), Some(proc_row.clone()));
     settle(cx, &view, "the kill", |_, _| {
         fake.log(|l| l.kills.len()) == 1
@@ -570,4 +641,98 @@ fn rename_sheet(cx: &mut TestAppContext) {
         fake.log(|l| l.titles.last().cloned()),
         Some((SessionRef::new("local", "s1"), None))
     );
+}
+
+/// ⌘. aborts only while `$.session.can_abort`, and the abort names the
+/// open session (the engine refuses one for another session).
+#[gpui_kit::test]
+fn abort_key_follows_can_abort(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "local", "session": "s1"}),
+        None,
+    );
+    settle(cx, &view, "connecting", |_, _| {
+        fake.log(|l| l.writes.iter().any(|w| w["type"] == "get_messages"))
+    });
+    fake.sync();
+    settle(cx, &view, "live", |v, _| {
+        v.data()["session"]["connected"] == true
+    });
+    let abort = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.on_abort_run(&super::AbortRun, window, cx))
+        });
+        cx.run_until_parked();
+    };
+    let aborts = || fake.log(|l| l.writes.iter().filter(|w| w["type"] == "abort").count());
+    // No run: nothing to abort.
+    abort(cx);
+    // A stale `streaming` alone does not abort either.
+    view.update(cx, |v, _| {
+        let d = std::rc::Rc::make_mut(&mut v.data);
+        d["current"]["streaming"] = json!(true);
+        d["session"]["can_abort"] = json!(false);
+    });
+    abort(cx);
+    // A run: ⌘. aborts it.
+    fake.output(&json!({"type": "agent_start"}));
+    settle(cx, &view, "the run", |v, _| {
+        v.data()["session"]["can_abort"] == true
+    });
+    abort(cx);
+    settle(cx, &view, "the abort", |_, _| aborts() >= 1);
+    assert_eq!(aborts(), 1, "only the abort while it could abort");
+}
+
+/// A patch that does not apply makes the window subscribe again: the next
+/// snapshot replaces its copy of the data model.
+#[gpui_kit::test]
+fn a_bad_patch_resubscribes(cx: &mut TestAppContext) {
+    use nursery_core::engine::{Event, Op};
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    let sessions = data(cx, &view)["sessions"].clone();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            // The window's copy diverged from the engine's.
+            std::rc::Rc::make_mut(&mut v.data)
+                .as_object_mut()
+                .unwrap()
+                .remove("sessions");
+            let rev = v.rev + 1;
+            let ops = vec![Op::Splice {
+                path: "/sessions".into(),
+                start: 0,
+                delete: 1,
+                insert: vec![],
+            }];
+            v.apply_events(vec![Event::Patch { rev, ops }], window, cx);
+        })
+    });
+    settle(cx, &view, "a fresh snapshot", |v, _| {
+        v.data()["sessions"] == sessions
+    });
+}
+
+/// When the engine's event stream ends, the notice says the engine stopped.
+#[gpui_kit::test]
+fn an_ended_event_stream_is_shown(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let (tx, rx) = mpsc::unbounded();
+            drop(tx);
+            v.follow_events(rx, window, cx);
+        })
+    });
+    settle(cx, &view, "the notice", |v, _| {
+        v.data()["deck"]["notice"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("engine stopped"))
+    });
 }

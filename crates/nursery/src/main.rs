@@ -92,7 +92,8 @@ enum UiCommand {
         #[arg(long)]
         live: bool,
         /// With `--live`: open this session first, as `HOST/ID` (`local/ID`,
-        /// `ts://name/ID`). Read-only unless it is a deck session.
+        /// `ts://name/ID`). Always read-only: `--live` never writes to a
+        /// session (deck sessions are replayed from their output).
         #[arg(long, requires = "live")]
         session: Option<String>,
         /// With `--live`: give up waiting for the data after this many seconds.
@@ -348,6 +349,7 @@ fn fixture_data(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
         kind: nursery_core::sessions::SessionKind::Deck,
+        control: true,
         state: ConnState::Live,
         offset: framer.offset(),
         catch_up: None,
@@ -369,7 +371,9 @@ fn fixture_data(
 /// The data model the app would show now (`ui render --live`): an engine on
 /// the real babysit hosts with the saved filter, `session` opened, once
 /// every host's list and the session have loaded; with the optional fields
-/// in `uses`.
+/// in `uses`. The engine only observes: it never writes to, starts, stops
+/// or renames a session (a deck session is replayed from its output
+/// instead of attached).
 fn live_data(
     session: Option<&str>,
     wait: Duration,
@@ -387,9 +391,12 @@ fn live_data(
     let state = definition::config_dir().join("state.json");
     // Read-only: rendering must not change the app's saved state (e.g. the
     // last session when `--session` is given).
-    let engine = Engine::spawn(
+    let engine = Engine::spawn_with(
         SharedTransport::new(cli.clone()),
-        Some(StateFile::read_only(state)),
+        engine::Options {
+            state: Some(StateFile::read_only(state)),
+            observe_only: true,
+        },
     );
     engine.set_uses(uses);
     let result = (|| {

@@ -1325,8 +1325,9 @@ pub struct DataModel {
     /// The sidebar: per host (`local`, then `babysit hosts`, then other
     /// hosts seen; only the filter's hosts when it names some) a `host`
     /// item, then that host's sessions that pass `$.filter`, newest first
-    /// (none while the host's section is closed). Polled every 5 s; the
-    /// last list is kept when a poll fails.
+    /// (none while the host's section is closed). Kept current from each
+    /// host's `babysit events` (or `babysit list` every 5 s where a host
+    /// has no events); a host's last rows are kept while it is unreachable.
     sessions: Vec<SessionRowData>,
     /// The session list filter (persisted in `~/.config/nursery/state.json`).
     filter: FilterData,
@@ -1334,7 +1335,8 @@ pub struct DataModel {
     log: LogData,
     /// The open process session's Screen view.
     screen: ScreenData,
-    /// Hosts a session can be started on: `local`, then `babysit hosts`.
+    /// Hosts a session can be started on: `local`, then `babysit hosts`
+    /// (read again every minute).
     hosts: Vec<String>,
     /// Session list and action status.
     deck: DeckData,
@@ -1359,7 +1361,8 @@ struct SessionData {
     can_stop: bool,
     /// The open session has not exited (connecting, live or reconnecting).
     running: bool,
-    /// Synced and attached: commands can be sent (status `live`).
+    /// Synced and attached to a deck session that runs: commands can be
+    /// sent (status `live`).
     connected: bool,
     /// Status flags, one per status, for conditions.
     connecting: bool,
@@ -1372,7 +1375,9 @@ struct SessionData {
     live: bool,
     /// deck, pi_rpc or process (empty when none is open).
     kind: String,
-    /// nursery controls this session (kind deck): prompts, abort, dialogs.
+    /// nursery controls this kind of session (deck): prompts, abort,
+    /// dialogs, while `connected`. A deck session that no longer runs is
+    /// replayed from its output and never `connected`.
     writable: bool,
     /// nursery only reads this session (kinds pi_rpc and process).
     read_only: bool,
@@ -1469,9 +1474,11 @@ struct SessionRowData {
 #[allow(dead_code)]
 #[derive(JsonSchema)]
 struct DeckData {
-    /// The last list poll failed (the previous list is kept).
+    /// Hosts whose session list is unreachable, with why (their last rows
+    /// are kept).
     list_error: Option<String>,
-    /// `babysit hosts` failed (only `local` is offered).
+    /// `babysit hosts` failed (the last hosts are kept; at first only
+    /// `local`).
     hosts_error: Option<String>,
     /// Every known host (`local` and `babysit hosts`) has reported its list
     /// or an error at least once.
@@ -1559,7 +1566,14 @@ struct NoticeData {
 #[allow(dead_code)]
 #[derive(JsonSchema)]
 struct CurrentData {
+    /// Transcript items. A read-only transcript that does not start at the
+    /// beginning of the output has an `earlier` row first. Keys stay the
+    /// same when earlier output is loaded.
     items: Vec<ItemData>,
+    /// How far the items moved down in `items` since the session opened,
+    /// by loading earlier output (negative when only the `earlier` row
+    /// went): clients keep their scroll position with it.
+    prepended: i64,
     /// A run is active (between agent_start and agent_settled).
     streaming: bool,
     /// Last `get_state` data from pi.

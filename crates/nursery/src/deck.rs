@@ -80,6 +80,10 @@ pub struct DeckView {
     local_notice: Option<String>,
     /// A `load_earlier` was sent and not answered yet.
     loading_earlier: bool,
+    /// The engine's event stream ended: shown as the notice from then on.
+    engine_stopped: bool,
+    /// Counts subscriptions to the engine's events (see `follow_events`).
+    events_generation: u64,
     inputs: Rc<HashMap<String, Entity<TextareaState>>>,
     selects: Rc<HashMap<String, Entity<OptionSelect>>>,
     select_options: HashMap<String, Vec<String>>,
@@ -136,6 +140,8 @@ impl DeckView {
             engine_notice: Value::Null,
             local_notice: None,
             loading_earlier: false,
+            engine_stopped: false,
+            events_generation: 0,
             inputs: Rc::new(HashMap::new()),
             selects: Rc::new(HashMap::new()),
             select_options: HashMap::new(),
@@ -157,24 +163,11 @@ impl DeckView {
             let mut rx = engine.subscribe();
             // The snapshot comes at once. Data first: textareas take their
             // initial `value` from it.
-            if let Some(Event::Snapshot { rev, data }) = futures::executor::block_on(rx.next()) {
-                view.set_engine_data(rev, data);
+            match futures::executor::block_on(rx.next()) {
+                Some(Event::Snapshot { rev, data }) => view.set_engine_data(rev, data),
+                _ => view.engine_stopped = true,
             }
-            view._events = Some(cx.spawn_in(window, async move |this, cx| {
-                while let Some(e) = rx.next().await {
-                    // Apply everything available as one batch.
-                    let mut batch = vec![e];
-                    while let Ok(e) = rx.try_recv() {
-                        batch.push(e);
-                    }
-                    if this
-                        .update_in(cx, |v, window, cx| v.apply_events(batch, window, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }));
+            view.follow_events(rx, window, cx);
         }
         view.compose();
         view.sync_widgets(window, cx);
@@ -190,6 +183,60 @@ impl DeckView {
     #[cfg(test)]
     pub fn list_item_count(&self, id: &str) -> usize {
         self.lists[id].state.item_count()
+    }
+
+    /// Applies the events of `rx` as they come. When the stream ends (the
+    /// engine stopped), says so.
+    fn follow_events(
+        &mut self,
+        mut rx: futures::channel::mpsc::UnboundedReceiver<Event>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A later subscription replaces this one: its task stops applying
+        // events even before it is dropped.
+        self.events_generation += 1;
+        let generation = self.events_generation;
+        self._events = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Some(e) = rx.next().await {
+                // Apply everything available as one batch.
+                let mut batch = vec![e];
+                while let Ok(e) = rx.try_recv() {
+                    batch.push(e);
+                }
+                let current = this.update_in(cx, |v, window, cx| {
+                    let current = v.events_generation == generation;
+                    if current {
+                        v.apply_events(batch, window, cx);
+                    }
+                    current
+                });
+                if !matches!(current, Ok(true)) {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |v, cx| {
+                if v.events_generation == generation {
+                    v.set_engine_stopped(cx);
+                }
+            });
+        }));
+    }
+
+    /// Subscribes again: the engine sends a fresh snapshot (after a patch
+    /// that did not apply, the local copy of `$` differs from the
+    /// engine's).
+    fn resubscribe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(engine) = &self.engine else { return };
+        let rx = engine.subscribe();
+        // Replaces (and so ends) the task that follows the old stream.
+        self.follow_events(rx, window, cx);
+    }
+
+    fn set_engine_stopped(&mut self, cx: &mut Context<Self>) {
+        self.engine_stopped = true;
+        self.compose();
+        cx.notify();
     }
 
     /// Shows a data model without an engine (`ui render`).
@@ -268,8 +315,9 @@ impl DeckView {
     /// Applies engine events to the data and the list states.
     fn apply_events(&mut self, events: Vec<Event>, window: &mut Window, cx: &mut Context<Self>) {
         let session_before = self.current_session();
-        let prepended_before = self.data["current"]["prepended"].as_u64();
+        let prepended_before = self.data["current"]["prepended"].as_i64();
         let mut full = false;
+        let mut diverged = false;
         let mut ops: Vec<Op> = Vec::new();
         for e in events {
             match e {
@@ -285,8 +333,9 @@ impl DeckView {
                     let data = Rc::make_mut(&mut self.data);
                     for op in &patch_ops {
                         if let Err(e) = patch::apply(data, op) {
-                            eprintln!("nursery: bad patch: {e}");
+                            eprintln!("nursery: bad patch: {e}; subscribing again");
                             full = true;
+                            diverged = true;
                         }
                     }
                     self.rev = rev;
@@ -309,12 +358,15 @@ impl DeckView {
             self.focus_pending = true;
         }
         // Earlier output prepended: keep showing what was shown.
-        let added = match (prepended_before, self.data["current"]["prepended"].as_u64()) {
-            (Some(a), Some(b)) if b > a && session == session_before => (b - a) as usize,
+        let added = match (prepended_before, self.data["current"]["prepended"].as_i64()) {
+            (Some(a), Some(b)) if session == session_before => b - a,
             _ => 0,
         };
         self.compose();
         self.sync_lists(&ops, full, added);
+        if diverged {
+            self.resubscribe(window, cx);
+        }
         if self.reapply_at.is_some_and(|r| self.rev >= r) {
             self.reapply_at = None;
             self.reapply_widget_values(window, cx);
@@ -345,6 +397,8 @@ impl DeckView {
             None => Value::Null,
         };
         d["deck"]["notice"] = match &self.local_notice {
+            _ if self.engine_stopped => json!({"level": "error", "error": true,
+                "text": "The engine stopped: nothing here updates any more. Restart nursery."}),
             Some(text) => json!({"level": "error", "error": true, "text": text}),
             None => self.engine_notice.clone(),
         };
@@ -356,8 +410,9 @@ impl DeckView {
     }
 
     /// Updates the list states after `ops` (all of them from the data when
-    /// `full`). `added` items were prepended to the transcript.
-    fn sync_lists(&mut self, ops: &[Op], full: bool, added: usize) {
+    /// `full`). The transcript's items moved down by `added` (earlier output
+    /// was loaded; negative when only its `earlier` row went).
+    fn sync_lists(&mut self, ops: &[Op], full: bool, added: i64) {
         let data = self.data.clone();
         for entry in self.lists.values_mut() {
             let pointer = list_pointer(&entry.items_path);
@@ -371,7 +426,7 @@ impl DeckView {
                         covers && !matches!(op, Op::Splice { path, .. } if path == p)
                     })
                 });
-            let top = (added > 0 && pointer.as_deref() == Some("/current/items"))
+            let top = (added != 0 && pointer.as_deref() == Some("/current/items"))
                 .then(|| entry.state.logical_scroll_top());
             if resync {
                 let new = path::eval(&entry.items_path, Scope::new(&data))
@@ -394,11 +449,11 @@ impl DeckView {
                     }
                 }
             }
-            // Keep showing what was shown: the old items moved down by the
-            // added ones (the `earlier` marker row stays first).
+            // Keep showing what was shown: the old items moved by `added`.
             if let Some(top) = top {
+                let moved = i64::try_from(top.item_ix).unwrap_or(i64::MAX) + added;
                 entry.state.scroll_to(ListOffset {
-                    item_ix: top.item_ix + added,
+                    item_ix: usize::try_from(moved.max(0)).unwrap_or(0),
                     offset_in_item: top.offset_in_item,
                 });
             }
@@ -446,8 +501,18 @@ impl DeckView {
         if self.loading_earlier || self.engine.is_none() {
             return;
         }
+        let Some(s) = self.current_session() else {
+            return;
+        };
         self.loading_earlier = true;
-        self.send_action(Action::LoadEarlier, Then::LoadedEarlier, cx);
+        self.send_action(
+            Action::LoadEarlier {
+                host: s.host,
+                id: s.id,
+            },
+            Then::LoadedEarlier,
+            cx,
+        );
     }
 
     // -- Actions --------------------------------------------------------------
@@ -576,8 +641,28 @@ impl DeckView {
                     title: Some(title).filter(|t| !t.is_empty()),
                 }
             }
-            Ok(UiAction::Abort) => Action::Abort,
-            Ok(UiAction::SendRpc(rpc)) => Action::SendRpc { rpc },
+            // Actions on the open session name the session this window
+            // shows: the engine refuses them when it has opened another one
+            // meanwhile.
+            Ok(UiAction::Abort) => {
+                let Some(s) = self.open_target("abort", cx) else {
+                    return;
+                };
+                Action::Abort {
+                    host: s.host,
+                    id: s.id,
+                }
+            }
+            Ok(UiAction::SendRpc(rpc)) => {
+                let Some(s) = self.open_target("send_rpc", cx) else {
+                    return;
+                };
+                Action::SendRpc {
+                    host: s.host,
+                    id: s.id,
+                    rpc,
+                }
+            }
             Ok(UiAction::OpenSession(s)) => Action::OpenSession {
                 host: s.host,
                 id: s.id,
@@ -599,9 +684,28 @@ impl DeckView {
                 then = Then::ReapplyWidgets;
                 Action::ResetFilter
             }
-            Ok(UiAction::SetView(view)) => Action::SetView { view },
+            Ok(UiAction::SetView(view)) => {
+                let Some(s) = self.open_target("set_view", cx) else {
+                    return;
+                };
+                Action::SetView {
+                    host: s.host,
+                    id: s.id,
+                    view,
+                }
+            }
         };
         self.send_action(action, then, cx);
+    }
+
+    /// The open session, for an action on it (`name`); a notice when none
+    /// is open.
+    fn open_target(&mut self, name: &str, cx: &mut Context<Self>) -> Option<SessionRef> {
+        let s = self.current_session();
+        if s.is_none() {
+            self.set_local_notice(format!("{name}: no session is open"), cx);
+        }
+        s
     }
 
     /// Sets textareas with a `value` and selects with a `default` to those
@@ -629,8 +733,8 @@ impl DeckView {
         }
     }
 
-    /// Sends the text of textarea `input`; it is cleared once sent (it stays
-    /// while the session cannot take it).
+    /// Sends the text of textarea `input` to the open session; it is cleared
+    /// once written to the session (it stays when it could not be).
     fn send_prompt(&mut self, input: Option<&str>, cx: &mut Context<Self>) {
         let Some(id) = input else {
             return self.set_local_notice("send_prompt: no input textarea", cx);
@@ -642,7 +746,18 @@ impl DeckView {
         if text.trim().is_empty() {
             return;
         }
-        self.send_action(Action::SendPrompt { text }, Then::ClearInput(state), cx);
+        let Some(s) = self.open_target("send_prompt", cx) else {
+            return;
+        };
+        self.send_action(
+            Action::SendPrompt {
+                host: s.host,
+                id: s.id,
+                text,
+            },
+            Then::ClearInput(state),
+            cx,
+        );
     }
 
     /// Opens the new-session sheet for `host` and focuses its first field.
@@ -703,9 +818,19 @@ impl DeckView {
         }
     }
 
+    /// ⌘.: aborts the open session's run while it can be aborted.
     fn on_abort_run(&mut self, _: &AbortRun, _: &mut Window, cx: &mut Context<Self>) {
-        if self.data["current"]["streaming"] == true {
-            self.send_action(Action::Abort, Then::Nothing, cx);
+        if self.data["session"]["can_abort"] == true
+            && let Some(s) = self.current_session()
+        {
+            self.send_action(
+                Action::Abort {
+                    host: s.host,
+                    id: s.id,
+                },
+                Then::Nothing,
+                cx,
+            );
         }
     }
 

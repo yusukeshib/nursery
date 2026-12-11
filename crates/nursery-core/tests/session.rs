@@ -21,7 +21,7 @@ use futures::{StreamExt, pin_mut};
 use nursery_core::protocol::command;
 use nursery_core::reducer::{ItemBody, Transcript};
 use nursery_core::screen::Screen;
-use nursery_core::sync::{ConnState, Update, run_session};
+use nursery_core::sync::{Command, ConnState, Update, run_session};
 use nursery_core::transport::{
     Attachment, CliTransport, LogStream, RunSpec, SessionInfo, SessionRef, SessionStatus, Transport,
 };
@@ -79,14 +79,14 @@ impl Transport for CuttingTransport {
         }
         Ok(a)
     }
-    fn log(&self, s: &SessionRef, since: u64) -> Result<LogStream> {
-        self.inner.log(s, since)
+    fn log(&self, s: &SessionRef, since: u64, follow: bool) -> Result<LogStream> {
+        self.inner.log(s, since, follow)
     }
     async fn screenshot(&self, s: &SessionRef) -> Result<Screen> {
         self.inner.screenshot(s).await
     }
-    async fn list(&self) -> Result<Vec<SessionInfo>> {
-        self.inner.list().await
+    async fn list(&self, host: &str) -> Result<Vec<SessionInfo>> {
+        self.inner.list(host).await
     }
     async fn hosts(&self) -> Result<Vec<String>> {
         self.inner.hosts().await
@@ -135,7 +135,9 @@ fn user_texts(t: &Transcript) -> Vec<String> {
 async fn open_and_prompt<T: Transport>(transport: &T, session: SessionRef, prompt: &str) -> Run {
     let (cmd_tx, cmd_rx) = mpsc::unbounded();
     let (up_tx, mut up_rx) = mpsc::unbounded();
-    let driver = run_session(transport, session, cmd_rx, up_tx);
+    // Never fired: the session runs throughout.
+    let (_end_tx, end_rx) = futures::channel::oneshot::channel();
+    let driver = run_session(transport, session, cmd_rx, end_rx, up_tx);
     let want = format!("echo: {prompt}");
     let collector = async move {
         let mut run = Run {
@@ -157,9 +159,8 @@ async fn open_and_prompt<T: Transport>(transport: &T, session: SessionRef, promp
             let reset = matches!(u, Update::Reset { .. });
             run.updates.push(u);
             if reset && !sent {
-                cmd_tx
-                    .unbounded_send(command::prompt(prompt, None))
-                    .unwrap();
+                let (cmd, _written) = Command::new(command::prompt(prompt, None));
+                cmd_tx.unbounded_send(cmd).unwrap();
                 sent = true;
             }
             if sent
