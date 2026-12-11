@@ -13,7 +13,8 @@ use serde_json::Value;
 use super::preview::tool_preview;
 use super::{
     Block, ExtensionState, Item, ItemBody, NoticeLevel, Queue, ToolItem, ToolPhase, Transcript,
-    cap_lines, edit_diff, format_duration, one_line, result_content_text, tool_kind, tool_summary,
+    cap_lines, edit_diff, format_duration, one_line, result_content_text, tool_description,
+    tool_kind, tool_summary,
 };
 use crate::ansi;
 use crate::ui::DataUses;
@@ -127,8 +128,13 @@ pub struct ToolItemData<'a> {
     args: Option<&'a Value>,
     /// The arguments as pretty JSON, or the streamed argument text.
     args_text: String,
-    /// One-line description from the arguments (command, path, ...).
+    /// One line from the arguments: the `description`, else the
+    /// command, path, ...
     summary: String,
+    /// The purpose the call states in a `description` argument (any
+    /// tool's), trimmed; empty when none. A described call has no
+    /// collapsed preview: collapsed, it is the header alone.
+    description: &'a str,
     /// streaming, pending, running, done, error, interrupted.
     status: &'static str,
     /// `running…`, `1.2 s`, `error · 85 ms`, `interrupted`, ...
@@ -173,8 +179,8 @@ pub struct ToolItemData<'a> {
     /// What the block shows while collapsed, per tool as pi's terminal
     /// interface does (bash: the last 5 output lines, write: the first 10
     /// content lines, grep / find / ls: the first 15 / 20 / 20 result
-    /// lines, read and edit: none, others: the first 10; see
-    /// `reducer::preview`). Empty: none.
+    /// lines, read and edit: none, others: the first 10; a call with a
+    /// `description`: none; see `reducer::preview`). Empty: none.
     preview_text: String,
     /// `... (N more lines)`, or `... (N earlier lines)` when
     /// `preview_tail`; empty when nothing was left out.
@@ -723,6 +729,7 @@ impl ToolItem {
             args: uses.args.then_some(&self.args),
             args_text: cap_lines(&args_text, 200, 20_000),
             summary: tool_summary(&self.args, &self.args_stream),
+            description: tool_description(&self.args).unwrap_or(""),
             status: self.status(),
             status_text,
             running: !self.phase.is_finished(),

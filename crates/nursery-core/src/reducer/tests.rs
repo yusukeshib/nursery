@@ -83,7 +83,10 @@ fn fixture_full_stream() {
     let tools = tools(&t);
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["status"], "done");
-    assert_eq!(tools[0]["summary"], "echo hi");
+    // The call states its purpose: that is the summary, the command is
+    // in the arguments.
+    assert_eq!(tools[0]["summary"], "Run echo hi as requested");
+    assert_eq!(tools[0]["args"]["command"], "echo hi");
     assert_eq!(tools[0]["duration_ms"], 107);
     assert!(tools[0]["result_text"].as_str().unwrap().contains("hi"));
     // No streaming assistant left open.
@@ -136,10 +139,10 @@ fn tools_fixture_tool_calls_errors_steering_and_abort() {
     assert_eq!(
         summary,
         [
-            ("echo hi; echo there", "done"),
+            ("Run the requested echo commands", "done"),
             ("/nonexistent/pi-deck-missing.txt", "error"),
-            ("sleep 6; echo slept", "done"),
-            ("sleep 40; echo late", "error"),
+            ("Run the requested sleep and echo command", "done"),
+            ("Run the requested 40-second sleep then echo", "error"),
         ]
     );
     assert_eq!(tools[1]["tool_name"], "read");
@@ -594,6 +597,81 @@ fn tool_results_flag_images() {
     );
     assert_eq!(items[0]["has_images"], true);
     assert!(items[1].get("result").is_none());
+}
+
+/// A call that states its purpose in `description` shows it as its
+/// summary and has no collapsed preview, whatever the tool; a blank one
+/// counts as none, and calls without one keep their summary and preview.
+#[test]
+fn described_tool_calls_show_the_description_alone() {
+    let output: String = (1..=30).map(|i| format!("out {i}\n")).collect();
+    let calls = [
+        (
+            "run",
+            json!({"command": "make all", "description": "  Build all\n targets "}),
+        ),
+        ("run", json!({"command": "make all", "description": " \n"})),
+        ("run", json!({"command": "make all"})),
+        ("bash", json!({"command": "make all"})),
+        ("read", json!({"path": "a.txt"})),
+        ("write", json!({"path": "a.txt", "content": output})),
+        (
+            "edit",
+            json!({"path": "a.txt", "edits": [{"oldText": "a", "newText": "b"}]}),
+        ),
+    ];
+    let mut t = Transcript::new();
+    for (i, (name, args)) in calls.iter().enumerate() {
+        let id = format!("c{i}");
+        apply(
+            &mut t,
+            &line(json!({"type": "tool_execution_start", "toolCallId": id,
+            "toolName": name, "args": args})),
+        );
+        apply(
+            &mut t,
+            &line(json!({"type": "tool_execution_end", "toolCallId": id,
+            "toolName": name, "result": {"content": [{"type": "text", "text": output}]},
+            "isError": false})),
+        );
+    }
+    let tools = tools(&t);
+    let row = |v: &Value| {
+        (
+            v["summary"].as_str().unwrap().to_owned(),
+            v["description"].as_str().unwrap().to_owned(),
+            v["has_preview"].as_bool().unwrap(),
+        )
+    };
+    let rows: Vec<_> = tools.iter().map(row).collect();
+    let r = |s: &str, d: &str, p: bool| (s.to_owned(), d.to_owned(), p);
+    assert_eq!(
+        rows,
+        [
+            r("Build all…", "Build all\n targets", false),
+            r("make all", "", true),
+            r("make all", "", true),
+            r("make all", "", true),
+            r("a.txt", "", false),
+            r("a.txt", "", true),
+            r("a.txt", "", false),
+        ]
+    );
+    // The described call keeps its arguments and result for the body.
+    assert!(tools[0]["args_text"].as_str().unwrap().contains("make all"));
+    assert!(
+        tools[0]["result_text"]
+            .as_str()
+            .unwrap()
+            .starts_with("out 1\n")
+    );
+    assert_eq!(tools[0]["preview_text"], "");
+    assert_eq!(tools[0]["preview_hint"], "");
+    // Without a description: the fallback head, bash's tail, write's head.
+    assert_eq!(tools[2]["preview_hint"], "... (20 more lines)");
+    assert_eq!(tools[3]["preview_hint"], "... (25 earlier lines)");
+    assert_eq!(tools[5]["preview_hint"], "... (20 more lines, 30 total)");
+    assert_eq!(tools[6]["has_diff"], true);
 }
 
 #[test]

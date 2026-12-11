@@ -107,8 +107,12 @@ refused.
   for pi-style previews (`item.preview_text`, `item.preview_hint_above`,
   `item.preview_hint_below`). An edit block (`item.has_diff`) starts open
   (`"open": "item.has_diff"`) so its diff shows as in pi; collapsed, it
-  is the header alone. The user's toggle is kept per item key, so it
-  survives new output.
+  is the header alone. A call of any tool that states its purpose in a
+  `description` argument (not blank) has that as `item.description`
+  (trimmed; empty when none) and, made one line, as `item.summary`, and
+  no preview (`item.has_preview` is false): collapsed, it is the header
+  alone, and its arguments and result are in the body. The user's toggle
+  is kept per item key, so it survives new output.
 - **Runs and links**: a `spans` node (`{"type": "spans", "value":
   "$.current.footer.spans", "style": "numeric"}`) draws one line from a
   list of runs `{text, url, tint, quiet}`: a run with a `url` is a link
