@@ -32,8 +32,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::framing::{Frame, Framer};
-use crate::reducer::NoticeLevel;
-use crate::sync::{
+use crate::pi::reducer::NoticeLevel;
+use crate::pi::sync::{
     ConnState, EndSignal, RETRY_MIN, Update, ended, next_delay, status_with_retries,
 };
 use crate::transport::{SessionRef, SessionStatus, Transport};
@@ -369,7 +369,7 @@ pub enum TailMode {
 /// away): a running session until it exits, one that `end` already says
 /// has ended only to the current end of its output. Reports
 /// [`Update::Tail`] once reading starts, then lines, offsets and connection
-/// states, as [`crate::sync::run_session`] does. When `end` fires while
+/// states, as [`crate::pi::sync::run_session`] does. When `end` fires while
 /// following, the rest of the output is read and the session reported as
 /// exited with that status. Never writes to the session.
 pub async fn run_tail<T: Transport>(
@@ -546,8 +546,8 @@ async fn drive_tail<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::Line;
-    use crate::reducer::{Transcript, apply};
+    use crate::pi::reducer::{Transcript, apply};
+    use crate::pi::rpc::Line;
     use serde_json::json;
 
     fn texts(frames: &[Frame]) -> Vec<String> {

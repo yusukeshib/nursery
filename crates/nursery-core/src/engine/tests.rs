@@ -15,10 +15,10 @@ use serde_json::{Value, json};
 use super::actions::PendingStop;
 use super::open::Body;
 use super::{Action, Engine, EngineHandle, Event, Method, SessionHeader, StateFile, View, patch};
-use crate::protocol::Line;
-use crate::reducer::NoticeLevel;
+use crate::pi::reducer::NoticeLevel;
+use crate::pi::rpc::Line;
+use crate::pi::sync::{ConnState, Update};
 use crate::screen::{Screen, parse_screenshot};
-use crate::sync::{ConnState, Update};
 use crate::transport::{
     Attachment, LogStream, RunSpec, SessionInfo, SessionRef, SessionState, SessionStatus,
     SharedTransport, Transport, parse_list,
@@ -1800,7 +1800,7 @@ fn step(
 #[test]
 fn patches_equal_the_full_diff_on_recorded_sessions() {
     use crate::framing::Framer;
-    use crate::reducer::{Transcript, apply};
+    use crate::pi::reducer::{Transcript, apply};
     use crate::ui::DataUses;
     for (name, fixture) in SESSION_FIXTURES {
         let fake = Fake::all_kinds();

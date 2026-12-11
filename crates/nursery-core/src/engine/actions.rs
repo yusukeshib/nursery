@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use super::{Engine, Reply};
-use crate::reducer::NoticeLevel;
+use crate::pi::reducer::NoticeLevel;
 use crate::sessions::{self, SessionKind};
 use crate::transport::{SessionRef, Transport as _};
 

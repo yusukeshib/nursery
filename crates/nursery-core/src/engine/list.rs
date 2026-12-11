@@ -16,7 +16,7 @@ use futures::{FutureExt as _, StreamExt as _};
 
 use super::{Engine, StateFile};
 use crate::filter::{DeckState, Filter, SavedSession};
-use crate::reducer::NoticeLevel;
+use crate::pi::reducer::NoticeLevel;
 use crate::sessions::{self, POLL_INTERVAL};
 use crate::tags::{self, TagColor, Tags};
 use crate::transport::{SessionInfo, SessionRef, SharedTransport, Transport as _};

@@ -18,10 +18,10 @@ use futures::channel::mpsc;
 use futures::future::{Either, select};
 use futures::io::AsyncRead;
 use futures::{StreamExt, pin_mut};
-use nursery_core::protocol::command;
-use nursery_core::reducer::{ItemBody, Transcript};
+use nursery_core::pi::reducer::{ItemBody, Transcript};
+use nursery_core::pi::rpc::command;
+use nursery_core::pi::sync::{Command, ConnState, Update, run_session};
 use nursery_core::screen::Screen;
-use nursery_core::sync::{Command, ConnState, Update, run_session};
 use nursery_core::transport::{
     Attachment, CliTransport, LogStream, RunSpec, SessionInfo, SessionRef, SessionStatus, Transport,
 };
@@ -161,10 +161,10 @@ async fn open_and_prompt<T: Transport>(transport: &T, session: SessionRef, promp
             };
             u.apply_to(&mut run.transcript);
             let reset = matches!(u, Update::Reset { .. });
-            if let Update::Line(nursery_core::protocol::Line::Json(r)) = &u {
+            if let Update::Line(nursery_core::pi::rpc::Line::Json(r)) = &u {
                 match &r.kind {
-                    nursery_core::protocol::Kind::AgentSettled { .. } if sent => settled = true,
-                    nursery_core::protocol::Kind::Response(resp)
+                    nursery_core::pi::rpc::Kind::AgentSettled { .. } if sent => settled = true,
+                    nursery_core::pi::rpc::Kind::Response(resp)
                         if settled && resp.command.as_deref() == Some("get_session_stats") =>
                     {
                         refreshed = true

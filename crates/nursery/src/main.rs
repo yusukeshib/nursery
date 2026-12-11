@@ -21,9 +21,9 @@ use clap::{Parser, Subcommand};
 use gpui_kit::*;
 use nursery_core::framing::Framer;
 use nursery_core::link;
-use nursery_core::protocol::Line;
-use nursery_core::reducer::{Transcript, apply};
-use nursery_core::sync::ConnState;
+use nursery_core::pi::reducer::{Transcript, apply};
+use nursery_core::pi::rpc::Line;
+use nursery_core::pi::sync::ConnState;
 use nursery_core::transport::{CliTransport, SessionRef, SharedTransport, parse_list};
 use nursery_core::ui;
 

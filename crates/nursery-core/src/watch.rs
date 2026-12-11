@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn tool_kinds_and_edit_diffs() {
-        use crate::reducer::{edit_diff, tool_kind};
+        use crate::pi::reducer::{edit_diff, tool_kind};
         assert_eq!(tool_kind("bash"), "shell");
         assert_eq!(tool_kind("edit"), "file");
         assert_eq!(tool_kind("ls"), "file");

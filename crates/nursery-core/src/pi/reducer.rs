@@ -22,7 +22,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::protocol::{
+use crate::pi::rpc::{
     AssistantEvent, Content, ContentBlock, ExtensionUiRequest, Kind, Line, Message, QueueUpdate,
     Record, ToolExecution,
 };
@@ -41,7 +41,7 @@ pub struct Transcript {
     pub streaming: bool,
     /// Last `get_state` data.
     pub state: Option<Value>,
-    /// Last `get_session_stats` data (see [`crate::stats`]).
+    /// Last `get_session_stats` data (see [`crate::pi::stats`]).
     pub session_stats: Option<Value>,
     /// The `usage` of the latest assistant message (its cache hit rate is
     /// pi's `CH`).

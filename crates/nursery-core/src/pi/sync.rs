@@ -34,8 +34,8 @@ use futures::{AsyncReadExt, AsyncWriteExt, StreamExt, pin_mut};
 use serde_json::Value;
 
 use crate::framing::Framer;
-use crate::protocol::{Kind, Line, command};
-use crate::reducer::{NoticeLevel, Transcript, apply};
+use crate::pi::reducer::{NoticeLevel, Transcript, apply};
+use crate::pi::rpc::{Kind, Line, command};
 use crate::transport::{SessionRef, SessionState, SessionStatus, Transport};
 
 /// The connection to the open session, as reported by the driver.
@@ -279,7 +279,7 @@ impl SyncState {
     }
 
     /// Commands that refresh the status line after `update` (see
-    /// [`crate::stats`]): the session stats after each assistant message,
+    /// [`crate::pi::stats`]): the session stats after each assistant message,
     /// and the state too (model, thinking level) once a run settles. Never
     /// on a timer.
     pub fn refresh_after(&mut self, update: &Update) -> Vec<Vec<u8>> {

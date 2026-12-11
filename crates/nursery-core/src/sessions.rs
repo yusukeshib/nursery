@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::reducer::one_line;
+use crate::pi::reducer::one_line;
 use crate::tags::Tags;
 use crate::transport::{RunSpec, SessionInfo, SessionRef};
 use crate::ui::data::const_str;

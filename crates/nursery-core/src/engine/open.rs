@@ -21,13 +21,13 @@ use serde_json::{Value, json};
 
 use super::{Engine, Reply};
 use crate::framing::Frame;
-use crate::protocol::{Kind, Line, Response, StreamingBehavior, command};
-use crate::reducer::{NoticeLevel, Transcript, apply};
-use crate::screen::Screen;
-use crate::sessions::{SessionKind, classify};
-use crate::sync::{
+use crate::pi::reducer::{NoticeLevel, Transcript, apply};
+use crate::pi::rpc::{Kind, Line, Response, StreamingBehavior, command};
+use crate::pi::sync::{
     Command, ConnState, Update, client_prefix, gap_source, line_source, run_session,
 };
+use crate::screen::Screen;
+use crate::sessions::{SessionKind, classify};
 use crate::tail::{LogBuffer, TRANSCRIPT_STEP_BYTES, TailMode, fetch_earlier, run_tail};
 use crate::transport::{SessionInfo, SessionRef, SessionStatus, Transport as _};
 

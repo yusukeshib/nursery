@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::View;
 use crate::filter::FilterField;
-use crate::reducer::NoticeLevel;
+use crate::pi::reducer::NoticeLevel;
 use crate::transport::SessionRef;
 use crate::ui::DataUses;
 

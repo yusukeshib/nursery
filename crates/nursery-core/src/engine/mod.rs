@@ -42,7 +42,7 @@
 //!   ([`open::Body::Process`]).
 //!
 //! A session whose row says it no longer runs is never followed: its driver
-//! is told ([`crate::sync::EndSignal`]) and reads only what is there. An
+//! is told ([`crate::pi::sync::EndSignal`]) and reads only what is there. An
 //! engine that only observes (`ui render --live`, [`Options::observe_only`])
 //! opens every session read-only and refuses every action that would write
 //! to, start, stop or rename a session.
@@ -68,7 +68,7 @@ use futures::channel::oneshot;
 use serde_json::{Value, json};
 
 use crate::filter::Filter;
-use crate::reducer::NoticeLevel;
+use crate::pi::reducer::NoticeLevel;
 use crate::transport::{SessionRef, SharedTransport};
 use crate::ui::DataUses;
 use actions::{Notice, PendingStop};

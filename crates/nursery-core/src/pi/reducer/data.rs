@@ -358,7 +358,7 @@ struct TranscriptData<'a> {
     items: Vec<ItemData<'a>>,
     streaming: bool,
     state: &'a Value,
-    stats: crate::stats::StatsData,
+    stats: crate::pi::stats::StatsData,
     extension: ExtensionData<'a>,
     footer: FooterData,
     queue: QueueData<'a>,
@@ -366,8 +366,8 @@ struct TranscriptData<'a> {
 
 impl Transcript {
     /// `$.current.stats`: pi's footer status line.
-    pub fn stats_data(&self) -> crate::stats::StatsData {
-        crate::stats::data(
+    pub fn stats_data(&self) -> crate::pi::stats::StatsData {
+        crate::pi::stats::data(
             self.session_stats.as_ref(),
             self.state.as_ref(),
             self.last_usage.as_ref(),

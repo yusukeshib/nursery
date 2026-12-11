@@ -2,11 +2,11 @@ use super::*;
 use crate::framing::Framer;
 use crate::ui::DataUses;
 
-const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/pi-session.jsonl");
+const FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/pi-session.jsonl");
 /// Recorded on yusuke-t4-3 (pi 1.9.0): a shell tool call with output, a read
 /// of a missing file (tool error), a steering message sent during a tool
 /// call (`queue_update`), and a run aborted during a tool execution.
-const TOOLS_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/pi-session-tools.jsonl");
+const TOOLS_FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/pi-session-tools.jsonl");
 
 fn lines_of(bytes: &[u8]) -> Vec<Line> {
     let mut f = Framer::new(0);
@@ -500,7 +500,7 @@ fn extension_dialogs_and_fire_and_forget_requests() {
     assert_eq!(t.to_value()["extension"]["widgets_above_text"], "");
 
     // Answering a dialog marks it.
-    assert!(t.extension_ui_responded("d1", &crate::protocol::command::extension_ui_cancel("d1")));
+    assert!(t.extension_ui_responded("d1", &crate::pi::rpc::command::extension_ui_cancel("d1")));
     assert!(!t.extension_ui_responded("nope", &json!({"cancelled": true})));
     let select = t.items[0].to_value();
     assert_eq!(select["response"], "cancelled");
