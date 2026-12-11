@@ -1086,6 +1086,71 @@ fn an_ended_event_stream_is_shown(cx: &mut TestAppContext) {
     });
 }
 
+/// A deck session nursery controls has its composer while it runs (also
+/// while not connected) and a note instead once it ended (here its row says
+/// it died): ⌘., Esc and ⌥↑ then write nothing.
+#[gpui_kit::test]
+fn an_ended_deck_session_has_no_composer(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    let shown = |cx: &mut VisualTestContext, id: &str| {
+        view.read_with(cx, |v, _| {
+            let mut out = Vec::new();
+            super::shown_nodes(
+                &v.definition.layout,
+                nursery_core::ui::path::Scope::new(v.data()),
+                &mut out,
+            );
+            out.iter().any(|n| n.id == id)
+        })
+    };
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "local", "session": "s1"}),
+        None,
+    );
+    settle(cx, &view, "connecting", |v, _| {
+        v.data()["session"]["status"] == "connecting"
+    });
+    redraw(cx, &view);
+    assert!(shown(cx, "input") && shown(cx, "not-connected-text"));
+    assert!(!shown(cx, "session-ended"));
+    live_s1(cx, &view, &fake);
+    fake.output(&json!({"type": "agent_start"}));
+    settle(cx, &view, "the run", |v, _| {
+        v.data()["session"]["can_abort"] == true
+    });
+    redraw(cx, &view);
+    assert!(shown(cx, "input") && shown(cx, "abort"));
+    assert!(!shown(cx, "read-only-note"));
+
+    // s1 dies during the run.
+    {
+        let mut rows = fake.rows.lock().unwrap();
+        let row = rows.iter_mut().find(|r| r.id == "s1").unwrap();
+        let mut raw = row.raw.clone();
+        raw["status"] = json!("dead");
+        *row = SessionInfo::from_value(raw).unwrap();
+    }
+    fake.changed("local");
+    settle(cx, &view, "s1 exited", |v, _| {
+        v.data()["session"]["status"] == "exited"
+    });
+    redraw(cx, &view);
+    let d = data(cx, &view);
+    assert_eq!(d["session"]["writable"], false);
+    assert_eq!(d["session"]["can_abort"], false);
+    assert!(!shown(cx, "input") && !shown(cx, "abort"));
+    assert!(shown(cx, "session-ended") && !shown(cx, "read-only-pi"));
+    let writes = fake.log(|l| l.writes.len());
+    for key in ["cmd-.", "escape", "alt-up"] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+    }
+    assert_eq!(fake.log(|l| l.writes.len()), writes);
+}
+
 /// Opens `s1` and makes it live: its composer is enabled.
 fn live_s1(cx: &mut VisualTestContext, view: &Entity<DeckView>, fake: &Fake) {
     action(

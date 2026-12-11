@@ -111,7 +111,11 @@ Decide details from these.
   is collapsed, as in pi's TUI. Clicking an image opens a preview sheet
   with the image as large as fits the window (its aspect kept); Esc, a
   click outside the image or the close button closes it. A read-only
-  session shows a note where the composer would be.
+  session shows a note where the composer would be, and so does a
+  session nursery started once it has ended (exited, killed or dead):
+  "This session has ended.", with its transcript still readable. A
+  session that runs keeps its composer, disabled with the reason while it
+  connects or reconnects.
 - **Composer**: a text field that grows with its text up to 8 lines, then
   scrolls. During a run, messages sent steer it; pi queues them, and the
   composer lists them above it as pi's terminal interface does

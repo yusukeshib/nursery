@@ -129,7 +129,10 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   says `running` for a dead session (whose `babysit log --follow` never
   ends). A session whose row does not run is read to the end of its
   output and shown as exited; when the row of a session being followed
-  stops running, its driver reads the rest and stops.
+  stops running, its driver reads the rest and stops. A deck session is
+  `$.session.writable` only while it runs (not exited, its row not
+  ended): an ended one has no composer, and `connected` and `can_abort`
+  are false.
 - **Opening a deck session that runs**: `status` gives the output size O,
   `attach --since O` streams from there, then `get_state` and
   `get_messages` give the snapshot (sent again on every attach until it

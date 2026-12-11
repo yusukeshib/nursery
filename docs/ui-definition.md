@@ -248,8 +248,12 @@ refused.
   click of a double-click); the Stop stays pending.
 - **Data model**: `$.sessions` (the sidebar: a `host` item per host, then
   its filtered `session` rows, with their color `tag`), `$.session` (the
-  open session and its state, its `tag`; a deck session that no longer runs is replayed read-only:
-  `$.session.connected` is false, so its composer is disabled),
+  open session and its state, its `tag`; a deck session that no longer runs
+  (exited, or its row says it ended) is replayed read-only:
+  `$.session.writable` and `$.session.connected` are false, so the default
+  definition shows "This session has ended." instead of its composer; one
+  that runs keeps `writable` while it connects or reconnects, its composer
+  disabled),
   `$.current` (its transcript items, by `kind`; `$.current.stats` is
   pi's footer status line; item keys stay the same
   when earlier output is loaded, and `$.current.prepended` is how far the
