@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::collapsible::Collapsible;
@@ -278,6 +279,87 @@ fn raw_json(v: &Value, max_lines: Option<u32>, cx: &App) -> AnyElement {
         .py(px(6.))
         .child(pretty_json(v, max_lines))
         .into_any_element()
+}
+
+/// The image blocks of a pi content array, each scaled down to the
+/// available width and `max_height`.
+fn images(v: &Value, max_height: f32) -> AnyElement {
+    let blocks = v.as_array().map(Vec::as_slice).unwrap_or_default();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .children(
+            blocks
+                .iter()
+                .filter_map(content_image)
+                .map(|(image, size)| {
+                    let el = img(image).max_w_full().rounded(px(RADIUS));
+                    match size {
+                        // One image pixel per point, scaled down (never up) to
+                        // `max_height`; the aspect ratio keeps the height when the
+                        // width is limited by the pane.
+                        Some((w, h)) if w > 0. && h > 0. => {
+                            let scale = (max_height / h).min(1.);
+                            el.w(px(w * scale)).aspect_ratio(w / h)
+                        }
+                        _ => el.max_h(px(max_height)).object_fit(ObjectFit::ScaleDown),
+                    }
+                }),
+        )
+        .into_any_element()
+}
+
+/// A decoded image and its size in pixels, when its header can be read.
+type ContentImage = (Arc<Image>, Option<(f32, f32)>);
+
+/// The image of a pi `{"type": "image", "data", "mimeType"}` block and
+/// its size in pixels (when its header can be read). Images are cached by
+/// their base64 text, so a redraw does not decode them again.
+fn content_image(block: &Value) -> Option<ContentImage> {
+    use base64::Engine as _;
+    use std::cell::RefCell;
+    use std::hash::{BuildHasher as _, RandomState};
+
+    /// Images kept decoded; the cache is cleared when it grows past this.
+    const CACHE_LIMIT: usize = 64;
+    thread_local! {
+        static CACHE: RefCell<(RandomState, HashMap<u64, ContentImage>)> =
+            RefCell::new((RandomState::new(), HashMap::new()));
+    }
+
+    if block.get("type").and_then(Value::as_str) != Some("image") {
+        return None;
+    }
+    let data = block.get("data").and_then(Value::as_str)?;
+    let format = match block.get("mimeType").and_then(Value::as_str)? {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+        "image/webp" => ImageFormat::Webp,
+        "image/gif" => ImageFormat::Gif,
+        "image/svg+xml" => ImageFormat::Svg,
+        "image/bmp" => ImageFormat::Bmp,
+        "image/tiff" => ImageFormat::Tiff,
+        _ => return None,
+    };
+    CACHE.with_borrow_mut(|(hasher, cache)| {
+        let key = hasher.hash_one((format, data));
+        if let Some(entry) = cache.get(&key) {
+            return Some(entry.clone());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .ok()?;
+        let size = imagesize::blob_size(&bytes)
+            .ok()
+            .map(|s| (s.width as f32, s.height as f32));
+        if cache.len() >= CACHE_LIMIT {
+            cache.clear();
+        }
+        let entry = (Arc::new(Image::from_bytes(format, bytes)), size);
+        cache.insert(key, entry.clone());
+        Some(entry)
+    })
 }
 
 /// A collapsible block: `header` always, `body` while open. Clicking the
@@ -726,6 +808,10 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             )
         }
         NodeKind::RawJson(p) => raw_json(path::eval(&p.value, env.scope()), p.max_lines, cx),
+        NodeKind::Images(p) => images(
+            path::eval(&p.value, env.scope()),
+            p.max_height.unwrap_or(300.),
+        ),
         NodeKind::Textarea(p) => match (env.item.is_none(), env.inputs.get(&node.id)) {
             (true, Some(state)) => {
                 let disabled = env.condition(&p.disabled);

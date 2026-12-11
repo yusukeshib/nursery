@@ -45,6 +45,7 @@ pub const PRIMITIVES: &[&str] = &[
     "button",
     "menu_button",
     "raw_json",
+    "images",
     "select",
     "pressable",
     "collapsible",
@@ -115,6 +116,7 @@ pub enum NodeKind {
     Button(ButtonProps),
     MenuButton(MenuButtonProps),
     RawJson(RawJsonProps),
+    Images(ImagesProps),
     Select(SelectProps),
     Pressable(PressableProps),
     Collapsible(CollapsibleProps),
@@ -656,6 +658,11 @@ impl Checker {
                 self.path(&format!("{p}/value"), &t.value, ctx);
                 NodeKind::RawJson(t)
             }
+            "images" => {
+                let t: ImagesProps = self.props(p, &ty, &props)?;
+                self.path(&format!("{p}/value"), &t.value, ctx);
+                NodeKind::Images(t)
+            }
             "collapsible" => {
                 let t: CollapsibleProps = self.props(p, &ty, &props)?;
                 if let Some(o) = &t.open {
@@ -1175,6 +1182,15 @@ enum NodeSchema {
         common: Common,
         #[serde(flatten)]
         props: RawJsonProps,
+    },
+    /// The images among a bound array of pi content blocks (base64 `data`
+    /// with `mimeType`), scaled down to the available width and
+    /// `max_height`.
+    Images {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: ImagesProps,
     },
     /// Drop-down choice (only in `layout`). Its value is `$.input.<id>`.
     Select {

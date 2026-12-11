@@ -458,12 +458,14 @@
           {
             "id": "tool-result",
             "type": "column",
+            "gap": 8,
             "surface": "code",
             "padding_x": 10,
             "padding_y": 8,
             "visible": "item.result_text",
             "children": [
               { "id": "tool-result-text", "type": "text", "text": "{{ item.result_text }}", "style": "code", "visible": "!item.is_error" },
+              { "id": "tool-result-images", "type": "images", "value": "item.result.content" },
               { "id": "tool-error-text", "type": "text", "text": "{{ item.result_text }}", "style": "code_error", "visible": "item.is_error" }
             ]
           }

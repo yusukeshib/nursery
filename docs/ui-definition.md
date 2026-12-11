@@ -45,7 +45,7 @@ loaded: what the app would show now.
 
 - **Nodes**: containers (`row`, `column`, `scroll`, `pressable`,
   `collapsible`, `sheet`), content (`text`, `markdown`, `icon`, `raw_json`,
-  `virtual_list`) and controls (`textarea`, `select`, `button`,
+  `images`, `virtual_list`) and controls (`textarea`, `select`, `button`,
   `menu_button`). Every node needs a stable `id`; any node can have
   `visible: "<condition>"`.
 - **Roles, not values**: appearance is chosen by role names (text `style`,

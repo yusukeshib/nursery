@@ -18,6 +18,8 @@ driver = ["gpui-kit/driver"]
 [dependencies]
 nursery-core.workspace = true
 anyhow.workspace = true
+base64 = "0.22"
+imagesize = "0.15"
 clap = { version = "4", features = ["derive"] }
 futures.workspace = true
 serde_json.workspace = true
