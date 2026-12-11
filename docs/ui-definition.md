@@ -62,9 +62,10 @@ loaded: what the app would show now.
   a collapsed raw-JSON row, so new pi record types stay visible.
 - **Actions** (a name, or an object with `name` and arguments):
   `send_prompt`, `abort`, `send_rpc`, `open_session`, `new_session`,
-  `stop_session`, `set_filter`, `toggle_filter`, `reset_filter`,
-  `toggle_host`, `set_view`, and the window-only `begin_new_session` /
-  `cancel_new_session` (the New Session sheet). The window resolves the
+  `stop_session`, `rename_session`, `set_filter`, `toggle_filter`,
+  `reset_filter`, `toggle_host`, `set_view`, and the window-only
+  `begin_new_session` / `cancel_new_session` (the New Session sheet) and
+  `begin_rename` / `cancel_rename` (the Rename sheet). The window resolves the
   bindings in their arguments and sends the result to the engine (see
   [architecture.md](architecture.md)).
 - **Data model**: `$.sessions` (filtered list rows), `$.session` (the open

@@ -87,6 +87,13 @@ pub enum Action {
         host: String,
         id: String,
     },
+    /// Set a session's title (`babysit title`); `None` removes it.
+    RenameSession {
+        host: String,
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
     /// Reopen the session opened last (saved in the state file), once the
     /// list shows it. Nothing happens when it is no longer listed or another
     /// session is opened first.

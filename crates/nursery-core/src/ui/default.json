@@ -127,8 +127,19 @@
                 "grow": true,
                 "visible": "$.session.open",
                 "children": [
-                  { "id": "header-title", "type": "text", "text": "{{ $.session.id }}", "style": "title", "truncate": true },
-                  { "id": "header-subtitle", "type": "text", "text": "{{ $.session.host_label }} · {{ $.session.kind_label }} · {{ $.session.status_text }}", "style": "caption", "truncate": true }
+                  {
+                    "id": "header-title-row",
+                    "type": "row",
+                    "gap": 4,
+                    "align": "center",
+                    "hover_group": true,
+                    "children": [
+                      { "id": "header-title", "type": "text", "text": "{{ $.session.label }}", "style": "title", "truncate": true },
+                      { "id": "header-rename", "type": "button", "icon": "pencil", "variant": "borderless", "hover_only": true, "tooltip": "Rename", "action": "begin_rename" }
+                    ]
+                  },
+                  { "id": "header-subtitle", "type": "text", "text": "{{ $.session.host_label }} · {{ $.session.kind_label }} · {{ $.session.status_text }}", "style": "caption", "truncate": true, "visible": "!$.session.title" },
+                  { "id": "header-subtitle-id", "type": "text", "text": "{{ $.session.id }} · {{ $.session.host_label }} · {{ $.session.kind_label }} · {{ $.session.status_text }}", "style": "caption", "truncate": true, "visible": "$.session.title" }
                 ]
               },
               {
@@ -286,6 +297,33 @@
         ]
       },
       {
+        "id": "rename-sheet",
+        "type": "sheet",
+        "visible": "$.deck.rename",
+        "dismiss": "cancel_rename",
+        "children": [
+          { "id": "rename-heading", "type": "text", "text": "Rename {{ $.deck.rename.label }}", "style": "title" },
+          { "id": "rename-help", "type": "text", "text": "The title is shown instead of the session id. Leave it empty to show the id again.", "style": "secondary" },
+          {
+            "id": "rename-title",
+            "type": "textarea",
+            "placeholder": "{{ $.deck.rename.id }}",
+            "max_rows": 1,
+            "submit": { "name": "rename_session", "host": "{{ $.deck.rename.host }}", "session": "{{ $.deck.rename.id }}", "value": "{{ $.input.rename-title }}" }
+          },
+          {
+            "id": "rename-buttons",
+            "type": "row",
+            "gap": 8,
+            "justify": "end",
+            "children": [
+              { "id": "rename-cancel", "type": "button", "label": "Cancel", "variant": "bordered", "action": "cancel_rename" },
+              { "id": "rename-save", "type": "button", "label": "Rename", "variant": "default", "action": { "name": "rename_session", "host": "{{ $.deck.rename.host }}", "session": "{{ $.deck.rename.id }}", "value": "{{ $.input.rename-title }}" } }
+            ]
+          }
+        ]
+      },
+      {
         "id": "new-session-sheet",
         "type": "sheet",
         "visible": "$.deck.new_session",
@@ -358,7 +396,7 @@
         "children": [
           { "id": "session-agent", "type": "icon", "symbol": "agent", "style": "secondary", "visible": "!item.process" },
           { "id": "session-process", "type": "icon", "symbol": "terminal", "style": "secondary", "visible": "item.process" },
-          { "id": "session-id", "type": "text", "text": "{{ item.id }}", "truncate": true, "grow": true },
+          { "id": "session-label", "type": "text", "text": "{{ item.label }}", "truncate": true, "grow": true },
           { "id": "session-failed", "type": "icon", "symbol": "dot", "tint": "red", "visible": "item.failed" },
           { "id": "session-stop", "type": "button", "icon": "stop", "variant": "borderless", "hover_only": true, "tooltip": "Stop {{ item.id }}", "visible": "item.can_stop", "action": "stop_session" },
           { "id": "session-stop-confirm", "type": "button", "label": "Confirm Stop", "variant": "destructive", "visible": "item.stop_pending", "action": "stop_session" }

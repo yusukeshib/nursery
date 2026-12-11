@@ -29,7 +29,7 @@ pub mod patch;
 pub mod protocol;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -358,6 +358,8 @@ pub struct Engine {
     pending_stop: Option<SessionRef>,
     /// A session to open once the first list tells its kind.
     pending_open: Option<SessionRef>,
+    /// Deck sessions nursery has titled (or tried to) from a prompt.
+    titled: HashSet<SessionRef>,
     /// The session opened last (persisted).
     last_session: Option<SessionRef>,
     /// `restore_session` waiting for the last session's list row.
@@ -476,6 +478,7 @@ impl Engine {
                 collapsed_hosts: state.collapsed_hosts,
                 pending_stop: None,
                 pending_open: None,
+                titled: HashSet::new(),
                 last_session: state.last_session.map(|s| SessionRef::new(s.host, s.id)),
                 pending_restore: None,
                 history: Vec::new(),
@@ -624,6 +627,9 @@ impl Engine {
             Action::RestoreSession => {
                 self.restore_session();
                 Ok(())
+            }
+            Action::RenameSession { host, id, title } => {
+                return self.rename_session(SessionRef::new(host, id), title, reply);
             }
             Action::NewSession { host, cwd } => return self.new_session(host, cwd, reply),
             Action::StopSession { host, id } => {
@@ -817,6 +823,14 @@ impl Engine {
     /// The kind of `session` from its list row. Sessions not in the list are
     /// treated as processes (read-only), so nursery never writes to a
     /// session it cannot classify.
+    /// The session's title from its list row.
+    fn title_of(&self, session: &SessionRef) -> Option<&str> {
+        self.sessions
+            .iter()
+            .find(|s| s.host == session.host && s.id == session.id)
+            .and_then(|s| s.title.as_deref())
+    }
+
     fn kind_of(&self, session: &SessionRef) -> SessionKind {
         self.sessions
             .iter()
@@ -1130,7 +1144,71 @@ impl Engine {
             .transcript
             .streaming
             .then_some(StreamingBehavior::Steer);
-        self.send(command::prompt(text, behavior))
+        self.send(command::prompt(text, behavior))?;
+        self.title_from_prompt(text);
+        Ok(())
+    }
+
+    /// Sets (or with `None` removes) `session`'s title. A session renamed
+    /// here is never titled from a prompt afterwards.
+    fn rename_session(&mut self, session: SessionRef, title: Option<String>, reply: Reply) {
+        let Some(transport) = self.transport.clone() else {
+            let r = self.fail("cannot rename sessions here (no transport)");
+            return self.done(reply, r.map(|()| json!({})));
+        };
+        let title = title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+        self.titled.insert(session.clone());
+        self.spawn_task(|weak| async move {
+            let r = transport.set_title(&session, title.as_deref()).await;
+            let Some(e) = weak.upgrade() else { return };
+            let mut e = e.borrow_mut();
+            let result = match r {
+                Ok(()) => {
+                    e.request_refresh();
+                    Ok(json!({}))
+                }
+                Err(err) => e
+                    .fail(format!(
+                        "renaming {} on {} failed (babysit 0.22.0 or newer is needed): {err:#}",
+                        session.id, session.host
+                    ))
+                    .map(|()| json!({})),
+            };
+            e.mark();
+            e.done(reply, result);
+        })
+        .detach();
+    }
+
+    /// Names a deck session without a title after the first line of the
+    /// prompt sent to it (`babysit title`), once per session. Best effort:
+    /// a babysit without titles (older than 0.22.0) just leaves it unnamed.
+    fn title_from_prompt(&mut self, text: &str) {
+        let Some(session) = self.connection.as_ref().map(Connection::session_ref) else {
+            return;
+        };
+        if self.title_of(&session).is_some() || !self.titled.insert(session.clone()) {
+            return;
+        }
+        let Some(title) = text.lines().map(str::trim).find(|l| !l.is_empty()) else {
+            return;
+        };
+        let Some(transport) = self.transport.clone() else {
+            return;
+        };
+        let title = title.to_owned();
+        self.spawn_task(|weak| async move {
+            let r = transport.set_title(&session, Some(&title)).await;
+            let Some(e) = weak.upgrade() else { return };
+            match r {
+                Ok(()) => e.borrow().request_refresh(),
+                Err(err) => eprintln!(
+                    "nursery: cannot title {} on {}: {err:#}",
+                    session.id, session.host
+                ),
+            }
+        })
+        .detach();
     }
 
     // -- Actions -------------------------------------------------------------
@@ -1346,7 +1424,7 @@ impl Engine {
     fn data(&self) -> Value {
         let current = self.connection.as_ref().map(Connection::session_ref);
         let stop_pending = current.is_some() && self.pending_stop == current;
-        let session = match &self.connection {
+        let mut session = match &self.connection {
             Some(c) => c.to_value(self.transcript.streaming, self.view, stop_pending),
             None => json!({
                 "open": false, "running": false, "connected": false, "live": false,
@@ -1360,6 +1438,14 @@ impl Engine {
                 "reconnect_offset": null, "exit_state": null, "exit_code": null, "error": null,
             }),
         };
+        // The title comes from the list row; the label falls back to the id.
+        let title = current.as_ref().and_then(|c| self.title_of(c));
+        session["title"] = json!(title);
+        session["label"] = json!(
+            title
+                .or(current.as_ref().map(|c| c.id.as_str()))
+                .unwrap_or("")
+        );
         // While a read-only backlog is replayed, the transcript and log
         // lists stay empty: filling them at every progress update showed the
         // history scrolling by from the start. They are filled once the

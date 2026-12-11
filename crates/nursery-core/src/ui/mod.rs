@@ -70,6 +70,9 @@ const ACTION_ARGS: &[(&str, &[&str])] = &[
     ("new_session", &["host", "cwd"]),
     ("begin_new_session", &["host"]),
     ("cancel_new_session", &[]),
+    ("begin_rename", &["host", "session"]),
+    ("cancel_rename", &[]),
+    ("rename_session", &["host", "session", "value"]),
     ("toggle_host", &["value"]),
     ("set_filter", &["field", "value"]),
     ("toggle_filter", &["field", "value"]),
@@ -1330,6 +1333,10 @@ struct SessionData {
     host: String,
     /// babysit session id (empty when none is open).
     id: String,
+    /// The open session's title from its list row, null without one.
+    title: Option<String>,
+    /// The title, else the id (empty when none is open).
+    label: String,
     /// Byte offset read so far.
     offset: u64,
     /// none, connecting, live, reconnecting, exited, error.
@@ -1367,6 +1374,11 @@ struct SessionRowData {
     read_only: bool,
     host: String,
     id: String,
+    /// Human-readable title (babysit 0.22.0 `run --title` / `babysit
+    /// title`), null without one.
+    title: Option<String>,
+    /// The title, else the id.
+    label: String,
     namespace: Option<String>,
     /// The command line on one line (an exec wrapper is left out).
     command: String,

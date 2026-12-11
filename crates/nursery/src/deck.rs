@@ -91,6 +91,8 @@ pub struct DeckView {
     title: String,
     /// The host the new-session sheet starts a session on, while it is open.
     new_session_host: Option<String>,
+    /// The session the rename sheet renames, while it is open.
+    rename_target: Option<SessionRef>,
     accent: Accent,
     focus_handle: FocusHandle,
     _events: Option<Task<()>>,
@@ -140,6 +142,7 @@ impl DeckView {
             focus_pending: true,
             title: String::new(),
             new_session_host: None,
+            rename_target: None,
             accent,
             focus_handle: cx.focus_handle(),
             _events: None,
@@ -309,8 +312,8 @@ impl DeckView {
         cx.notify();
     }
 
-    /// Puts the view's keys into the data: `ui`, `deck.new_session` and the
-    /// notice.
+    /// Puts the view's keys into the data: `ui`, `deck.new_session`,
+    /// `deck.rename` and the notice.
     fn compose(&mut self) {
         let ui_status = if self.ui_errors.is_empty() {
             "ok"
@@ -321,6 +324,14 @@ impl DeckView {
         d["ui"] = json!({ "status": ui_status, "errors": self.ui_errors });
         d["deck"]["new_session"] = match &self.new_session_host {
             Some(h) => json!({"host": h, "label": nursery_core::sessions::host_label(h)}),
+            None => Value::Null,
+        };
+        d["deck"]["rename"] = match &self.rename_target {
+            Some(s) => {
+                let title = session_title(d, s);
+                json!({"host": s.host, "id": s.id,
+                    "label": title.clone().unwrap_or_else(|| s.id.clone()), "title": title})
+            }
             None => Value::Null,
         };
         d["deck"]["notice"] = match &self.local_notice {
@@ -522,6 +533,23 @@ impl DeckView {
                 self.compose();
                 return cx.notify();
             }
+            Ok(UiAction::BeginRename(session)) => {
+                return self.begin_rename(session, window, cx);
+            }
+            Ok(UiAction::CancelRename) => {
+                self.rename_target = None;
+                self.compose();
+                return cx.notify();
+            }
+            Ok(UiAction::RenameSession { session, title }) => {
+                self.rename_target = None;
+                self.compose();
+                Action::RenameSession {
+                    host: session.host,
+                    id: session.id,
+                    title: Some(title).filter(|t| !t.is_empty()),
+                }
+            }
             Ok(UiAction::Abort) => Action::Abort,
             Ok(UiAction::SendRpc(rpc)) => Action::SendRpc { rpc },
             Ok(UiAction::OpenSession(s)) => Action::OpenSession {
@@ -593,18 +621,35 @@ impl DeckView {
 
     /// Opens the new-session sheet for `host` and focuses its first field.
     fn begin_new_session(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.rename_target = None;
         self.new_session_host = Some(host);
         self.compose();
-        // The sheet's textarea: the first textarea inside a `sheet` node.
-        if let Some(state) =
-            sheet_textarea(&self.definition.layout).and_then(|id| self.inputs.get(&id).cloned())
+        self.focus_sheet_field(String::new(), window, cx);
+        cx.notify();
+    }
+
+    /// Opens the rename sheet for `session`, its field holding the current
+    /// title.
+    fn begin_rename(&mut self, session: SessionRef, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_session_host = None;
+        let title = session_title(&self.data, &session).unwrap_or_default();
+        self.rename_target = Some(session);
+        self.compose();
+        self.focus_sheet_field(title, window, cx);
+        cx.notify();
+    }
+
+    /// Sets and focuses the first textarea of the sheet shown now.
+    fn focus_sheet_field(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
+        let scope = Scope::new(&self.data);
+        if let Some(state) = sheet_textarea(&self.definition.layout, scope)
+            .and_then(|id| self.inputs.get(&id).cloned())
         {
             state.update(cx, |s, cx| {
-                s.set_value("", window, cx);
+                s.set_value(value, window, cx);
                 s.focus(window, cx);
             });
         }
-        cx.notify();
     }
 
     fn on_new_session_sheet(
@@ -621,7 +666,7 @@ impl DeckView {
     }
 
     fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.new_session_host.take().is_some() {
+        if self.new_session_host.take().is_some() | self.rename_target.take().is_some() {
             window.focus(&self.focus_handle, cx);
             self.compose();
             cx.notify();
@@ -956,7 +1001,8 @@ fn collect(
 }
 
 /// Id of the first textarea inside a `sheet` node.
-fn sheet_textarea(node: &Node) -> Option<String> {
+/// The first textarea of the first `sheet` node shown in `scope`.
+fn sheet_textarea(node: &Node, scope: Scope<'_>) -> Option<String> {
     fn first_textarea(n: &Node) -> Option<String> {
         if let NodeKind::Textarea(_) = n.kind {
             return Some(n.id.clone());
@@ -964,9 +1010,23 @@ fn sheet_textarea(node: &Node) -> Option<String> {
         n.children.iter().find_map(first_textarea)
     }
     if let NodeKind::Sheet(_) = node.kind {
-        return first_textarea(node);
+        let shown = node
+            .visible
+            .as_ref()
+            .is_none_or(|c| path::condition(c, scope));
+        return shown.then(|| first_textarea(node)).flatten();
     }
-    node.children.iter().find_map(sheet_textarea)
+    node.children.iter().find_map(|c| sheet_textarea(c, scope))
+}
+
+/// `session`'s title from its sidebar row in `data`.
+fn session_title(data: &Value, session: &SessionRef) -> Option<String> {
+    data["sessions"]
+        .as_array()?
+        .iter()
+        .find(|r| r["kind"] == "session" && r["host"] == session.host && r["id"] == session.id)
+        .and_then(|r| r["title"].as_str())
+        .map(str::to_owned)
 }
 
 impl Render for DeckView {

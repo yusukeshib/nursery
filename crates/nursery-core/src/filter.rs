@@ -92,8 +92,14 @@ impl Filter {
             .map(str::to_lowercase)
             .collect();
         if !terms.is_empty() {
-            let haystack =
-                format!("{}\n{}\n{}", s.id, command_text(&s.cmd), namespace).to_lowercase();
+            let haystack = format!(
+                "{}\n{}\n{}\n{}",
+                s.id,
+                s.title.as_deref().unwrap_or(""),
+                command_text(&s.cmd),
+                namespace
+            )
+            .to_lowercase();
             if !terms.iter().all(|t| haystack.contains(t.as_str())) {
                 return false;
             }
@@ -373,6 +379,11 @@ mod tests {
         );
         f.query = "   ".into();
         assert_eq!(ids(&f, &list).len(), list.len());
+        // The title too.
+        let mut titled = list.clone();
+        titled[0].title = Some("Fix the Flaky Test".into());
+        f.query = "flaky".into();
+        assert_eq!(ids(&f, &titled), [titled[0].id.clone()]);
     }
 
     #[test]

@@ -134,6 +134,8 @@ pub enum Symbol {
     Ellipsis,
     /// A small filled circle (a status mark).
     Dot,
+    /// Rename / edit.
+    Pencil,
 }
 
 /// Layout props shared by `row`, `column`, `scroll` and `sheet`.
@@ -514,6 +516,9 @@ pub const ACTIONS: &[&str] = &[
     "begin_new_session",
     "cancel_new_session",
     "stop_session",
+    "begin_rename",
+    "cancel_rename",
+    "rename_session",
     "send_rpc",
     "set_filter",
     "toggle_filter",
@@ -538,8 +543,9 @@ pub enum ActionSpec {
 #[serde(deny_unknown_fields)]
 pub struct ActionCall {
     /// One of: send_prompt, abort, open_session, new_session,
-    /// begin_new_session, cancel_new_session, stop_session, send_rpc,
-    /// set_filter, toggle_filter, reset_filter, toggle_host, set_view.
+    /// begin_new_session, cancel_new_session, stop_session, begin_rename,
+    /// cancel_rename, rename_session, send_rpc, set_filter, toggle_filter,
+    /// reset_filter, toggle_host, set_view.
     pub name: String,
     /// `send_prompt`: id of the textarea whose text is sent (and cleared).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -572,7 +578,7 @@ pub struct ActionCall {
     /// comma-separated, `hosts` takes `all` for every host);
     /// `toggle_filter`: the kind or host to add or remove; `set_view`:
     /// transcript, log or screen; `toggle_host`: the host whose section
-    /// opens or closes.
+    /// opens or closes; `rename_session`: the new title (empty clears it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
 }

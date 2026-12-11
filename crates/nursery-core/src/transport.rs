@@ -58,7 +58,8 @@ impl SessionStatus {
 /// babysit 0.20.0 rows: `id`, `host` (`local` or `ts://<name>`), `namespace`,
 /// `state`, `alive`, `exit_code`, `started_at`, `last_change`, `cmd`, `note`.
 /// There is no working directory in 0.20.0; `cwd` is read when a later
-/// version adds it. The whole row is kept in `raw`.
+/// version adds it. `title` (babysit 0.22.0, `run --title` or `babysit
+/// title`) is a human-readable name. The whole row is kept in `raw`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionInfo {
     /// `local` when the row has no host.
@@ -72,6 +73,8 @@ pub struct SessionInfo {
     /// RFC 3339 timestamp as babysit prints it.
     pub started_at: Option<String>,
     pub cwd: Option<String>,
+    /// Human-readable title, when the session has one.
+    pub title: Option<String>,
     pub cmd: Vec<String>,
     pub raw: Value,
 }
@@ -101,6 +104,7 @@ impl SessionInfo {
             exit_code: raw.get("exit_code").and_then(Value::as_i64),
             started_at: s("started_at"),
             cwd: s("cwd"),
+            title: s("title").filter(|t| !t.trim().is_empty()),
             cmd: raw
                 .get("cmd")
                 .and_then(Value::as_array)
@@ -212,6 +216,18 @@ pub trait Transport: Send + Sync + 'static {
     fn hosts(&self) -> impl Future<Output = Result<Vec<String>>> + Send;
     fn run(&self, spec: &RunSpec) -> impl Future<Output = Result<SessionRef>> + Send;
     fn kill(&self, session: &SessionRef) -> impl Future<Output = Result<()>> + Send;
+    /// Sets the session's title (`babysit title`), or removes it with
+    /// `None`. Transports without titles fail, and so does a babysit older
+    /// than 0.22.0.
+    fn set_title(
+        &self,
+        session: &SessionRef,
+        title: Option<&str>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let host = session.host.clone();
+        let _ = title;
+        async move { bail!("no session titles on {host}") }
+    }
 }
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -227,6 +243,11 @@ trait DynTransport: Send + Sync + 'static {
     fn dyn_hosts(&self) -> BoxFuture<'_, Vec<String>>;
     fn dyn_run<'a>(&'a self, spec: &'a RunSpec) -> BoxFuture<'a, SessionRef>;
     fn dyn_kill<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, ()>;
+    fn dyn_set_title<'a>(
+        &'a self,
+        session: &'a SessionRef,
+        title: Option<&'a str>,
+    ) -> BoxFuture<'a, ()>;
 }
 
 impl<T: Transport> DynTransport for T {
@@ -256,6 +277,13 @@ impl<T: Transport> DynTransport for T {
     }
     fn dyn_kill<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, ()> {
         Box::pin(self.kill(session))
+    }
+    fn dyn_set_title<'a>(
+        &'a self,
+        session: &'a SessionRef,
+        title: Option<&'a str>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(self.set_title(session, title))
     }
 }
 
@@ -302,6 +330,9 @@ impl Transport for SharedTransport {
     }
     async fn kill(&self, session: &SessionRef) -> Result<()> {
         self.0.dyn_kill(session).await
+    }
+    async fn set_title(&self, session: &SessionRef, title: Option<&str>) -> Result<()> {
+        self.0.dyn_set_title(session, title).await
     }
 }
 
@@ -595,6 +626,16 @@ impl Transport for CliTransport {
     async fn kill(&self, session: &SessionRef) -> Result<()> {
         let mut c = self.command(&session.host);
         c.args(["kill", "-s", &session.id]);
+        self.output(c).await.map(|_| ())
+    }
+
+    async fn set_title(&self, session: &SessionRef, title: Option<&str>) -> Result<()> {
+        let mut c = self.command(&session.host);
+        c.args(["title", "-s", &session.id]);
+        match title {
+            Some(t) => c.arg("--").arg(t),
+            None => c.arg("--clear"),
+        };
         self.output(c).await.map(|_| ())
     }
 }

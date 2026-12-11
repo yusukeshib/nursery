@@ -30,6 +30,7 @@ const ALL_KINDS: &[u8] =
 struct Log {
     runs: Vec<RunSpec>,
     kills: Vec<SessionRef>,
+    titles: Vec<(SessionRef, Option<String>)>,
     writes: Vec<Value>,
 }
 
@@ -188,6 +189,19 @@ impl Transport for Fake {
     }
     async fn kill(&self, session: &SessionRef) -> Result<()> {
         self.log.lock().unwrap().kills.push(session.clone());
+        Ok(())
+    }
+    async fn set_title(&self, session: &SessionRef, title: Option<&str>) -> Result<()> {
+        self.log
+            .lock()
+            .unwrap()
+            .titles
+            .push((session.clone(), title.map(str::to_owned)));
+        for r in self.rows.lock().unwrap().iter_mut() {
+            if r.host == session.host && r.id == session.id {
+                r.title = title.map(str::to_owned);
+            }
+        }
         Ok(())
     }
 }
@@ -480,4 +494,80 @@ fn filter_controls_show_saved_and_reset_values(cx: &mut TestAppContext) {
             && v.inputs["filter-query"].read(cx).value().is_empty()
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn rename_sheet(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    settle(cx, &view, "the list", |v, _| {
+        v.data()["sessions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|r| r["id"] == "s1"))
+    });
+    let row = |cx: &mut VisualTestContext| {
+        data(cx, &view)["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "s1")
+            .cloned()
+            .unwrap()
+    };
+
+    // Opened for a row; Cancel closes it without renaming.
+    let r = row(cx);
+    action(cx, &view, json!("begin_rename"), Some(r));
+    let d = data(cx, &view);
+    assert_eq!(d["deck"]["rename"]["id"], "s1");
+    assert_eq!(d["deck"]["rename"]["label"], "s1");
+    assert_eq!(d["deck"]["rename"]["title"], Value::Null);
+    action(cx, &view, json!("cancel_rename"), None);
+    assert_eq!(data(cx, &view)["deck"]["rename"], Value::Null);
+    assert!(fake.log(|l| l.titles.is_empty()));
+
+    // Renaming closes the sheet, sets the title, and the row shows it.
+    let r = row(cx);
+    action(cx, &view, json!("begin_rename"), Some(r));
+    action(
+        cx,
+        &view,
+        json!({"name": "rename_session", "host": "local", "session": "s1", "value": "  Fix the build  "}),
+        None,
+    );
+    assert_eq!(data(cx, &view)["deck"]["rename"], Value::Null);
+    settle(cx, &view, "the new label", |v, _| {
+        v.data()["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "s1" && r["label"] == "Fix the build")
+    });
+    assert_eq!(
+        fake.log(|l| l.titles.clone()),
+        [(SessionRef::new("local", "s1"), Some("Fix the build".into()))]
+    );
+    // The sheet starts from the current title.
+    let r = row(cx);
+    action(cx, &view, json!("begin_rename"), Some(r));
+    assert_eq!(data(cx, &view)["deck"]["rename"]["title"], "Fix the build");
+
+    // An empty title removes it: the row shows the id again.
+    action(
+        cx,
+        &view,
+        json!({"name": "rename_session", "host": "local", "session": "s1", "value": " "}),
+        None,
+    );
+    settle(cx, &view, "the id label", |v, _| {
+        v.data()["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "s1" && r["label"] == "s1")
+    });
+    assert_eq!(
+        fake.log(|l| l.titles.last().cloned()),
+        Some((SessionRef::new("local", "s1"), None))
+    );
 }

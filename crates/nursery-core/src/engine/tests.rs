@@ -34,6 +34,8 @@ struct Log {
     screenshots: Vec<SessionRef>,
     runs: Vec<RunSpec>,
     kills: Vec<SessionRef>,
+    /// `set_title` calls.
+    titles: Vec<(SessionRef, Option<String>)>,
     lists: usize,
     statuses: usize,
     /// Commands written to each session, in order.
@@ -205,6 +207,19 @@ impl Transport for Fake {
         for r in self.rows.lock().unwrap().iter_mut() {
             if r.host == session.host && r.id == session.id {
                 r.state = "killed".into();
+            }
+        }
+        Ok(())
+    }
+    async fn set_title(&self, session: &SessionRef, title: Option<&str>) -> Result<()> {
+        self.log
+            .lock()
+            .unwrap()
+            .titles
+            .push((session.clone(), title.map(str::to_owned)));
+        for r in self.rows.lock().unwrap().iter_mut() {
+            if r.host == session.host && r.id == session.id {
+                r.title = title.map(str::to_owned);
             }
         }
         Ok(())
@@ -718,6 +733,14 @@ fn prompts_are_sent_only_while_connected() {
         writes_of(&fake, "prompt"),
         [json!({"type": "prompt", "message": "hello", "id": "pd-3"})]
     );
+    // The first prompt names the untitled session, and the label follows.
+    deck.wait("the title", |f| !f.log(|l| l.titles.is_empty()));
+    assert_eq!(
+        fake.log(|l| l.titles.clone()),
+        [(SessionRef::new("local", "s1"), Some("hello".to_owned()))]
+    );
+    deck.wait_data("the label", |d| d["session"]["label"] == "hello");
+    assert_eq!(deck.data()["session"]["title"], "hello");
     deck.inject(vec![line(json!({"type": "agent_start"}))]);
     let d = deck.data();
     assert_eq!(d["session"]["can_abort"], true);
@@ -727,6 +750,8 @@ fn prompts_are_sent_only_while_connected() {
         .unwrap();
     deck.wait("the steer", |f| writes_of(f, "prompt").len() == 2);
     assert_eq!(writes_of(&fake, "prompt")[1]["streamingBehavior"], "steer");
+    // Only the first prompt names it.
+    assert_eq!(fake.log(|l| l.titles.len()), 1);
 
     // Reconnecting: disabled again, with the offset in the status.
     deck.inject(vec![Update::State(ConnState::Reconnecting {
