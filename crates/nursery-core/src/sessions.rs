@@ -1,8 +1,8 @@
 //! The session list across hosts, session kinds and new-session specs.
 //!
-//! Pure: the app polls [`crate::transport::Transport::list`] (every session
-//! of every host), filters it ([`crate::filter`]) and turns the rows into the
-//! `$.sessions` data model with [`session_rows`].
+//! Pure: the engine keeps every host's rows current ([`crate::watch`]),
+//! filters them ([`crate::filter`]) and turns them into the `$.sessions`
+//! data model with [`sidebar_items`].
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,7 +17,8 @@ pub const NAMESPACE: &str = "pi-rpc";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionKind {
-    /// Namespace `pi-rpc`: started by nursery; full control.
+    /// `pi --mode rpc` in namespace `pi-rpc` (how nursery starts sessions):
+    /// full control while it runs.
     Deck,
     /// Another `pi --mode rpc` (e.g. a pi-babysit subagent under
     /// `pi/<parent>`): read-only transcript.
@@ -64,14 +65,16 @@ pub fn is_pi_rpc_command(cmd: &[String]) -> bool {
         || rest.windows(2).any(|w| w[0] == "--mode" && w[1] == "rpc")
 }
 
-/// The kind of a list row.
+/// The kind of a list row: `deck` needs both the `pi-rpc` namespace and a
+/// `pi --mode rpc` command line, so nursery never writes RPC commands to
+/// something else that runs in that namespace.
 pub fn classify(s: &SessionInfo) -> SessionKind {
-    if s.namespace.as_deref() == Some(NAMESPACE) {
-        SessionKind::Deck
-    } else if is_pi_rpc_command(&s.cmd) {
-        SessionKind::PiRpc
-    } else {
+    if !is_pi_rpc_command(&s.cmd) {
         SessionKind::Process
+    } else if s.namespace.as_deref() == Some(NAMESPACE) {
+        SessionKind::Deck
+    } else {
+        SessionKind::PiRpc
     }
 }
 
@@ -92,7 +95,9 @@ pub fn command_text(cmd: &[String]) -> String {
     shown.join(" ")
 }
 
-/// How often the app polls the session list.
+/// How often a host without `babysit events` has its list polled (see
+/// [`crate::watch`]), and how often `babysit hosts` is retried until it
+/// first succeeds.
 pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The command a new session runs.
@@ -340,14 +345,19 @@ mod tests {
     #[test]
     fn classifies_deck_subagent_and_process_rows() {
         let wrap = "stty -icanon -echo 2>/dev/null; exec \"$0\" \"$@\"";
-        // Deck: the namespace decides, whatever the command.
+        // Deck: namespace pi-rpc and a pi RPC command line.
         assert_eq!(
             classify(&info(Some("pi-rpc"), &["pi", "--mode", "rpc"])),
             SessionKind::Deck
         );
+        // Anything else in that namespace is not controlled.
         assert_eq!(
             classify(&info(Some("pi-rpc"), &["sleep", "1"])),
-            SessionKind::Deck
+            SessionKind::Process
+        );
+        assert_eq!(
+            classify(&info(Some("pi-rpc"), &["pi", "--mode", "json"])),
+            SessionKind::Process
         );
         // pi-babysit subagent shape.
         let sub = [

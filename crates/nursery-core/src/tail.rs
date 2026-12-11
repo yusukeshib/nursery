@@ -1,12 +1,19 @@
-//! Read-only views of sessions nursery does not control.
+//! Read-only views: the replay of sessions nursery does not control, or no
+//! longer controls.
 //!
-//! `pi_rpc` sessions (e.g. pi-babysit subagents) show their transcript and
-//! plain processes their log, both read with `babysit log --raw --follow
-//! --since S` ([`crate::transport::Transport::log`]), which has no way to
-//! write to the session. Reading starts near the end of the output:
-//! S = max(0, output_bytes - [`TAIL_BYTES`]); when S > 0 the partial first
-//! line is dropped. There is no `get_messages` snapshot: every later line is
-//! applied as it comes.
+//! `pi_rpc` sessions (e.g. pi-babysit subagents) and deck sessions that no
+//! longer run show their transcript, plain processes their log, all read
+//! with `babysit log --raw --since S` ([`crate::transport::Transport::log`]),
+//! which has no way to write to the session. Reading starts near the end of
+//! the output: S = max(0, output_bytes - window), with a window of
+//! [`TRANSCRIPT_STEP_BYTES`] for transcripts (more is read on demand with
+//! [`fetch_earlier`]) and [`TAIL_BYTES`] for logs; when S > 0 the partial
+//! first line is dropped. There is no `get_messages` snapshot: every later
+//! line is applied as it comes.
+//!
+//! A running session is followed (`--follow`) until it exits. A session
+//! whose list row says it does not run (exited, killed, dead) is read to the
+//! current end only: `babysit log --follow` of a dead session never ends.
 //!
 //! [`TailReader`], [`strip_ansi`] and [`LogBuffer`] are pure; [`run_tail`]
 //! drives them over a [`Transport`].
@@ -18,12 +25,20 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use futures::AsyncReadExt as _;
 use futures::channel::mpsc::UnboundedSender;
+use futures::future::{Either, FutureExt as _, select};
+use futures::pin_mut;
 use serde_json::{Value, json};
 
 use crate::framing::{Frame, Framer};
 use crate::reducer::NoticeLevel;
-use crate::sync::{ConnState, Update, status_with_retries};
-use crate::transport::{SessionRef, Transport};
+use crate::sync::{
+    ConnState, EndSignal, RETRY_MIN, Update, ended, next_delay, status_with_retries,
+};
+use crate::transport::{SessionRef, SessionStatus, Transport};
+
+/// Bytes of a Log line kept (the rest is dropped; the Log view shows
+/// [`MAX_LINE_CHARS`] characters anyway).
+pub const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
 
 /// How much of the existing output a read-only Log view reads.
 pub const TAIL_BYTES: u64 = 1024 * 1024;
@@ -78,6 +93,15 @@ impl TailReader {
     pub fn new(start: TailStart) -> Self {
         Self {
             framer: Framer::new(start.since),
+            skip: start.skip_first_line,
+        }
+    }
+
+    /// A reader that keeps at most `max` bytes of a line (see
+    /// [`Framer::with_max_line`]).
+    pub fn with_max_line(start: TailStart, max: usize) -> Self {
+        Self {
+            framer: Framer::with_max_line(start.since, max),
             skip: start.skip_first_line,
         }
     }
@@ -247,7 +271,9 @@ impl LogBuffer {
 ///
 /// A read-only view that started reading at `until` (see [`tail_start`])
 /// dropped exactly the lines starting before `until`, so these frames are
-/// what it lacks. Never writes to the session.
+/// what it lacks. Reads without `--follow`, so it ends at the current end
+/// of the output even when no line starts after `until` yet. Never writes
+/// to the session.
 pub async fn fetch_earlier<T: Transport>(
     transport: &T,
     session: &SessionRef,
@@ -261,7 +287,7 @@ pub async fn fetch_earlier<T: Transport>(
     };
     let mut reader = TailReader::new(start);
     let mut log = transport
-        .log(session, reader.offset())
+        .log(session, reader.offset(), false)
         .context("babysit log failed")?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut out = Vec::new();
@@ -290,50 +316,118 @@ pub enum TailMode {
     Log,
 }
 
-/// Follows a session's output read-only until it exits (or the receiver of
-/// `updates` goes away). Reports [`Update::Tail`] once reading starts, then
-/// lines, offsets and connection states, as [`crate::sync::run_session`]
-/// does. Never writes to the session.
+/// Reads a session's output read-only (or the receiver of `updates` goes
+/// away): a running session until it exits, one that `end` already says
+/// has ended only to the current end of its output. Reports
+/// [`Update::Tail`] once reading starts, then lines, offsets and connection
+/// states, as [`crate::sync::run_session`] does. When `end` fires while
+/// following, the rest of the output is read and the session reported as
+/// exited with that status. Never writes to the session.
 pub async fn run_tail<T: Transport>(
     transport: &T,
     session: SessionRef,
     mode: TailMode,
+    end: EndSignal,
     updates: UnboundedSender<Update>,
 ) -> Result<()> {
-    let result = drive_tail(transport, session, mode, &updates).await;
+    let result = drive_tail(transport, session, mode, end, &updates).await;
     if let Err(e) = &result {
         let _ = updates.unbounded_send(Update::State(ConnState::Error(format!("{e:#}"))));
     }
     result
 }
 
+/// Reads `log` into updates until it ends; false when the view went away.
+async fn read_all(
+    log: &mut crate::transport::LogStream,
+    reader: &mut TailReader,
+    mode: TailMode,
+    buf: &mut [u8],
+    send: &impl Fn(Update) -> bool,
+) -> bool {
+    loop {
+        match log.reader.read(buf).await {
+            Ok(0) | Err(_) => return true,
+            Ok(n) => {
+                if !push(reader, mode, &buf[..n], send) {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+/// Turns bytes into updates; false when the view went away.
+fn push(
+    reader: &mut TailReader,
+    mode: TailMode,
+    bytes: &[u8],
+    send: &impl Fn(Update) -> bool,
+) -> bool {
+    for frame in reader.push(bytes) {
+        send(match mode {
+            TailMode::Transcript => Update::Frame {
+                bytes: frame.bytes,
+                start: frame.start,
+            },
+            TailMode::Log => Update::LogLine(strip_ansi(&frame.bytes)),
+        });
+    }
+    send(Update::Offset(reader.offset()))
+}
+
 async fn drive_tail<T: Transport>(
     transport: &T,
     session: SessionRef,
     mode: TailMode,
+    mut end: EndSignal,
     updates: &UnboundedSender<Update>,
 ) -> Result<()> {
     let send = |u: Update| updates.unbounded_send(u).is_ok();
     send(Update::State(ConnState::Connecting));
+    // Known to have ended (its list row): never follow it.
+    let known_end = end.try_recv().ok().flatten();
     let status = status_with_retries(transport, &session, updates).await?;
     let start = match mode {
         TailMode::Transcript => tail_start_within(status.output_bytes, TRANSCRIPT_STEP_BYTES),
         TailMode::Log => tail_start(status.output_bytes),
     };
-    let mut reader = TailReader::new(start);
+    let mut reader = match mode {
+        TailMode::Transcript => TailReader::new(start),
+        TailMode::Log => TailReader::with_max_line(start, MAX_LOG_LINE_BYTES),
+    };
     let mut buf = vec![0u8; 64 * 1024];
-    let mut first = true;
+    let exited = |s: SessionStatus, offset: u64| {
+        Update::State(ConnState::Exited(SessionStatus {
+            output_bytes: offset,
+            ..s
+        }))
+    };
+    let tail = Update::Tail {
+        start: start.start,
+        output_bytes: status.output_bytes,
+    };
+    if let Some(s) = known_end.or_else(|| (!status.is_running()).then(|| status.clone())) {
+        // Not running: read what there is, without following.
+        let mut log = transport
+            .log(&session, reader.offset(), false)
+            .context("babysit log failed")?;
+        if send(tail) && read_all(&mut log, &mut reader, mode, &mut buf, &send).await {
+            send(exited(s, reader.offset()));
+        }
+        return Ok(());
+    }
+    let end = ended(end).fuse();
+    pin_mut!(end);
+    let mut first = Some(tail);
     let mut reconnecting = false;
+    let mut delay = RETRY_MIN;
     loop {
         let mut log = transport
-            .log(&session, reader.offset())
+            .log(&session, reader.offset(), true)
             .context("babysit log failed")?;
-        if first {
-            first = false;
-            if !send(Update::Tail {
-                start: start.start,
-                output_bytes: status.output_bytes,
-            }) {
+        if let Some(tail) = first.take() {
+            if !send(tail) {
                 return Ok(());
             }
         } else if reconnecting {
@@ -341,25 +435,34 @@ async fn drive_tail<T: Transport>(
             send(Update::State(ConnState::Live));
         }
         let before = reader.offset();
-        loop {
-            match log.reader.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    for frame in reader.push(&buf[..n]) {
-                        let u = match mode {
-                            TailMode::Transcript => Update::Frame(frame.bytes),
-                            TailMode::Log => Update::LogLine(strip_ansi(&frame.bytes)),
-                        };
-                        send(u);
-                    }
-                    if !send(Update::Offset(reader.offset())) {
+        let ended = loop {
+            let read = log.reader.read(&mut buf);
+            let event = match select(read, &mut end).await {
+                Either::Left((r, _)) => Either::Left(r),
+                Either::Right((s, _)) => Either::Right(s),
+            };
+            match event {
+                Either::Left(Ok(0) | Err(_)) => break None,
+                Either::Left(Ok(n)) => {
+                    if !push(&mut reader, mode, &buf[..n], &send) {
                         return Ok(()); // the view went away
                     }
                 }
+                Either::Right(s) => break Some(s),
             }
-        }
-        let progressed = reader.offset() > before;
+        };
         drop(log);
+        if let Some(s) = ended {
+            // The list says it ended: read the rest without following.
+            let mut log = transport
+                .log(&session, reader.offset(), false)
+                .context("babysit log failed")?;
+            if read_all(&mut log, &mut reader, mode, &mut buf, &send).await {
+                send(exited(s, reader.offset()));
+            }
+            return Ok(());
+        }
+        delay = next_delay(delay, reader.offset() > before);
         let status = transport.status(&session).await;
         if let Ok(s) = &status
             && !s.is_running()
@@ -373,16 +476,21 @@ async fn drive_tail<T: Transport>(
                 offset: reader.offset(),
             }));
         }
-        if let Err(e) = status {
-            send(Update::Notice {
-                level: NoticeLevel::Warning,
-                text: format!("status failed, retrying: {e:#}"),
-            });
+        let wait = match status {
+            Ok(_) => delay,
+            Err(e) => {
+                send(Update::Notice {
+                    level: NoticeLevel::Warning,
+                    text: format!("status failed, retrying: {e:#}"),
+                });
+                delay.max(Duration::from_secs(2))
+            }
+        };
+        let timer = async_io::Timer::after(wait);
+        if let Either::Right((s, _)) = select(timer, &mut end).await {
+            send(exited(s, reader.offset()));
+            return Ok(());
         }
-        // A log call that ends at once without output (e.g. it fails) is
-        // retried slowly.
-        let delay = if progressed { 300 } else { 2000 };
-        async_io::Timer::after(Duration::from_millis(delay)).await;
     }
 }
 
@@ -400,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn tail_start_reads_the_last_8_mib() {
+    fn tail_start_reads_the_last_window() {
         assert_eq!(
             tail_start(1000),
             TailStart {

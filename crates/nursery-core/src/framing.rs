@@ -9,6 +9,10 @@
 //! The framer counts every byte it is given (including non-JSON lines and the
 //! buffered partial line) so the caller can resume a byte stream at
 //! [`Framer::offset`] without losing or duplicating bytes.
+//!
+//! A framer made with [`Framer::with_max_line`] keeps at most that many bytes
+//! of a line (the rest is counted and dropped), so terminal output that
+//! redraws with `\r` and never ends a line cannot grow memory without bound.
 
 /// One complete line from the stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,9 +27,13 @@ pub struct Frame {
 
 #[derive(Debug, Clone)]
 pub struct Framer {
+    /// The kept bytes of the incomplete line.
     buf: Vec<u8>,
-    /// Offset of `buf[0]` in the stream.
+    /// Offset of the incomplete line's first byte in the stream.
     buf_start: u64,
+    /// Bytes of the incomplete line dropped after `buf` (over `max_line`).
+    dropped: u64,
+    max_line: Option<usize>,
 }
 
 impl Framer {
@@ -35,44 +43,63 @@ impl Framer {
         Self {
             buf: Vec::new(),
             buf_start: offset,
+            dropped: 0,
+            max_line: None,
+        }
+    }
+
+    /// Like [`Framer::new`], keeping at most `max` bytes of each line (the
+    /// first ones); longer lines are cut.
+    pub fn with_max_line(offset: u64, max: usize) -> Self {
+        Self {
+            max_line: Some(max),
+            ..Self::new(offset)
         }
     }
 
     /// Total stream offset after every byte pushed so far, including a
     /// buffered partial line. Resume reading the stream from here.
     pub fn offset(&self) -> u64 {
-        self.buf_start + self.buf.len() as u64
+        self.buf_start + self.buf.len() as u64 + self.dropped
     }
 
-    /// Bytes of an incomplete trailing line.
+    /// Bytes of an incomplete trailing line (as kept).
     pub fn pending(&self) -> &[u8] {
         &self.buf
+    }
+
+    /// Adds bytes of the incomplete line, up to `max_line`.
+    fn keep(&mut self, bytes: &[u8]) {
+        let room = match self.max_line {
+            Some(max) => max.saturating_sub(self.buf.len()).min(bytes.len()),
+            None => bytes.len(),
+        };
+        self.buf.extend_from_slice(&bytes[..room]);
+        self.dropped += (bytes.len() - room) as u64;
     }
 
     /// Feeds bytes and returns every line they complete.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<Frame> {
         let mut frames = Vec::new();
-        let mut scan_from = self.buf.len();
-        self.buf.extend_from_slice(chunk);
-        let mut consumed = 0usize;
-        while let Some(pos) = self.buf[scan_from..].iter().position(|&b| b == b'\n') {
-            let lf = scan_from + pos;
-            let mut line = &self.buf[consumed..lf];
-            if line.last() == Some(&b'\r') {
-                line = &line[..line.len() - 1];
+        let mut rest = chunk;
+        while let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+            self.keep(&rest[..pos]);
+            // After the LF.
+            let end = self.offset() + 1;
+            let mut bytes = std::mem::take(&mut self.buf);
+            if self.dropped == 0 && bytes.last() == Some(&b'\r') {
+                bytes.pop();
             }
             frames.push(Frame {
-                start: self.buf_start + consumed as u64,
-                end: self.buf_start + lf as u64 + 1,
-                bytes: line.to_vec(),
+                start: self.buf_start,
+                end,
+                bytes,
             });
-            consumed = lf + 1;
-            scan_from = consumed;
+            self.buf_start = end;
+            self.dropped = 0;
+            rest = &rest[pos + 1..];
         }
-        if consumed > 0 {
-            self.buf.drain(..consumed);
-            self.buf_start += consumed as u64;
-        }
+        self.keep(rest);
         frames
     }
 }
@@ -123,6 +150,22 @@ mod tests {
         assert_eq!(out[1].end, out[1].start + "plain text\n".len() as u64);
         let rest = f.push(b"\n");
         assert_eq!(lines(&rest), vec!["{\"y\":1}"]);
+    }
+
+    #[test]
+    fn long_lines_are_cut_but_counted() {
+        let mut f = Framer::with_max_line(10, 4);
+        // A line redrawn with CR only, in pieces.
+        assert!(f.push(b"ab").is_empty());
+        assert!(f.push(b"cdef\rgh").is_empty());
+        assert_eq!(f.pending(), b"abcd");
+        assert_eq!(f.offset(), 10 + 9);
+        let out = f.push(b"ij\nxy\r\n");
+        assert_eq!(lines(&out), vec!["abcd", "xy"]);
+        assert_eq!((out[0].start, out[0].end), (10, 22));
+        assert_eq!((out[1].start, out[1].end), (22, 26));
+        assert_eq!(f.offset(), 26);
+        assert!(f.pending().is_empty());
     }
 
     #[test]

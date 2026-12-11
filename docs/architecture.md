@@ -57,37 +57,68 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
 ## Sessions
 
 - **Kinds**, decided from the list row:
-  - `deck`: namespace `pi-rpc`, started by nursery (`babysit run -d
-    --namespace pi-rpc -- pi --mode rpc`). Full control.
+  - `deck`: `pi --mode rpc` in namespace `pi-rpc`, as nursery starts it
+    (`babysit run -d --namespace pi-rpc -- pi --mode rpc`). Full control
+    while it runs. Anything else in that namespace is not a deck session.
   - `pi_rpc`: any other `pi --mode rpc`, e.g. a pi-babysit subagent.
     Read-only, because its stdin is the parent pi's RPC channel: anything
     nursery wrote would be read by pi as if the parent sent it. To instruct
     a subagent, ask its parent.
   - `process`: anything else. Read-only Log and Screen views.
-- **The list** follows one `babysit events` stream per host (a snapshot, then
-  changes). `local` starts at once; the other hosts once `babysit hosts`
-  answers (re-read every 60 s). Each host's first snapshot is shown at
-  once; later changes are applied every 0.5 s. The list counts as loaded
+- **The list** follows one `babysit events` stream per host (`hello`, a
+  snapshot, then changes). The list watcher is the one owner of the host
+  set: `local` starts at once; the other hosts once `babysit hosts`
+  answers (re-read every 60 s, every 5 s while it fails). Hosts that
+  appear get a watcher; hosts that go take their watcher and rows along;
+  `$.hosts` follows. Each host's first snapshot is shown at once; later
+  changes are applied every 0.5 s. The list counts as loaded
   (`$.deck.list_loaded`) once every known host has reported its snapshot
-  or an error. If events are unavailable it falls back to polling
-  `babysit list --all-hosts`. `babysit events` ends when its stdin closes,
+  or an error. A host whose stream ends before `hello` while `babysit
+  list` works there has no `events` (an older babysit): its list is
+  polled every 5 s instead. `babysit events` ends when its stdin closes,
   so nursery keeps that pipe open. Rows are shared (`Arc`) between the
-  host watchers and the engine, not copied. Each row's `status` from babysit is shown as is (`dead`
-  when the owner died without recording an exit); for older babysit it is
-  derived from `state` and `alive`.
-- **Opening a deck session**: `status` gives the output size O, `attach
-  --since O` streams from there, then `get_state` and `get_messages` give the
-  snapshot. After a disconnect it re-attaches from the exact byte offset it
-  has read, so nothing is lost or duplicated.
-- **Opening a read-only session**: `babysit log --raw --follow` from the
-  last 256 KiB, so even multi-megabyte subagents open in about a second.
-  Scrolling to the top reads the previous 256 KiB and keeps the position;
-  the transcript is rebuilt from the raw lines read so far, which the
-  engine keeps as bytes (not parsed).
-  Nothing is ever written to a read-only session.
+  host watchers and the engine, not copied. Each row's `status` from
+  babysit is shown as is (`dead` when the owner died without recording an
+  exit); for older babysit it is derived from `state` and `alive`.
+- **Liveness** comes from the list row, never from `babysit status`, which
+  says `running` for a dead session (whose `babysit log --follow` never
+  ends). A session whose row does not run is read to the end of its
+  output and shown as exited; when the row of a session being followed
+  stops running, its driver reads the rest and stops.
+- **Opening a deck session that runs**: `status` gives the output size O,
+  `attach --since O` streams from there, then `get_state` and
+  `get_messages` give the snapshot (sent again on every attach until it
+  arrives). After a disconnect it re-attaches from the exact byte offset it
+  has read, so nothing is lost or duplicated; attaches that read nothing
+  back off up to 10 s. Commands are written only while attached and live:
+  one sent while connecting, reconnecting or after the end is refused with
+  a transcript notice, never queued, and a prompt is answered only once it
+  is written (the composer keeps the text otherwise). Command ids have a
+  random per-client prefix, because every client of a session sees every
+  response.
+- **Opening a read-only session** (`pi_rpc`, and deck sessions that no
+  longer run, which are replayed the same way): `babysit log --raw` from
+  the last 256 KiB (`--follow` while it runs), so even multi-megabyte
+  subagents open in about a second. Scrolling to the top reads the
+  previous 256 KiB (without `--follow`, so it ends even when no line
+  starts after what is shown) and keeps the position; the transcript is
+  rebuilt from what it was built from: the raw lines read so far, which
+  the engine keeps as bytes (not parsed), and the notices and the
+  session's end. Items are keyed by the offset of the line that made
+  them, so they keep their keys (and expanded blocks) across the rebuild,
+  and `$.current.prepended` says exactly how far the shown items moved. A
+  process's Log view reads the last 1 MiB and keeps at most 64 KiB of a
+  line. Nothing is ever written to a read-only session.
+- **Actions on the open session** (`send_prompt`, `abort`, `send_rpc`,
+  `set_view`, `load_earlier`) name the session the window shows; the
+  engine refuses them when another session is open by then.
 - **Stop** runs `babysit kill` only from an explicit action. Sessions nursery
-  did not start need a second, confirming Stop. Closing the window never
-  stops a session.
+  does not control need a second, confirming Stop; a confirming Stop less
+  than 500 ms after the first is the second click of a double-click and is
+  ignored. Closing the window never stops a session.
+- **`ui render --live`** only observes: its engine opens every session
+  read-only (deck sessions are replayed) and refuses every action that
+  would write to, start, stop or rename a session.
 
 ## Decisions
 

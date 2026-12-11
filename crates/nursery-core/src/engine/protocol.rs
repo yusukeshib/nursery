@@ -87,6 +87,11 @@ impl From<Request> for RawRequest {
 }
 
 /// A resolved action.
+///
+/// Actions on the open session (`send_prompt`, `abort`, `send_rpc`,
+/// `set_view`, `load_earlier`) name it with `host` and `id`; the engine
+/// refuses them when another session is open (the client's view of the open
+/// session can lag behind the engine's).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "name", rename_all = "snake_case")]
 pub enum Action {
@@ -115,19 +120,30 @@ pub enum Action {
         cwd: Option<String>,
     },
     /// Kill a session. A session that is not a deck session needs a second,
-    /// confirming call with no other action in between.
+    /// confirming call with no other action in between, at least
+    /// [`super::CONFIRM_DELAY`] after the first (an earlier one is the second
+    /// click of a double-click and is ignored).
     StopSession {
         host: String,
         id: String,
     },
     /// Send a prompt to the open (deck) session; steers while it streams.
+    /// The reply comes once it is written to the session (or failed).
     SendPrompt {
+        host: String,
+        id: String,
         text: String,
     },
     /// Abort the open session's run.
-    Abort,
-    /// Send a pi RPC command to the open (deck) session.
+    Abort {
+        host: String,
+        id: String,
+    },
+    /// Send a pi RPC command to the open (deck) session. The reply comes
+    /// once it is written (or failed).
     SendRpc {
+        host: String,
+        id: String,
         rpc: Value,
     },
     /// Set filter `field` to `value`.
@@ -148,10 +164,29 @@ pub enum Action {
     },
     /// Switch the open session's view: `transcript`, `log` or `screen`.
     SetView {
+        host: String,
+        id: String,
         view: String,
     },
     /// Load the output before what a read-only transcript shows.
-    LoadEarlier,
+    LoadEarlier {
+        host: String,
+        id: String,
+    },
+}
+
+impl Action {
+    /// The session an action on the open session names.
+    pub fn open_session_target(&self) -> Option<(&str, &str)> {
+        match self {
+            Action::SendPrompt { host, id, .. }
+            | Action::Abort { host, id }
+            | Action::SendRpc { host, id, .. }
+            | Action::SetView { host, id, .. }
+            | Action::LoadEarlier { host, id } => Some((host, id)),
+            _ => None,
+        }
+    }
 }
 
 /// The engine's answer to a request.
@@ -333,13 +368,25 @@ mod tests {
                 },
             ),
             (
-                json!({"name": "send_prompt", "text": "hi"}),
-                Action::SendPrompt { text: "hi".into() },
+                json!({"name": "send_prompt", "host": "local", "id": "x", "text": "hi"}),
+                Action::SendPrompt {
+                    host: "local".into(),
+                    id: "x".into(),
+                    text: "hi".into(),
+                },
             ),
-            (json!({"name": "abort"}), Action::Abort),
             (
-                json!({"name": "send_rpc", "rpc": {"type": "get_state"}}),
+                json!({"name": "abort", "host": "local", "id": "x"}),
+                Action::Abort {
+                    host: "local".into(),
+                    id: "x".into(),
+                },
+            ),
+            (
+                json!({"name": "send_rpc", "host": "local", "id": "x", "rpc": {"type": "get_state"}}),
                 Action::SendRpc {
+                    host: "local".into(),
+                    id: "x".into(),
                     rpc: json!({"type": "get_state"}),
                 },
             ),
@@ -365,12 +412,20 @@ mod tests {
                 },
             ),
             (
-                json!({"name": "set_view", "view": "screen"}),
+                json!({"name": "set_view", "host": "local", "id": "x", "view": "screen"}),
                 Action::SetView {
+                    host: "local".into(),
+                    id: "x".into(),
                     view: "screen".into(),
                 },
             ),
-            (json!({"name": "load_earlier"}), Action::LoadEarlier),
+            (
+                json!({"name": "load_earlier", "host": "local", "id": "x"}),
+                Action::LoadEarlier {
+                    host: "local".into(),
+                    id: "x".into(),
+                },
+            ),
         ];
         for (json, expected) in cases {
             assert_eq!(action(json.clone()), expected, "{json}");
@@ -382,6 +437,10 @@ mod tests {
             json!({"name": "open_session", "host": "local"}),
             json!({"name": "send_prompt"}),
             json!({"name": "set_view"}),
+            // The open session's actions name it.
+            json!({"name": "abort"}),
+            json!({"name": "send_prompt", "text": "hi"}),
+            json!({"name": "load_earlier"}),
         ] {
             assert!(
                 request(json!({"id": 1, "method": "action", "params": bad})).is_err(),

@@ -25,9 +25,12 @@ nursery ui render ui.json --live [--session ts://host/ID] --out shot.png
 `ui render` renders offscreen, without a window. With `--fixture` it replays
 recorded session output through the reducer (recorded sessions and session
 lists are in `crates/nursery-core/tests/fixtures/`). With `--live` it reads
-the real babysit hosts with the app's saved filter, opens `--session`
-(read-only unless it is a deck session) and renders once every host's list
-and the session have loaded: what the app would show now.
+the real babysit hosts with the app's saved filter, opens `--session` and
+renders once every host's list and the session have loaded: what the app
+would show now. It never writes to a session: every session is opened
+read-only (a deck session is replayed from its output, as an exited one
+is), and actions that would write to, start, stop or rename a session are
+refused.
 
 ## Format
 
@@ -67,9 +70,20 @@ and the session have loaded: what the app would show now.
   `begin_new_session` / `cancel_new_session` (the New Session sheet) and
   `begin_rename` / `cancel_rename` (the Rename sheet). The window resolves the
   bindings in their arguments and sends the result to the engine (see
-  [architecture.md](architecture.md)).
+  [architecture.md](architecture.md)). `send_prompt`, `abort`, `send_rpc`
+  and `set_view` act on the session the window shows open: the window adds
+  it, and the engine refuses the action when another session is open by
+  then. `send_prompt`, `abort` and `send_rpc` are refused (with a
+  transcript notice) unless the session is controlled and live
+  (`$.session.connected`); the composer's text stays until the prompt is
+  written. ⌘. runs `abort` only while `$.session.can_abort`. A confirming
+  `stop_session` less than 500 ms after the first is ignored (the second
+  click of a double-click); the Stop stays pending.
 - **Data model**: `$.sessions` (filtered list rows), `$.session` (the open
-  session and its state), `$.current` (its transcript), `$.log` and
+  session and its state; a deck session that no longer runs is replayed
+  read-only: `$.session.connected` is false, so its composer is disabled),
+  `$.current` (its transcript; item keys stay the same when earlier output
+  is loaded, and `$.current.prepended` is how far the items moved), `$.log` and
   `$.screen` (process views), `$.filter`, `$.hosts`, `$.deck` (list errors,
   busy, notices, pending Stop), `$.input.<id>` (controls) and `$.ui`
   (definition status).

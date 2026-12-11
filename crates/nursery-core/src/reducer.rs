@@ -43,7 +43,10 @@ pub struct Transcript {
     pub queue: Queue,
     /// Index of the message between its `message_start` and `message_end`.
     in_flight: Option<usize>,
-    next_key: u64,
+    /// What new items' keys derive from (see [`Transcript::set_source`]).
+    source: u64,
+    /// Items keyed from `source` so far.
+    sub: u64,
 }
 
 /// What extensions set through fire-and-forget UI requests.
@@ -74,7 +77,10 @@ pub struct Queue {
 
 #[derive(Debug, Clone)]
 pub struct Item {
-    /// Stable per transcript; used as the list key in the UI.
+    /// Unique per transcript; used as the list key in the UI. Derived from
+    /// the source of the update that created the item (see
+    /// [`Transcript::set_source`]), so a transcript rebuilt from the same
+    /// lines gives the same items the same keys.
     pub key: u64,
     /// Changed only by [`Transcript`]'s methods, which give the item a new
     /// [`Item::rev`] whenever they change it.
@@ -229,9 +235,28 @@ impl Transcript {
         Self::default()
     }
 
+    /// Sets what the keys of the next new items derive from: `source`
+    /// (shifted left by [`SUB_BITS`]) plus a count of the items created from
+    /// it. Callers use an odd `2 * offset + 1` for the line starting at
+    /// `offset`, and even numbers for updates between lines, so the same
+    /// line keys its items the same in every rebuild. Without calls the keys
+    /// are 0, 1, 2, ... A source must not be revisited after another one
+    /// created items.
+    pub fn set_source(&mut self, source: u64) {
+        if source != self.source {
+            self.source = source;
+            self.sub = 0;
+        }
+    }
+
+    /// The current key source (see [`Transcript::set_source`]).
+    pub fn source(&self) -> u64 {
+        self.source
+    }
+
     fn push(&mut self, body: ItemBody) -> usize {
-        let key = self.next_key;
-        self.next_key += 1;
+        let key = (self.source << SUB_BITS) | self.sub.min(SUB_MASK);
+        self.sub += 1;
         self.items.push(Item {
             key,
             body,
@@ -943,13 +968,32 @@ pub fn one_line(s: &str, max: usize) -> String {
     out
 }
 
-/// At most `max_lines` lines of `s`, with a note on what was left out.
+/// Bits of an item key that count the items of one key source (see
+/// [`Transcript::set_source`]).
+const SUB_BITS: u32 = 20;
+const SUB_MASK: u64 = (1 << SUB_BITS) - 1;
+
+/// At most `max_lines` lines and about `max_chars` bytes of `s`, with a
+/// note on what was left out. A first line longer than `max_chars` is cut
+/// (`…`) rather than dropped.
 fn cap_lines(s: &str, max_lines: usize, max_chars: usize) -> String {
     let total = s.lines().count();
     let mut out = String::new();
     let mut shown = 0;
     for l in s.lines() {
-        if shown == max_lines || out.len() + l.len() > max_chars {
+        if shown == max_lines {
+            break;
+        }
+        if out.len() + l.len() > max_chars {
+            if shown == 0 {
+                let mut end = max_chars.min(l.len());
+                while !l.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&l[..end]);
+                out.push('…');
+                shown = 1;
+            }
             break;
         }
         if shown > 0 {
