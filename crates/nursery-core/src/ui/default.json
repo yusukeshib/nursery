@@ -143,20 +143,7 @@
                   { "id": "view-screen-off", "type": "button", "label": "Screen", "variant": "borderless", "action": { "name": "set_view", "value": "screen" }, "visible": "!$.session.view_screen" }
                 ]
               },
-              { "id": "header-ui-error", "type": "text", "text": "ui.json has errors", "style": "error", "visible": "$.ui.errors" },
-              { "id": "stop", "type": "button", "label": "{{ $.session.stop_label }}", "variant": "bordered", "action": "stop_session", "visible": "$.session.can_stop" },
-              { "id": "stop-confirm", "type": "button", "label": "{{ $.session.stop_label }}", "variant": "destructive", "action": "stop_session", "visible": "$.session.stop_pending" }
-            ]
-          },
-          {
-            "id": "stop-warning",
-            "type": "row",
-            "padding_x": 16,
-            "padding_y": 6,
-            "separator": ["bottom"],
-            "visible": "$.session.stop_pending",
-            "children": [
-              { "id": "stop-warning-text", "type": "text", "text": "nursery did not start this session. Click Confirm Stop to kill it.", "style": "secondary" }
+              { "id": "header-ui-error", "type": "text", "text": "ui.json has errors", "style": "error", "visible": "$.ui.errors" }
             ]
           },
           {
@@ -372,7 +359,9 @@
           { "id": "session-agent", "type": "icon", "symbol": "agent", "style": "secondary", "visible": "!item.process" },
           { "id": "session-process", "type": "icon", "symbol": "terminal", "style": "secondary", "visible": "item.process" },
           { "id": "session-id", "type": "text", "text": "{{ item.id }}", "truncate": true, "grow": true },
-          { "id": "session-failed", "type": "icon", "symbol": "dot", "tint": "red", "visible": "item.failed" }
+          { "id": "session-failed", "type": "icon", "symbol": "dot", "tint": "red", "visible": "item.failed" },
+          { "id": "session-stop", "type": "button", "icon": "stop", "variant": "borderless", "hover_only": true, "tooltip": "Stop {{ item.id }}", "visible": "item.can_stop", "action": "stop_session" },
+          { "id": "session-stop-confirm", "type": "button", "label": "Confirm Stop", "variant": "destructive", "visible": "item.stop_pending", "action": "stop_session" }
         ]
       }
     },

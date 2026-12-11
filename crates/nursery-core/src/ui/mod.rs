@@ -1360,6 +1360,11 @@ struct SessionRowData {
     running: bool,
     /// Ended on its own with a non-zero exit code (not killed).
     failed: bool,
+    /// Stop applies (running, no confirmation pending).
+    can_stop: bool,
+    /// Stop was clicked once for this read-only session; the next Stop
+    /// kills it.
+    stop_pending: bool,
     exit_code: Option<i64>,
     /// RFC 3339 start time.
     started_at: Option<String>,

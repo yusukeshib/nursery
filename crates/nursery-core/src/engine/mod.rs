@@ -1215,7 +1215,7 @@ impl Engine {
             self.set_notice(
                 "error",
                 format!(
-                    "{} on {} is a {} session nursery did not start: click Stop again to kill it",
+                    "{} on {} is a {} session nursery did not start: click Confirm Stop to kill it",
                     session.id,
                     session.host,
                     kind.as_str()
@@ -1325,6 +1325,7 @@ impl Engine {
                 &self.sidebar_hosts(),
                 &self.collapsed_hosts,
                 current.as_ref(),
+                self.pending_stop.as_ref(),
             ),
             "filter": filter,
             "log": log,

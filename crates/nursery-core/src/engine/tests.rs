@@ -962,8 +962,21 @@ fn stop_needs_a_confirming_call_unless_deck() {
     // A process row also needs two calls, and a Stop of another session
     // does not confirm it.
     let proc_row = row_by_kind(&deck.data(), "process", true);
+    assert_eq!(proc_row["can_stop"], true);
+    assert_eq!(proc_row["stop_pending"], false);
     deck.act(target("stop_session", &proc_row)).unwrap();
     assert_eq!(fake.log(|l| l.kills.len()), 1);
+    // The sidebar row asks for the confirmation, not the open session's
+    // header.
+    let d = deck.data();
+    let pending = sessions(&d)
+        .iter()
+        .find(|r| r["key"] == proc_row["key"])
+        .cloned()
+        .unwrap();
+    assert_eq!(pending["stop_pending"], true);
+    assert_eq!(pending["can_stop"], false);
+    assert_eq!(d["session"]["stop_pending"], false);
     deck.act(json!({"name": "stop_session", "host": "local", "id": "unknown"}))
         .unwrap();
     deck.act(target("stop_session", &proc_row)).unwrap();

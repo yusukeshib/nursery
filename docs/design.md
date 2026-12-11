@@ -20,6 +20,8 @@ Decide details from these.
   stays quiet.
 - **Places have roles.** The sidebar is where to look, the content pane is
   what you look at, and the toolbar, menus and sheets are where you act.
+  An action on one sidebar item (New Session on a host, Stop on a session)
+  sits on that item and appears on hover.
 - **Progressive disclosure.** Frequent things are always visible. Details and
   rare actions appear on demand: on hover, in a menu, in a sheet, or when a
   block is expanded.
@@ -43,11 +45,12 @@ Decide details from these.
 - **Sidebar**: one collapsible section per host (This Mac, then tailnet
   hosts). A row is one line: the kind icon and the session id. Finished
   sessions are dimmed. A `+` appears when the pointer is over a host header
-  and opens the New Session sheet for that host. At the bottom, a Filter
+  and opens the New Session sheet for that host. A stop icon appears when
+  the pointer is over a running session; stopping a session nursery did not
+  start needs a second click on the row's Confirm Stop. At the bottom, a Filter
   field and a menu that opens upward (kinds, Running Only, hosts, Reset).
-- **Header**: the session title, one line of secondary text (host · kind ·
-  status) and Stop. Stopping a session nursery did not start needs a second
-  click.
+- **Header**: the session title and one line of secondary text (host ·
+  kind · status).
 - **Transcript**: SF Mono. The user's messages are on an accent-tinted band.
   Thinking is dim italic. A tool call is a one-line header (tool name,
   summary, status) that expands to its arguments and result. A read-only
