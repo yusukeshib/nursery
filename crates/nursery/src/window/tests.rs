@@ -628,7 +628,7 @@ fn an_edit_block_starts_open_and_collapses_to_its_header(cx: &mut TestAppContext
 fn tool_links_in_the_header_open_without_toggling(cx: &mut TestAppContext) {
     use gpui_kit::base::test_support::find;
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     live_s1(cx, &view, &fake);
     fake.output(&json!({"type": "tool_execution_start", "toolCallId": "c1",
         "toolName": "job", "args": {"command": "run it"}}));
