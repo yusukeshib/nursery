@@ -46,6 +46,13 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>com.yusukeshib.nursery</string>
+      <key>CFBundleURLSchemes</key><array><string>babysit</string></array>
+    </dict>
+  </array>
 </dict>
 </plist>
 EOF

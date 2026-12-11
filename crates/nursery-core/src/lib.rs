@@ -19,6 +19,7 @@
 pub mod engine;
 pub mod filter;
 pub mod framing;
+pub mod link;
 pub mod protocol;
 pub mod reducer;
 pub mod screen;
