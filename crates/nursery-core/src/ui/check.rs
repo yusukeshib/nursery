@@ -226,6 +226,23 @@ impl Checker {
                 }
             }
             if let Some(a) = &e.action {
+                // The color clicked is the action's `value`.
+                if e.tag.is_some()
+                    && let Some(name) = a.name().filter(|n| action::info(n).is_some())
+                    && !action::takes_value(name)
+                {
+                    let takes: Vec<&str> = action::names()
+                        .into_iter()
+                        .filter(|n| action::takes_value(n))
+                        .collect();
+                    self.error(
+                        &format!("{ep}/action"),
+                        format!(
+                            "`{name}` takes no `value`; a `tag` entry runs its action with the color clicked as `value`"
+                        ),
+                        Some(format!("an action taking `value`: {}", takes.join(", "))),
+                    );
+                }
                 self.in_tag_entry = e.tag.is_some();
                 ok &= self.action(&format!("{ep}/action"), a, ectx);
                 self.in_tag_entry = false;
@@ -1766,6 +1783,11 @@ mod tests {
             ]},
             {"id": "d", "type": "pressable", "action": "open_session", "context_menu": [
                 {"label": "x", "action": "teleport"}
+            ]},
+            {"id": "e", "type": "pressable", "action": "open_session", "context_menu": [
+                {"tag": "$.session.tag", "action": "stop_session"},
+                {"tag": "$.session.tag", "action": {"name": "open_session", "session": "s"}},
+                {"tag": "$.session.tag", "action": {"name": "set_tag", "session": "s"}}
             ]}
         ]}}"#;
         let c = check(bad);
@@ -1777,9 +1799,29 @@ mod tests {
             "/layout/children/1/action/value",
             "/layout/children/2/context_menu/0",
             "/layout/children/2/context_menu/1",
+            // A `tag` entry's action must take the color as `value`.
+            "/layout/children/4/context_menu/0/action",
+            "/layout/children/4/context_menu/1/action",
         ] {
             assert!(p.contains(&e(ptr)), "{ptr}: {p:?}");
         }
+        // An action taking `value` gets it from the dot clicked.
+        assert!(
+            !p.iter()
+                .any(|(_, ptr)| ptr.starts_with("/layout/children/4/context_menu/2")),
+            "{p:?}"
+        );
+        let stop = c
+            .issues
+            .iter()
+            .find(|i| i.pointer == "/layout/children/4/context_menu/0/action")
+            .unwrap();
+        assert_eq!(
+            stop.message,
+            "`stop_session` takes no `value`; a `tag` entry runs its action with the color clicked as `value`"
+        );
+        let expected = stop.expected.as_deref().unwrap();
+        assert!(expected.contains("set_tag") && !expected.contains("stop_session"));
         // A path the data model does not have is a warning.
         let typo = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
             {"id": "t", "type": "tag", "value": "$.session.tagz"}
