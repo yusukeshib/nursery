@@ -125,6 +125,22 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   and `$.current.prepended` says exactly how far the shown items moved. A
   process's Log view reads the last 1 MiB and keeps at most 64 KiB of a
   line. Nothing is ever written to a read-only session.
+- **Status line**: the deck driver sends `get_state`, `get_messages` and
+  `get_session_stats` when it syncs, `get_session_stats` after each
+  assistant `message_end`, and `get_state` and `get_session_stats` after
+  each `agent_settled`; never on a timer. The reducer keeps the last
+  stats and state and the latest assistant `usage`, and `stats.rs`
+  formats them as pi 1.9.0's footer does (`↑945k ↓2.6M R645M W7.6M
+  CH98.8% $246.322 54.6%/1.0M`, model • thinking). A read-only session
+  shows it only when its output holds a `get_session_stats` response
+  (asked by its parent). pi's ` (sub)` after the cost needs pi's auth
+  store, which RPC does not expose; nursery adds it only for the
+  `kimi-coding` provider, which pi marks without the store.
+- **Color tags** are nursery's, not babysit's: one color per session in
+  `state.json` under `tags`, keyed by `host/id`, with when the session
+  was last listed. An entry whose session has not been listed for 7 days
+  is dropped, but only while its host's list is read without an error,
+  so an unreachable host keeps its sessions' colors.
 - **Actions on the open session** (`send_prompt`, `abort`, `send_rpc`,
   `set_view`, `load_earlier`) name the session the window shows; the
   engine refuses them when another session is open by then.

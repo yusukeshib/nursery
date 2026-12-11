@@ -299,11 +299,21 @@ struct TranscriptData<'a> {
     items: Vec<ItemData<'a>>,
     streaming: bool,
     state: &'a Value,
+    stats: crate::stats::StatsData,
     extension: ExtensionData<'a>,
     queue: QueueData<'a>,
 }
 
 impl Transcript {
+    /// `$.current.stats`: pi's footer status line.
+    pub fn stats_data(&self) -> crate::stats::StatsData {
+        crate::stats::data(
+            self.session_stats.as_ref(),
+            self.state.as_ref(),
+            self.last_usage.as_ref(),
+        )
+    }
+
     /// JSON view of the transcript for UI bindings (`$.current` without
     /// the engine's fields), with every optional field.
     pub fn to_value(&self) -> Value {
@@ -316,6 +326,7 @@ impl Transcript {
             items: self.items.iter().map(|i| i.data(uses)).collect(),
             streaming: self.streaming,
             state: self.state_value(),
+            stats: self.stats_data(),
             extension: self.extension_data(),
             queue: self.queue_data(),
         };

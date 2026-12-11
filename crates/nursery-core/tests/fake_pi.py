@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A fake `pi --mode rpc` for integration tests.
 
-Answers get_state / get_messages / abort, and echoes each prompt as a short
+Answers get_state / get_messages / get_session_stats / abort, and echoes each prompt as a short
 streamed assistant reply ("echo: <message>"). Writes one stderr line at start
 (babysit merges stderr into the session output, as with real pi).
 """
@@ -44,6 +44,13 @@ while True:
         respond(cmd, {"isStreaming": streaming, "sessionId": "fake", "messageCount": len(messages)})
     elif t == "get_messages":
         respond(cmd, {"messages": messages})
+    elif t == "get_session_stats":
+        n = len(messages)
+        respond(cmd, {"sessionId": "fake", "totalMessages": n,
+                      "tokens": {"input": 1000 * n, "output": 100 * n, "cacheRead": 0, "cacheWrite": 0,
+                                 "total": 1100 * n},
+                      "cost": 0.001 * n,
+                      "contextUsage": {"tokens": 1100 * n, "contextWindow": 200000, "percent": 0.55 * n}})
     elif t == "abort":
         respond(cmd)
     elif t == "prompt":

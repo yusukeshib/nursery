@@ -113,6 +113,14 @@ pub enum Action {
     ToggleHost {
         host: String,
     },
+    /// Set a session's color tag to `color` (red, orange, yellow, green,
+    /// blue, purple, gray), replacing another; its current color clears it.
+    /// Persisted by nursery.
+    SetTag {
+        host: String,
+        id: String,
+        color: String,
+    },
     /// Switch the open session's view: `transcript`, `log` or `screen`.
     SetView {
         host: String,

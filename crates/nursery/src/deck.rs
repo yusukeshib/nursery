@@ -27,6 +27,7 @@ use nursery_core::ui::{
 use serde_json::{Value, json};
 
 use crate::interpret::{Env, render_node};
+use crate::menu::{self, ContextMenuState};
 use crate::style::{self, Accent, Palette, TextSize, UI_FONT};
 use crate::window_state;
 
@@ -55,6 +56,11 @@ actions!(
         KillWordBackward,
         /// Readline ⌃Y: insert the kill buffer.
         Yank,
+        /// The open context menu: highlight the next / previous item.
+        MenuDown,
+        MenuUp,
+        /// The open context menu: choose the highlighted item.
+        MenuConfirm,
     ]
 );
 
@@ -70,6 +76,12 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-n", NewSessionSheet, None),
         KeyBinding::new("escape", Dismiss, None),
+        // While a context menu is open the deck holds focus (no text
+        // field), so these reach it.
+        KeyBinding::new("down", MenuDown, Some("ContextMenuOpen")),
+        KeyBinding::new("up", MenuUp, Some("ContextMenuOpen")),
+        KeyBinding::new("enter", MenuConfirm, Some("ContextMenuOpen")),
+        KeyBinding::new("space", MenuConfirm, Some("ContextMenuOpen")),
         KeyBinding::new("cmd-.", AbortRun, None),
         KeyBinding::new("cmd-f", FocusFilter, None),
         KeyBinding::new("cmd-=", MakeTextBigger, None),
@@ -159,6 +171,8 @@ pub struct DeckView {
     resizing: Option<Resize>,
     /// The image shown in the preview sheet, while it is open.
     preview: Option<Preview>,
+    /// A row's context menu, while it is open.
+    context_menu: Option<ContextMenuState>,
     /// The text ⌃K, ⌃U and ⌃W cut last, for ⌃Y.
     kill_buffer: String,
     /// `window.json`, where the bounds and `widths` are saved (`None` in
@@ -238,6 +252,7 @@ impl DeckView {
             widths: Rc::new(HashMap::new()),
             resizing: None,
             preview: None,
+            context_menu: None,
             kill_buffer: String::new(),
             window_state: None,
             accent,
@@ -819,6 +834,11 @@ impl DeckView {
                 Action::NewSession { host, cwd }
             }
             Ok(UiAction::ToggleHost(host)) => Action::ToggleHost { host },
+            Ok(UiAction::SetTag { session, color }) => Action::SetTag {
+                host: session.host,
+                id: session.id,
+                color,
+            },
             Ok(UiAction::StopSession(s)) => Action::StopSession {
                 host: s.host,
                 id: s.id,
@@ -961,8 +981,88 @@ impl DeckView {
         self.compose();
     }
 
+    // -- Context menu ---------------------------------------------------------
+
+    /// Opens a row's context menu at `at` (window coordinates); the window
+    /// takes focus, so the arrow keys, Return and Esc go to the menu.
+    pub fn open_context_menu(
+        &mut self,
+        at: Point<Pixels>,
+        entries: Vec<nursery_core::ui::MenuEntry>,
+        item: Option<Rc<Value>>,
+        cx: &mut Context<Self>,
+    ) {
+        // The deck takes focus on the next render (see
+        // `keep_composer_focus`), so the menu's keys reach it.
+        self.context_menu = Some(ContextMenuState {
+            at,
+            entries,
+            item,
+            highlighted: None,
+        });
+        cx.notify();
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            self.compose();
+            cx.notify();
+        }
+    }
+
+    /// The pointer entered (or left) row `i` of the menu.
+    pub fn highlight_menu_row(&mut self, i: usize, hovered: bool, cx: &mut Context<Self>) {
+        if let Some(m) = &mut self.context_menu {
+            if hovered {
+                m.highlighted = Some(i);
+            } else if m.highlighted == Some(i) {
+                m.highlighted = None;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Arrow keys, Return and Esc while the context menu is open. Returns
+    /// whether the key was the menu's.
+    fn menu_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(m) = &self.context_menu else {
+            return false;
+        };
+        let mut env = self.env(cx);
+        env.view = Some(cx.entity().downgrade());
+        let rows = m.rows(&env);
+        match key {
+            "down" | "up" => {
+                let next = menu::step(&rows, m.highlighted, key == "down");
+                if let Some(m) = &mut self.context_menu {
+                    m.highlighted = next;
+                }
+                cx.notify();
+            }
+            "enter" | "space" => {
+                let chosen = m.highlighted.and_then(|i| match rows.get(i) {
+                    Some(menu::Row::Item {
+                        action: Some(a), ..
+                    }) => Some(a.clone()),
+                    _ => None,
+                });
+                let item = m.item.clone();
+                self.close_context_menu(cx);
+                if let Some(a) = chosen {
+                    self.run_action(&a, None, item.as_deref(), window, cx);
+                }
+            }
+            "escape" => self.close_context_menu(cx),
+            // Other keys are eaten while the menu is open.
+            _ => {}
+        }
+        true
+    }
+
     fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.preview.is_some() {
+        if self.context_menu.is_some() {
+            self.close_context_menu(cx);
+        } else if self.preview.is_some() {
             self.close_preview(window, cx);
         } else if self.new_session_host.take().is_some() | self.rename_target.take().is_some() {
             self.sheet_closed(window, cx);
@@ -1079,7 +1179,7 @@ impl DeckView {
     /// it.
     fn keep_composer_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pending = std::mem::take(&mut self.focus_pending);
-        if self.preview.is_some() {
+        if self.preview.is_some() || self.context_menu.is_some() {
             if !self.focus_handle.is_focused(window) {
                 window.focus(&self.focus_handle, cx);
             }
@@ -1815,7 +1915,11 @@ impl Render for DeckView {
             .flex()
             .flex_col()
             .track_focus(&self.focus_handle)
-            .key_context("Deck")
+            .key_context(if self.context_menu.is_some() {
+                "Deck ContextMenuOpen"
+            } else {
+                "Deck"
+            })
             .on_action(cx.listener(Self::on_new_session_sheet))
             .on_action(cx.listener(Self::on_dismiss))
             .on_action(cx.listener(Self::on_abort_run))
@@ -1827,6 +1931,15 @@ impl Render for DeckView {
             .on_action(cx.listener(Self::on_kill_to_start))
             .on_action(cx.listener(Self::on_kill_word))
             .on_action(cx.listener(Self::on_yank))
+            .on_action(cx.listener(|v, _: &MenuDown, w, cx| {
+                v.menu_key("down", w, cx);
+            }))
+            .on_action(cx.listener(|v, _: &MenuUp, w, cx| {
+                v.menu_key("up", w, cx);
+            }))
+            .on_action(cx.listener(|v, _: &MenuConfirm, w, cx| {
+                v.menu_key("enter", w, cx);
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             // After a click or a drag, see where focus went (a click outside
             // text fields gives it back to the composer).
@@ -1843,6 +1956,11 @@ impl Render for DeckView {
                 self.preview
                     .as_ref()
                     .map(|preview| self.render_preview(preview, window, cx)),
+            )
+            .children(
+                self.context_menu
+                    .as_ref()
+                    .map(|m| menu::render(m, &env, cx)),
             )
             // The resize cursor stays while an edge is dragged, wherever the
             // pointer is.

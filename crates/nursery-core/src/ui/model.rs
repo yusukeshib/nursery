@@ -116,8 +116,12 @@ pub enum Edge {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Symbol {
-    /// A pi agent session.
+    /// A pi agent session nursery started (deck).
     Agent,
+    /// A pi agent another agent started and drives (a pi_rpc session,
+    /// e.g. a pi-babysit subagent): two linked nodes, a parent and its
+    /// child.
+    Subagent,
     /// A process (terminal) session.
     Terminal,
     /// This Mac.
@@ -265,6 +269,21 @@ pub struct PressableProps {
     pub align: Option<Align>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub justify: Option<Justify>,
+    /// A context menu, opened by a right click (or a Control-click) on the
+    /// container, as Finder's on a file. Entries as a `menu_button`'s;
+    /// inside a template they see the template's `item`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_menu: Option<Vec<MenuEntry>>,
+}
+
+/// A color tag as a small filled dot in its color (Finder's tag after a
+/// file name). Takes no room without a tag.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TagProps {
+    /// Path to a color name (`red`, `orange`, `yellow`, `green`, `blue`,
+    /// `purple`, `gray`) or null, e.g. `item.tag` or `$.session.tag`.
+    pub value: String,
 }
 
 /// A drop-down choice. Its selected value is `$.input.<id>` (`""` while
@@ -479,9 +498,19 @@ pub struct MenuEntry {
     /// A separator line instead of an item.
     #[serde(default)]
     pub separator: bool,
+    /// A row of color dots instead of an item (Finder's tags in its context
+    /// menu): path to the color set now (e.g. `item.tag`), whose dot shows
+    /// checked. Clicking a dot runs `action` (normally `set_tag`) with that
+    /// color as its `value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
     /// Condition for the checkmark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<String>,
+    /// Condition; the entry is left out of the menu unless it holds (e.g.
+    /// Stop only for a session that can be stopped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<ActionSpec>,
     /// Path to an array: one item per element, with the element as `item`.
@@ -560,6 +589,7 @@ pub const ACTIONS: &[&str] = &[
     "toggle_filter",
     "reset_filter",
     "toggle_host",
+    "set_tag",
     "set_view",
 ];
 
@@ -581,7 +611,7 @@ pub struct ActionCall {
     /// One of: send_prompt, abort, open_session, new_session,
     /// begin_new_session, cancel_new_session, stop_session, begin_rename,
     /// cancel_rename, rename_session, send_rpc, set_filter, toggle_filter,
-    /// reset_filter, toggle_host, set_view.
+    /// reset_filter, toggle_host, set_tag, set_view.
     pub name: String,
     /// `send_prompt`: id of the textarea whose text is sent (and cleared).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -593,13 +623,15 @@ pub struct ActionCall {
     pub rpc: Option<Value>,
     /// `new_session` / `begin_new_session`: babysit host (`local`,
     /// `ts://<name>`, ...);
-    /// `open_session` / `stop_session`: host of `session` (default `local`).
+    /// `open_session` / `stop_session` / `set_tag`: host of `session`
+    /// (default `local`).
     /// `{{ path }}` interpolation, e.g. `{{ $.input.new-host }}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// `open_session` / `stop_session`: session id (`{{ path }}`
-    /// interpolation). Without it the template `item`'s `host` and `id` are
-    /// used; `stop_session` falls back to the open session.
+    /// `open_session` / `stop_session` / `set_tag`: session id (`{{ path
+    /// }}` interpolation). Without it the template `item`'s `host` and `id`
+    /// are used; `stop_session` and `set_tag` fall back to the open
+    /// session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     /// `new_session`: working directory on the host (`{{ path }}`
@@ -614,7 +646,10 @@ pub struct ActionCall {
     /// comma-separated, `hosts` takes `all` for every host);
     /// `toggle_filter`: the kind or host to add or remove; `set_view`:
     /// transcript, log or screen; `toggle_host`: the host whose section
-    /// opens or closes; `rename_session`: the new title (empty clears it).
+    /// opens or closes; `rename_session`: the new title (empty clears it);
+    /// `set_tag`: the color (red, orange, yellow, green, blue, purple,
+    /// gray; set by a menu's `tag` entry); the session's current color
+    /// clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
 }

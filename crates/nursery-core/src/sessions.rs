@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::reducer::one_line;
+use crate::tags::Tags;
 use crate::transport::{RunSpec, SessionInfo, SessionRef};
 use crate::ui::data::const_str;
 
@@ -205,36 +206,43 @@ pub struct SessionRow<'a> {
     started: Option<String>,
     /// This is the open session.
     selected: bool,
+    /// Color tag (red, orange, yellow, green, blue, purple, gray), null
+    /// without one; kept by nursery in state.json.
+    tag: Option<&'static str>,
     /// The babysit list row as is. Only when the definition reads it
     /// (see ui-definition.md).
     #[serde(skip_serializing_if = "Option::is_none")]
     raw: Option<&'a Value>,
 }
 
-/// The `$.sessions` rows, newest first. `selected` marks the open session,
-/// `stop_pending` the session whose Stop waits for its confirmation, and
+/// The `$.sessions` rows: agents (deck) first, then subagents (pi_rpc),
+/// then processes, each group newest first. `selected` marks the open
+/// session, `stop_pending` the session whose Stop waits for its
+/// confirmation, `tags` gives each row's color `tag`, and
 /// with `with_raw` each row has `raw` (the babysit row; large, so only
 /// when a definition reads it, see [`crate::ui::DataUses`]).
 pub fn session_rows<'a>(
     list: impl IntoIterator<Item = &'a SessionInfo>,
     selected: Option<&SessionRef>,
     stop_pending: Option<&SessionRef>,
+    tags: &Tags,
     with_raw: bool,
 ) -> Vec<SessionRow<'a>> {
-    let mut rows: Vec<&SessionInfo> = list.into_iter().collect();
-    // RFC 3339 UTC timestamps sort as strings; rows without one go last.
-    rows.sort_by(|a, b| {
-        b.started_at
-            .cmp(&a.started_at)
+    let mut rows: Vec<(SessionKind, &SessionInfo)> =
+        list.into_iter().map(|s| (classify(s), s)).collect();
+    // Kinds in their order (deck, pi_rpc, process); then RFC 3339 UTC
+    // timestamps sort as strings, and rows without one go last.
+    rows.sort_by(|(ka, a), (kb, b)| {
+        ka.cmp(kb)
+            .then_with(|| b.started_at.cmp(&a.started_at))
             .then_with(|| a.host.cmp(&b.host))
             .then_with(|| a.id.cmp(&b.id))
     });
     rows.into_iter()
-        .map(|s| {
+        .map(|(kind, s)| {
             let is = |r: Option<&SessionRef>| r.is_some_and(|r| r.host == s.host && r.id == s.id);
             let is_selected = is(selected);
             let pending = is(stop_pending);
-            let kind = classify(s);
             SessionRow {
                 key: format!("{}/{}", s.host, s.id),
                 kind: SessionRowKind,
@@ -263,6 +271,7 @@ pub fn session_rows<'a>(
                 started_at: s.started_at.as_deref(),
                 started: s.started_at.as_deref().map(short_time),
                 selected: is_selected,
+                tag: tags.get(&s.host, &s.id).map(|c| c.as_str()),
                 raw: with_raw.then_some(&s.raw),
             }
         })
@@ -289,6 +298,7 @@ pub fn sidebar_items<'a>(
     collapsed: &[String],
     selected: Option<&SessionRef>,
     stop_pending: Option<&SessionRef>,
+    tags: &Tags,
     with_raw: bool,
 ) -> Vec<SidebarItem<'a>> {
     let mut out = Vec::new();
@@ -297,6 +307,7 @@ pub fn sidebar_items<'a>(
             shown.iter().copied().filter(|s| &s.host == host),
             selected,
             stop_pending,
+            tags,
             with_raw,
         );
         let is_collapsed = collapsed.contains(host);
@@ -341,7 +352,15 @@ mod tests {
         .unwrap();
         let shown: Vec<&SessionInfo> = list.iter().collect();
         let hosts = vec!["local".to_owned(), "ts://a".to_owned(), "ts://b".to_owned()];
-        let items = values(sidebar_items(&shown, &hosts, &[], None, None, true));
+        let items = values(sidebar_items(
+            &shown,
+            &hosts,
+            &[],
+            None,
+            None,
+            &Tags::default(),
+            true,
+        ));
         let keys: Vec<&str> = items.iter().map(|i| i["key"].as_str().unwrap()).collect();
         assert_eq!(
             keys,
@@ -365,6 +384,7 @@ mod tests {
             &["ts://a".to_owned()],
             None,
             None,
+            &Tags::default(),
             true,
         ));
         let keys: Vec<&str> = items.iter().map(|i| i["key"].as_str().unwrap()).collect();
@@ -388,9 +408,13 @@ mod tests {
         .unwrap();
         let sel = SessionRef::new("ts://a", "old");
         let pending = SessionRef::new("local", "new");
-        let rows = values(session_rows(&list, Some(&sel), Some(&pending), true));
+        let mut tags = Tags::default();
+        tags.set("local", "new", crate::tags::TagColor::Purple, 0);
+        let rows = values(session_rows(&list, Some(&sel), Some(&pending), &tags, true));
+        assert_eq!(rows[0]["tag"], "purple");
+        assert_eq!(rows[1]["tag"], Value::Null);
         assert!(
-            values(session_rows(&list, None, None, false))[0]
+            values(session_rows(&list, None, None, &tags, false))[0]
                 .get("raw")
                 .is_none()
         );
@@ -415,6 +439,46 @@ mod tests {
         assert_eq!(rows[1]["raw"]["alive"], false);
         assert_eq!(rows[2]["started"], Value::Null);
         assert_eq!(rows[2]["cwd"], Value::Null);
+    }
+
+    #[test]
+    fn rows_are_grouped_by_kind_then_newest_first() {
+        let pi = r#""cmd":["pi","--mode","rpc"]"#;
+        let list = parse_list(
+            format!(
+                r#"[
+            {{"id":"proc-new","host":"local","state":"running","started_at":"2026-12-10T20:00:00Z","cmd":["sleep","9"]}},
+            {{"id":"sub-old","host":"local","state":"running","started_at":"2026-12-10T17:00:00Z","namespace":"pi/p",{pi}}},
+            {{"id":"deck-old","host":"local","state":"running","started_at":"2026-12-10T16:00:00Z","namespace":"pi-rpc",{pi}}},
+            {{"id":"sub-new","host":"local","state":"running","started_at":"2026-12-10T19:00:00Z","namespace":"pi/p",{pi}}},
+            {{"id":"deck-new","host":"local","state":"running","started_at":"2026-12-10T18:00:00Z","namespace":"pi-rpc",{pi}}},
+            {{"id":"proc-old","host":"local","state":"running","started_at":"2026-12-10T15:00:00Z","cmd":["sleep","1"]}}
+        ]"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let shown: Vec<&SessionInfo> = list.iter().collect();
+        let hosts = ["local".to_owned()];
+        let items = values(sidebar_items(
+            &shown,
+            &hosts,
+            &[],
+            None,
+            None,
+            &Tags::default(),
+            false,
+        ));
+        let ids: Vec<&str> = items[1..]
+            .iter()
+            .map(|i| i["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "deck-new", "deck-old", "sub-new", "sub-old", "proc-new", "proc-old"
+            ]
+        );
     }
 
     fn cmd(args: &[&str]) -> Vec<String> {
@@ -508,7 +572,7 @@ mod tests {
     #[test]
     fn recorded_list_has_every_kind() {
         let list = parse_list(ALL_KINDS).unwrap();
-        let rows = values(session_rows(&list, None, None, true));
+        let rows = values(session_rows(&list, None, None, &Tags::default(), true));
         let kind_of =
             |id: &str| rows.iter().find(|r| r["id"] == id).unwrap()["session_kind"].clone();
         assert_eq!(kind_of("d632eb0a"), "deck");

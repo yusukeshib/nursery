@@ -40,6 +40,11 @@ pub struct Transcript {
     pub streaming: bool,
     /// Last `get_state` data.
     pub state: Option<Value>,
+    /// Last `get_session_stats` data (see [`crate::stats`]).
+    pub session_stats: Option<Value>,
+    /// The `usage` of the latest assistant message (its cache hit rate is
+    /// pi's `CH`).
+    pub last_usage: Option<Value>,
     /// Extension `setStatus` / `setWidget` / `setTitle` state.
     pub extension: ExtensionState,
     /// Pending steering and follow-up messages (`queue_update`).
@@ -405,6 +410,11 @@ impl Transcript {
     }
 
     fn message_end(&mut self, msg: &Message, raw: &Value) {
+        if msg.role == "assistant"
+            && let Some(u) = raw.get("usage").filter(|u| u.is_object())
+        {
+            self.last_usage = Some(u.clone());
+        }
         if msg.role == "toolResult"
             && let Some(id) = raw.get("toolCallId").and_then(Value::as_str)
         {
@@ -833,7 +843,11 @@ pub fn apply(t: &mut Transcript, line: &Line) {
     };
     match &record.kind {
         Kind::Response(r) => {
-            if !r.success {
+            if r.command.as_deref() == Some("get_session_stats") {
+                // A pi without the command: no status line (and no
+                // notice after every turn).
+                t.session_stats = r.data.clone().filter(|d| r.success && d.is_object());
+            } else if !r.success {
                 t.push_notice(
                     NoticeLevel::Error,
                     format!(

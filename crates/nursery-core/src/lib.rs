@@ -10,6 +10,8 @@
 //! - [`sessions`]: the session list across hosts, session kinds and
 //!   new-session specs.
 //! - [`filter`]: session list filters and the persisted deck state.
+//! - [`tags`]: Finder-style color tags of sessions.
+//! - [`stats`]: pi's footer status line (tokens, cost, context, model).
 //! - [`engine`]: all state and behavior below the views, and its control
 //!   protocol.
 //! - [`ui`]: UI definition model, validation, bindings, templates, schema.
@@ -21,7 +23,9 @@ pub mod protocol;
 pub mod reducer;
 pub mod screen;
 pub mod sessions;
+pub mod stats;
 pub mod sync;
+pub mod tags;
 pub mod tail;
 pub mod transport;
 pub mod ui;

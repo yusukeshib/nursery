@@ -60,6 +60,9 @@ impl Publishing {
 struct ListInputs {
     /// [`super::list::SessionList::list_rev`].
     list_rev: u64,
+    /// [`super::list::SessionList::tags_rev`] (the query matches color
+    /// names).
+    tags_rev: u64,
     filter: Filter,
     hosts: Vec<String>,
 }
@@ -191,6 +194,7 @@ impl Engine {
         }
         let list = ListInputs {
             list_rev: self.list.list_rev,
+            tags_rev: self.list.tags_rev,
             filter: self.list.filter.clone(),
             hosts: self.list.hosts.clone(),
         };

@@ -39,6 +39,11 @@ pub enum Action {
     },
     /// Open or close the sidebar section of a host.
     ToggleHost(String),
+    /// Set (or, with its current color, clear) a session's color tag.
+    SetTag {
+        session: SessionRef,
+        color: String,
+    },
     /// Set filter `field` to `value` (see [`crate::filter::Filter::set`]).
     SetFilter {
         field: String,
@@ -163,6 +168,15 @@ pub fn resolve(
             })
             .map(Action::ToggleHost)
             .ok_or_else(|| "toggle_host: no host (needs `value` or a host item)".to_owned()),
+        "set_tag" => {
+            let session = target(spec, scope)
+                .or_else(|| current.cloned())
+                .ok_or_else(|| "set_tag: no session".to_owned())?;
+            let color = call
+                .and_then(|c| text(&c.value, scope))
+                .ok_or_else(|| "set_tag: no `value` (a color)".to_owned())?;
+            Ok(Action::SetTag { session, color })
+        }
         "set_view" => call
             .and_then(|c| text(&c.value, scope))
             .map(Action::SetView)
@@ -293,6 +307,30 @@ mod tests {
             Ok(Action::SetView("screen".into()))
         );
         assert!(resolve(&spec(json!("set_view")), scope, None).is_err());
+    }
+
+    #[test]
+    fn set_tag_names_the_item_or_the_open_session() {
+        let data = json!({});
+        let scope = Scope::new(&data);
+        let item = json!({"kind": "session", "host": "ts://h", "id": "s"});
+        let current = SessionRef::new("local", "cur");
+        let red = spec(json!({"name": "set_tag", "value": "red"}));
+        assert_eq!(
+            resolve(&red, scope.with_item(&item), Some(&current)),
+            Ok(Action::SetTag {
+                session: SessionRef::new("ts://h", "s"),
+                color: "red".into()
+            })
+        );
+        assert_eq!(
+            resolve(&red, scope, Some(&current)),
+            Ok(Action::SetTag {
+                session: current.clone(),
+                color: "red".into()
+            })
+        );
+        assert!(resolve(&spec(json!("set_tag")), scope, Some(&current)).is_err());
     }
 
     #[test]

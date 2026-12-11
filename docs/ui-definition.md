@@ -47,8 +47,8 @@ refused.
 ```
 
 - **Nodes**: containers (`row`, `column`, `scroll`, `pressable`,
-  `collapsible`, `sheet`), content (`text`, `markdown`, `icon`, `raw_json`,
-  `images`, `virtual_list`) and controls (`textarea`, `select`, `button`,
+  `collapsible`, `sheet`), content (`text`, `markdown`, `icon`, `tag`,
+  `raw_json`, `images`, `virtual_list`) and controls (`textarea`, `select`, `button`,
   `menu_button`). Every node needs a stable `id`; any node can have
   `visible: "<condition>"`.
 - **Resizable containers**: a `row` or `column` with a fixed `width` can
@@ -78,6 +78,17 @@ refused.
 - **Selectable text**: `text`, `markdown` and `raw_json` can be selected
   and copied (⌘C), except inside a `pressable`. A collapsible's header
   toggles on a click, not on a drag that selects its text.
+- **Color tags**: a `tag` node (`{"type": "tag", "value": "item.tag"}`)
+  draws a session's color tag as a small dot in its system color, and
+  nothing without one. A `pressable` can have a `context_menu` (a right
+  click or Control-click opens it), with the entries of a `menu_button`.
+  Menu entries can have a `visible` condition, and an entry
+  `{"tag": "item.tag", "action": "set_tag"}` is Finder's row of color
+  dots: the color set now is checked, and a click runs the action with
+  the color as its `value`. `set_tag` sets a session's one color, or
+  clears it when it is the current one. `ui check` reports a `tag` entry
+  without an action, `set_tag` without a `value` outside such an entry,
+  and unknown colors.
 - **Images**: clicking an image of an `images` node opens it in the
   window's preview sheet (Esc, a click outside or its close button closes
   it).
@@ -104,7 +115,7 @@ refused.
 - **Actions** (a name, or an object with `name` and arguments):
   `send_prompt`, `abort`, `send_rpc`, `open_session`, `new_session`,
   `stop_session`, `rename_session`, `set_filter`, `toggle_filter`,
-  `reset_filter`, `toggle_host`, `set_view`, and the window-only
+  `reset_filter`, `toggle_host`, `set_tag`, `set_view`, and the window-only
   `begin_new_session` / `cancel_new_session` (the New Session sheet) and
   `begin_rename` / `cancel_rename` (the Rename sheet). The window resolves the
   bindings in their arguments and sends the result to the engine (see
@@ -118,10 +129,11 @@ refused.
   `stop_session` less than 500 ms after the first is ignored (the second
   click of a double-click); the Stop stays pending.
 - **Data model**: `$.sessions` (the sidebar: a `host` item per host, then
-  its filtered `session` rows), `$.session` (the open session and its
-  state; a deck session that no longer runs is replayed read-only:
+  its filtered `session` rows, with their color `tag`), `$.session` (the
+  open session and its state, its `tag`; a deck session that no longer runs is replayed read-only:
   `$.session.connected` is false, so its composer is disabled),
-  `$.current` (its transcript items, by `kind`; item keys stay the same
+  `$.current` (its transcript items, by `kind`; `$.current.stats` is
+  pi's footer status line; item keys stay the same
   when earlier output is loaded, and `$.current.prepended` is how far the
   items moved), `$.log` and
   `$.screen` (process views), `$.filter`, `$.hosts`, `$.deck` (list errors,

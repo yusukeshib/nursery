@@ -146,6 +146,10 @@ async fn open_and_prompt<T: Transport>(transport: &T, session: SessionRef, promp
         };
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut sent = false;
+        // After the run settled the driver asks for the state and the
+        // session stats (the status line); the run ends with their answers.
+        let mut settled = false;
+        let mut refreshed = false;
         loop {
             let next = up_rx.next();
             let timer = async_io::Timer::at(deadline);
@@ -157,6 +161,17 @@ async fn open_and_prompt<T: Transport>(transport: &T, session: SessionRef, promp
             };
             u.apply_to(&mut run.transcript);
             let reset = matches!(u, Update::Reset { .. });
+            if let Update::Line(nursery_core::protocol::Line::Json(r)) = &u {
+                match &r.kind {
+                    nursery_core::protocol::Kind::AgentSettled { .. } if sent => settled = true,
+                    nursery_core::protocol::Kind::Response(resp)
+                        if settled && resp.command.as_deref() == Some("get_session_stats") =>
+                    {
+                        refreshed = true
+                    }
+                    _ => {}
+                }
+            }
             run.updates.push(u);
             if reset && !sent {
                 let (cmd, _written) = Command::new(command::prompt(prompt, None));
@@ -164,6 +179,7 @@ async fn open_and_prompt<T: Transport>(transport: &T, session: SessionRef, promp
                 sent = true;
             }
             if sent
+                && refreshed
                 && !run.transcript.streaming
                 && assistant_texts(&run.transcript).last() == Some(&want)
                 && run.transcript.items.iter().all(|i| {
@@ -268,6 +284,11 @@ fn open_sync_and_resume_by_offset() {
                 .filter(|i| matches!(i.body, ItemBody::Raw { .. } | ItemBody::Text { .. }))
                 .collect();
             assert!(raw.is_empty(), "no garbled lines: {raw:#?}");
+            // The status line from the stats asked for after the run.
+            assert_eq!(
+                second.transcript.to_value()["stats"]["text"],
+                "↑4.0k ↓400 $0.004 2.2%/200k (auto)"
+            );
 
             // The final offset accounts for every byte of the session output.
             let last_offset = second
