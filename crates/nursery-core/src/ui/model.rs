@@ -591,6 +591,7 @@ pub const ACTIONS: &[&str] = &[
     "toggle_host",
     "set_tag",
     "set_view",
+    "apply_update",
 ];
 
 /// Views of the open session `set_view` accepts.
@@ -611,7 +612,7 @@ pub struct ActionCall {
     /// One of: send_prompt, abort, open_session, new_session,
     /// begin_new_session, cancel_new_session, stop_session, begin_rename,
     /// cancel_rename, rename_session, send_rpc, set_filter, toggle_filter,
-    /// reset_filter, toggle_host, set_tag, set_view.
+    /// reset_filter, toggle_host, set_tag, set_view, apply_update.
     pub name: String,
     /// `send_prompt`: id of the textarea whose text is sent (and cleared).
     #[serde(default, skip_serializing_if = "Option::is_none")]

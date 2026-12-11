@@ -568,6 +568,41 @@ fn filter_controls_show_saved_and_reset_values(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn update_notice(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    assert_eq!(data(cx, &view)["deck"]["update"], Value::Null);
+    // Nothing offered: apply_update only says so.
+    action(cx, &view, json!("apply_update"), None);
+    assert_eq!(data(cx, &view)["deck"]["update"], Value::Null);
+    assert_eq!(data(cx, &view)["deck"]["notice"]["error"], true);
+
+    let dir = std::env::temp_dir().join(format!("nursery-deck-update-{}", std::process::id()));
+    let staged = crate::update::Staged {
+        build: 99,
+        version: "0.1.99".into(),
+        app: dir.join("missing/nursery.app"),
+    };
+    view.update(cx, |v, cx| {
+        v.offer_update(dir.join("nursery.app"), staged, cx)
+    });
+    let u = data(cx, &view)["deck"]["update"].clone();
+    assert_eq!(
+        u,
+        json!({"version": "0.1.99", "state": "ready", "installing": false, "error": null})
+    );
+    // The install fails (no staged app, no bundle): the notice says why and
+    // offers it again; nothing quits.
+    action(cx, &view, json!("apply_update"), None);
+    settle(cx, &view, "the failed install", |v, _| {
+        v.data()["deck"]["update"]["state"] == "failed"
+    });
+    let u = data(cx, &view)["deck"]["update"].clone();
+    assert_eq!(u["installing"], false);
+    assert!(u["error"].as_str().is_some_and(|e| !e.is_empty()), "{u}");
+}
+
+#[gpui_kit::test]
 fn rename_sheet(cx: &mut TestAppContext) {
     let fake = Fake::new();
     let (view, cx) = deck(cx, &fake, None);

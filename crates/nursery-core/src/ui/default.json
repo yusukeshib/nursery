@@ -63,6 +63,27 @@
             ]
           },
           {
+            "id": "sidebar-update",
+            "type": "column",
+            "padding_x": 18,
+            "padding_y": 8,
+            "gap": 6,
+            "separator": ["top"],
+            "visible": "$.deck.update",
+            "children": [
+              { "id": "sidebar-update-text", "type": "text", "text": "Update available ({{ $.deck.update.version }})", "style": "secondary", "truncate": true },
+              { "id": "sidebar-update-error", "type": "text", "text": "{{ $.deck.update.error }}", "style": "error", "visible": "$.deck.update.error" },
+              {
+                "id": "sidebar-update-actions",
+                "type": "row",
+                "children": [
+                  { "id": "sidebar-update-restart", "type": "button", "label": "Restart to Update", "variant": "bordered", "action": "apply_update", "visible": "!$.deck.update.installing" },
+                  { "id": "sidebar-update-installing", "type": "button", "label": "Updating…", "variant": "bordered", "action": "apply_update", "disabled": "$.deck.update.installing", "visible": "$.deck.update.installing" }
+                ]
+              }
+            ]
+          },
+          {
             "id": "sidebar-bottom",
             "type": "row",
             "height": 40,

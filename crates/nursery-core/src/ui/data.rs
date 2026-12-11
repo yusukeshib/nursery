@@ -6,8 +6,8 @@
 //! path against. It is made of the types the engine builds `$` from
 //! (`engine::data`, the reducer's `reducer::data`, the session list's
 //! rows, the filter's and the log's data), so the schema is what the
-//! engine serializes; only `input`, `ui`, `deck.new_session` and
-//! `deck.rename`, which the window adds, are described here alone. A test
+//! engine serializes; only `input`, `ui`, `deck.new_session`,
+//! `deck.rename` and `deck.update`, which the window adds, are described here alone. A test
 //! (`tests/data_model.rs`) checks the two against each other.
 //!
 //! List items carry a `kind` (the template `match.kind`): the item types
@@ -101,6 +101,23 @@ struct DeckModel {
     new_session: Option<NewSessionData>,
     /// The Rename sheet is open (set by the window).
     rename: Option<RenameData>,
+    /// A verified update of nursery.app is ready (set by the window; only
+    /// when nursery runs from its app bundle).
+    update: Option<UpdateData>,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct UpdateData {
+    /// The version it updates to (`0.1.<N>`).
+    version: String,
+    /// `ready`, `installing` or `failed`.
+    state: String,
+    /// `state` is installing: the bundle is being replaced.
+    installing: bool,
+    /// Why the last `apply_update` failed (nursery keeps running the old
+    /// version), null otherwise.
+    error: Option<String>,
 }
 
 #[allow(dead_code)]

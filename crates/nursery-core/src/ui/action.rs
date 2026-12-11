@@ -57,6 +57,8 @@ pub enum Action {
     ResetFilter,
     /// Switch the open session's view (transcript, log, screen).
     SetView(String),
+    /// Install the verified update and restart.
+    ApplyUpdate,
 }
 
 fn text(template: &Option<String>, scope: Scope<'_>) -> Option<String> {
@@ -148,6 +150,7 @@ pub fn resolve(
             .map(Action::BeginRename)
             .ok_or_else(|| "begin_rename: no session is open".into()),
         "cancel_rename" => Ok(Action::CancelRename),
+        "apply_update" => Ok(Action::ApplyUpdate),
         "rename_session" => {
             let session = target(spec, scope)
                 .or_else(|| current.cloned())

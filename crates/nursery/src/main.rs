@@ -8,6 +8,7 @@ mod definition;
 mod interpret;
 mod menu;
 mod style;
+mod update;
 mod window_state;
 
 use std::path::{Path, PathBuf};
@@ -59,6 +60,26 @@ struct Cli {
 enum Command {
     /// Print the JSON Schema of UI definition files.
     Schema,
+    /// Update nursery.app from the latest GitHub release: download, verify
+    /// (Developer ID team, notarization, version), replace the bundle and
+    /// reopen it when it runs. Exit status with --check: 0 up to date, 1 an
+    /// update is available; 2 on errors.
+    Update {
+        /// Only compare the installed and the latest version.
+        #[arg(long)]
+        check: bool,
+        /// The bundle to update (default: the bundle this executable is in,
+        /// else ~/Applications/nursery.app, else /Applications/nursery.app).
+        #[arg(long)]
+        app: Option<PathBuf>,
+        /// Do not quit and reopen a running nursery; it uses the update
+        /// from its next start.
+        #[arg(long)]
+        no_restart: bool,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// UI definition tooling.
     Ui {
         #[command(subcommand)]
@@ -119,6 +140,17 @@ fn main() -> ExitCode {
             );
             Ok(ExitCode::SUCCESS)
         }
+        Some(Command::Update {
+            check,
+            app,
+            no_restart,
+            json,
+        }) => Ok(ExitCode::from(update::cli(
+            check,
+            app.as_deref(),
+            no_restart,
+            json,
+        ))),
         Some(Command::Ui {
             command: UiCommand::Check { file, json },
         }) => ui_check(&file, json),
@@ -304,6 +336,29 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
             );
             cx.spawn(async move |cx| {
                 let (handle, view) = opening.await?;
+                // Updates, only when running from a release app bundle.
+                if let Some(bundle) = update::Bundle::running() {
+                    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+                    let path = bundle.path.clone();
+                    update::spawn(bundle, move |staged| {
+                        let _ = tx.unbounded_send(staged);
+                    });
+                    let view = view.clone();
+                    cx.spawn(async move |cx| {
+                        use futures::StreamExt as _;
+                        while let Some(staged) = rx.next().await {
+                            let path = path.clone();
+                            let view = view.clone();
+                            let shown = cx.update_window(handle, move |_, _, cx| {
+                                view.update(cx, |v, cx| v.offer_update(path, staged, cx))
+                            });
+                            if shown.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
                 // Hot reload of the definition file.
                 let mut store = store;
                 loop {
