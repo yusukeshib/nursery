@@ -243,6 +243,8 @@ pub fn apply_appearance(accent: Accent, window: &mut Window, cx: &mut App) {
     let p = Palette::new(dark, accent);
     cx.set_global(p);
     Theme::sync_system_appearance(Some(window), cx);
+    // Overlay scroll bars as System Settings says (shown while scrolling).
+    Theme::sync_scrollbar_appearance(cx);
     Theme::update(cx, |t| {
         t.font_family = UI_FONT.into();
         t.mono_font_family = MONO_FONT.into();

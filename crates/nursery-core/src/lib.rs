@@ -22,3 +22,4 @@ pub mod sync;
 pub mod tail;
 pub mod transport;
 pub mod ui;
+pub mod watch;

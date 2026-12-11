@@ -41,6 +41,7 @@ use nursery_core::ui::path::{self, Scope};
 use nursery_core::ui::{
     ActionSpec, Definition, Issue, Node, NodeKind, SelectProps, TextareaProps, TextareaVariant,
 };
+use nursery_core::watch::{HostEvent, HostSessions, watch_host};
 use serde_json::{Value, json};
 
 use crate::interpret::{Env, render_node};
@@ -451,11 +452,24 @@ impl DeckView {
                 cx.background_executor().timer(POLL_INTERVAL).await;
             }
         });
+        // `babysit events` per host when the transport has it; else polling.
+        if let Ok(probe) = transport.events("local") {
+            drop(probe);
+            self.pollers = vec![hosts, self.watch_sessions(transport, cx)];
+            return;
+        }
         let list = cx.spawn(async move |this, cx| {
             loop {
                 let t = transport.clone();
                 let r = cx.background_spawn(async move { t.list().await }).await;
-                if this.update(cx, |v, cx| v.set_sessions(r, cx)).is_err() {
+                let ok = r.is_ok();
+                let updated = this.update(cx, |v, cx| {
+                    if ok {
+                        v.list_error = None;
+                    }
+                    v.set_sessions(r, cx)
+                });
+                if updated.is_err() {
                     return;
                 }
                 let timer = cx.background_executor().timer(POLL_INTERVAL);
@@ -469,6 +483,79 @@ impl DeckView {
             }
         });
         self.pollers = vec![hosts, list];
+    }
+
+    /// Keeps the session list current with one `babysit events` stream per
+    /// host (local, then every host `babysit hosts` names, checked again
+    /// every minute). Changes are applied at most twice a second.
+    fn watch_sessions(&mut self, transport: SharedTransport, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let (tx, mut rx) = mpsc::unbounded::<(String, HostEvent)>();
+            let mut watchers: HashMap<String, Task<()>> = HashMap::new();
+            let mut state = HostSessions::default();
+            let mut next_hosts = std::time::Instant::now();
+            loop {
+                if std::time::Instant::now() >= next_hosts {
+                    let t = transport.clone();
+                    let hosts = cx
+                        .background_spawn(async move { t.hosts().await })
+                        .await
+                        .unwrap_or_default();
+                    for host in std::iter::once("local".to_owned()).chain(hosts) {
+                        if watchers.contains_key(&host) {
+                            continue;
+                        }
+                        let (t, tx, h) = (transport.clone(), tx.clone(), host.clone());
+                        watchers.insert(
+                            host,
+                            cx.background_spawn(async move { watch_host(&t, h, tx).await }),
+                        );
+                    }
+                    next_hosts = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                }
+                let timer = cx.background_executor().timer(POLL_INTERVAL);
+                let next = rx.next();
+                futures::pin_mut!(timer, next);
+                let mut changed = false;
+                if let Either::Right((Some((host, e)), _)) = select(timer, next).await {
+                    changed |= state.apply(&host, e);
+                    // Take what else arrived, then wait a little so a burst
+                    // of changes is drawn once.
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(500))
+                        .await;
+                    while let Ok((host, e)) = rx.try_recv() {
+                        changed |= state.apply(&host, e);
+                    }
+                }
+                let errors = state.errors.clone();
+                let rows = changed.then(|| state.rows());
+                let alive = this.update(cx, |v, cx| {
+                    let error = (!errors.is_empty()).then(|| {
+                        errors
+                            .iter()
+                            .map(|(h, e)| format!("{}: {e}", sessions::host_label(h)))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    });
+                    let error_changed = error != v.list_error;
+                    match rows {
+                        Some(rows) => {
+                            v.list_error = error;
+                            v.set_sessions(Ok(rows), cx);
+                        }
+                        None if error_changed => {
+                            v.list_error = error;
+                            v.finish(cx);
+                        }
+                        None => {}
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
     }
 
     /// Polls the session list now.
@@ -497,7 +584,6 @@ impl DeckView {
             }
             Ok(rows) => {
                 self.sessions = rows;
-                self.list_error = None;
             }
             // The last list is kept.
             Err(e) => self.list_error = Some(format!("session list failed: {e:#}")),

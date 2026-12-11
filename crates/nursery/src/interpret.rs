@@ -696,7 +696,7 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 let disabled = env.condition(&p.disabled);
                 let field = Textarea::new(state).disabled(disabled);
                 let mut d = match p.variant.unwrap_or(TextareaVariant::Field) {
-                    TextareaVariant::Field => div().child(field),
+                    TextareaVariant::Field => div().child(field.small()),
                     TextareaVariant::Search => div()
                         .flex()
                         .flex_row()
@@ -766,6 +766,7 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             let gap = p.gap.unwrap_or(0.);
             let padding = p.padding.unwrap_or(0.);
             let list_id: SharedString = node.id.clone().into();
+            let bar = gpui_kit::component::scroll::Scrollbar::vertical(&state);
             let l = list(state, move |ix, _window, cx| {
                 let Some(item) = items.get(ix) else {
                     return div().into_any_element();
@@ -800,7 +801,7 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             .size_full();
             // Clipped: items scrolled out of the list must not draw over (or
             // take clicks from) the nodes around it.
-            let mut d = div().relative().overflow_hidden().child(l);
+            let mut d = div().relative().overflow_hidden().child(l).child(bar);
             if p.grow {
                 d = d.flex_1().min_h_0();
             }
