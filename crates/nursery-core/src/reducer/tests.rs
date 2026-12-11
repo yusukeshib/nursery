@@ -557,6 +557,28 @@ fn settle_interrupts_unfinished_tools() {
 }
 
 #[test]
+fn tool_results_flag_images() {
+    let mut t = Transcript::new();
+    for v in [
+        json!({"type": "tool_execution_start", "toolCallId": "c1", "toolName": "read",
+            "args": {"path": "a.png"}}),
+        json!({"type": "tool_execution_end", "toolCallId": "c1", "toolName": "read",
+            "result": {"content": [{"type": "text", "text": "Read image file"},
+                {"type": "image", "data": "AAAA", "mimeType": "image/png"}]},
+            "isError": false}),
+        json!({"type": "tool_execution_start", "toolCallId": "c2", "toolName": "read",
+            "args": {"path": "a.txt"}}),
+        json!({"type": "tool_execution_end", "toolCallId": "c2", "toolName": "read",
+            "result": {"content": [{"type": "text", "text": "text"}]}, "isError": false}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    let tools = tools(&t);
+    assert_eq!(tools[0]["has_images"], true);
+    assert_eq!(tools[1]["has_images"], false);
+}
+
+#[test]
 fn snapshot_marks_unanswered_history_tools_interrupted() {
     let messages = vec![
         json!({"role": "user", "content": "x"}),

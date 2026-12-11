@@ -1028,6 +1028,13 @@ impl ToolItem {
         let diff = edit_diff(&self.args);
         put("has_diff", json!(!diff.is_empty()));
         put("diff_text", json!(cap_lines(&diff, 200, 20_000)));
+        let has_images = self
+            .result
+            .as_ref()
+            .and_then(|r| r.get("content"))
+            .and_then(Value::as_array)
+            .is_some_and(|c| c.iter().any(|b| b["type"] == "image"));
+        put("has_images", json!(has_images));
     }
 }
 

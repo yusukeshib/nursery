@@ -412,61 +412,75 @@
       "match": { "kind": "tool" },
       "layout": {
         "id": "tool",
-        "type": "collapsible",
-        "open": "item.running",
+        "type": "column",
         "gap": 6,
         "children": [
           {
-            "id": "tool-head",
-            "type": "row",
-            "gap": 8,
-            "align": "center",
+            "id": "tool-block",
+            "type": "collapsible",
+            "open": "item.running",
+            "gap": 6,
             "children": [
-              { "id": "tool-name-shell", "type": "text", "text": "{{ item.tool_name }}", "style": "code", "tint": "green", "visible": "item.kind_shell" },
-              { "id": "tool-name-file", "type": "text", "text": "{{ item.tool_name }}", "style": "code", "tint": "blue", "visible": "item.kind_file" },
-              { "id": "tool-name-agent", "type": "text", "text": "{{ item.tool_name }}", "style": "code", "tint": "purple", "visible": "item.kind_agent" },
-              { "id": "tool-name", "type": "text", "text": "{{ item.tool_name }}", "style": "code_secondary", "visible": "item.kind_other" },
-              { "id": "tool-summary", "type": "text", "text": "{{ item.summary }}", "style": "code", "truncate": true, "grow": true },
-              { "id": "tool-status-running", "type": "text", "text": "{{ item.status_text }}", "style": "code", "tint": "accent", "visible": "item.running" },
-              { "id": "tool-status", "type": "text", "text": "{{ item.status_text }}", "style": "code_tertiary", "visible": "item.succeeded" },
-              { "id": "tool-status-interrupted", "type": "text", "text": "{{ item.status_text }}", "style": "code", "tint": "orange", "visible": "item.interrupted" },
-              { "id": "tool-status-error", "type": "text", "text": "{{ item.status_text }}", "style": "code_error", "visible": "item.is_error" }
+              {
+                "id": "tool-head",
+                "type": "row",
+                "gap": 8,
+                "align": "center",
+                "children": [
+                  { "id": "tool-name-shell", "type": "text", "text": "{{ item.tool_name }}", "style": "code", "tint": "green", "visible": "item.kind_shell" },
+                  { "id": "tool-name-file", "type": "text", "text": "{{ item.tool_name }}", "style": "code", "tint": "blue", "visible": "item.kind_file" },
+                  { "id": "tool-name-agent", "type": "text", "text": "{{ item.tool_name }}", "style": "code", "tint": "purple", "visible": "item.kind_agent" },
+                  { "id": "tool-name", "type": "text", "text": "{{ item.tool_name }}", "style": "code_secondary", "visible": "item.kind_other" },
+                  { "id": "tool-summary", "type": "text", "text": "{{ item.summary }}", "style": "code", "truncate": true, "grow": true },
+                  { "id": "tool-status-running", "type": "text", "text": "{{ item.status_text }}", "style": "code", "tint": "accent", "visible": "item.running" },
+                  { "id": "tool-status", "type": "text", "text": "{{ item.status_text }}", "style": "code_tertiary", "visible": "item.succeeded" },
+                  { "id": "tool-status-interrupted", "type": "text", "text": "{{ item.status_text }}", "style": "code", "tint": "orange", "visible": "item.interrupted" },
+                  { "id": "tool-status-error", "type": "text", "text": "{{ item.status_text }}", "style": "code_error", "visible": "item.is_error" }
+                ]
+              },
+              {
+                "id": "tool-diff",
+                "type": "column",
+                "surface": "code",
+                "padding_x": 10,
+                "padding_y": 8,
+                "visible": "item.has_diff",
+                "children": [
+                  { "id": "tool-diff-text", "type": "text", "text": "{{ item.diff_text }}", "style": "diff" }
+                ]
+              },
+              {
+                "id": "tool-args",
+                "type": "column",
+                "surface": "code",
+                "padding_x": 10,
+                "padding_y": 8,
+                "visible": "!item.has_diff",
+                "children": [
+                  { "id": "tool-args-text", "type": "text", "text": "{{ item.args_text }}", "style": "code_secondary" }
+                ]
+              },
+              {
+                "id": "tool-result",
+                "type": "column",
+                "surface": "code",
+                "padding_x": 10,
+                "padding_y": 8,
+                "visible": "item.result_text",
+                "children": [
+                  { "id": "tool-result-text", "type": "text", "text": "{{ item.result_text }}", "style": "code", "visible": "!item.is_error" },
+                  { "id": "tool-error-text", "type": "text", "text": "{{ item.result_text }}", "style": "code_error", "visible": "item.is_error" }
+                ]
+              }
             ]
           },
           {
-            "id": "tool-diff",
+            "id": "tool-images",
             "type": "column",
-            "surface": "code",
-            "padding_x": 10,
-            "padding_y": 8,
-            "visible": "item.has_diff",
+            "padding_x": 16,
+            "visible": "item.has_images",
             "children": [
-              { "id": "tool-diff-text", "type": "text", "text": "{{ item.diff_text }}", "style": "diff" }
-            ]
-          },
-          {
-            "id": "tool-args",
-            "type": "column",
-            "surface": "code",
-            "padding_x": 10,
-            "padding_y": 8,
-            "visible": "!item.has_diff",
-            "children": [
-              { "id": "tool-args-text", "type": "text", "text": "{{ item.args_text }}", "style": "code_secondary" }
-            ]
-          },
-          {
-            "id": "tool-result",
-            "type": "column",
-            "gap": 8,
-            "surface": "code",
-            "padding_x": 10,
-            "padding_y": 8,
-            "visible": "item.result_text",
-            "children": [
-              { "id": "tool-result-text", "type": "text", "text": "{{ item.result_text }}", "style": "code", "visible": "!item.is_error" },
-              { "id": "tool-result-images", "type": "images", "value": "item.result.content" },
-              { "id": "tool-error-text", "type": "text", "text": "{{ item.result_text }}", "style": "code_error", "visible": "item.is_error" }
+              { "id": "tool-images-list", "type": "images", "value": "item.result.content" }
             ]
           }
         ]

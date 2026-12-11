@@ -1609,6 +1609,9 @@ struct ItemData {
     /// tool (edit): the changes as `- old` / `+ new` lines.
     diff_text: Option<String>,
     has_diff: Option<bool>,
+    /// tool: the result has image blocks (show them with an `images` node
+    /// on `item.result.content`).
+    has_images: Option<bool>,
     /// extension_ui: the request id the response must carry.
     request_id: Option<String>,
     /// extension_ui: select, confirm, input, editor.
