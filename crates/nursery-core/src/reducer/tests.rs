@@ -777,3 +777,43 @@ fn keys_derive_from_their_source() {
     again.push_notice(NoticeLevel::Info, "a");
     assert_eq!(again.items[0].key, keys[1]);
 }
+
+#[test]
+fn status_line_from_stats_state_and_the_latest_usage() {
+    let mut t = Transcript::new();
+    assert_eq!(t.to_value()["stats"]["available"], false);
+    for v in [
+        json!({"type": "response", "command": "get_state", "success": true,
+               "data": {"model": {"id": "m", "reasoning": true, "contextWindow": 1000000},
+                        "thinkingLevel": "high", "autoCompactionEnabled": false}}),
+        json!({"type": "message_end", "message": {"role": "assistant", "content": [],
+               "usage": {"input": 1, "output": 2, "cacheRead": 99, "cacheWrite": 0}}}),
+        json!({"type": "response", "command": "get_session_stats", "success": true,
+               "data": {"tokens": {"input": 945000, "output": 2600000, "cacheRead": 0, "cacheWrite": 2000},
+                        "cost": 1.5, "contextUsage": {"contextWindow": 1000000, "percent": 54.62}}}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    let s = &t.to_value()["stats"];
+    assert_eq!(s["text"], "↑945k ↓2.6M W2.0k CH99.0% $1.500 54.6%/1.0M");
+    assert_eq!(s["model_text"], "m • high");
+    assert!(
+        t.items
+            .iter()
+            .all(|i| !matches!(i.body, ItemBody::Notice { .. }))
+    );
+    // A pi without get_session_stats: no line, and no notice.
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "response", "command": "get_session_stats", "success": false,
+                     "error": "Unknown command"}),
+        ),
+    );
+    assert_eq!(t.to_value()["stats"]["available"], false);
+    assert!(
+        t.items
+            .iter()
+            .all(|i| !matches!(i.body, ItemBody::Notice { .. }))
+    );
+}

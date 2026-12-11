@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::sessions::{SessionKind, classify, command_text, host_label};
+use crate::tags::Tags;
 use crate::transport::SessionInfo;
 
 /// Fields `set_filter` / `toggle_filter` accept.
@@ -25,7 +26,8 @@ pub const ALL_HOSTS: &str = "all";
 #[serde(default)]
 pub struct Filter {
     /// Whitespace-separated terms; each must occur (case-insensitively) in
-    /// the id, the command line or the namespace. Empty: no restriction.
+    /// the id, the title, the command line, the namespace or the name of
+    /// the session's color tag (`red`, …). Empty: no restriction.
     pub query: String,
     /// Hosts to show (`local`, `ts://<name>`). Empty: every host.
     pub hosts: Vec<String>,
@@ -73,8 +75,8 @@ fn parse_kind(s: &str) -> Result<SessionKind, String> {
 }
 
 impl Filter {
-    /// Whether `s` passes every criterion.
-    pub fn matches(&self, s: &SessionInfo) -> bool {
+    /// Whether `s` (with the color tags in `tags`) passes every criterion.
+    pub fn matches(&self, s: &SessionInfo, tags: &Tags) -> bool {
         if self.running_only && !s.is_running() {
             return false;
         }
@@ -95,12 +97,14 @@ impl Filter {
             .map(str::to_lowercase)
             .collect();
         if !terms.is_empty() {
+            let color = tags.get(&s.host, &s.id).map_or("", |c| c.as_str());
             let haystack = format!(
-                "{}\n{}\n{}\n{}",
+                "{}\n{}\n{}\n{}\n{}",
                 s.id,
                 s.title.as_deref().unwrap_or(""),
                 command_text(&s.cmd),
-                namespace
+                namespace,
+                color,
             )
             .to_lowercase();
             if !terms.iter().all(|t| haystack.contains(t.as_str())) {
@@ -111,10 +115,14 @@ impl Filter {
     }
 
     /// The rows of `list` that pass, in list order.
-    pub fn apply<'a, S: Borrow<SessionInfo>>(&self, list: &'a [S]) -> Vec<&'a SessionInfo> {
+    pub fn apply<'a, S: Borrow<SessionInfo>>(
+        &self,
+        list: &'a [S],
+        tags: &Tags,
+    ) -> Vec<&'a SessionInfo> {
         list.iter()
             .map(Borrow::borrow)
-            .filter(|s| self.matches(s))
+            .filter(|s| self.matches(s, tags))
             .collect()
     }
 
@@ -307,6 +315,9 @@ pub struct DeckState {
     /// The session opened last, reopened at the next start.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_session: Option<SavedSession>,
+    /// Color tags (one per session) by `host/id` (see [`crate::tags`]).
+    #[serde(skip_serializing_if = "Tags::is_empty")]
+    pub tags: Tags,
 }
 
 /// A session as saved in the state file.
@@ -376,7 +387,36 @@ mod tests {
     }
 
     fn ids(f: &Filter, list: &[SessionInfo]) -> Vec<String> {
-        f.apply(list).iter().map(|s| s.id.clone()).collect()
+        f.apply(list, &Tags::default())
+            .iter()
+            .map(|s| s.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn query_matches_color_tags() {
+        use crate::tags::TagColor;
+        let list = rows();
+        let mut tags = Tags::default();
+        tags.set("ts://b", "build", TagColor::Red, 0);
+        tags.set("local", "sleepy", TagColor::Gray, 0);
+        let mut f = all();
+        f.query = "RED".into();
+        let shown: Vec<&str> = f
+            .apply(&list, &tags)
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(shown, ["build"]);
+        f.query = "gray tests".into();
+        let shown: Vec<&str> = f
+            .apply(&list, &tags)
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(shown, ["sleepy"]);
+        f.query = "blue".into();
+        assert!(f.apply(&list, &tags).is_empty());
     }
 
     fn all() -> Filter {
@@ -488,7 +528,7 @@ mod tests {
     fn data_model() {
         let list = rows();
         let f = Filter::default();
-        let shown = f.apply(&list).len();
+        let shown = f.apply(&list, &Tags::default()).len();
         let v = f.to_value(&list, &["ts://a".into(), "ts://c".into()], shown);
         assert_eq!(v["kind_deck"], true);
         assert_eq!(v["kind_pi_rpc"], true);
@@ -532,6 +572,11 @@ mod tests {
         assert_eq!(DeckState::parse("{}").unwrap(), DeckState::default());
         assert!(DeckState::parse(r#"{"filter": {"kinds": ["robot"]}}"#).is_err());
         assert!(DeckState::parse("nope").is_err());
+        // Tags round-trip; files written before tags existed read fine.
+        let mut s = DeckState::default();
+        s.tags.set("local", "a", crate::tags::TagColor::Green, 7);
+        assert_eq!(DeckState::parse(&s.to_json()).unwrap(), s);
+        assert!(!DeckState::default().to_json().contains("tags"));
     }
 
     #[test]
@@ -540,7 +585,7 @@ mod tests {
             "../tests/fixtures/babysit-list-all-kinds.json"
         ))
         .unwrap();
-        let shown = Filter::default().apply(&list);
+        let shown = Filter::default().apply(&list, &Tags::default());
         assert!(!shown.is_empty());
         assert!(
             shown

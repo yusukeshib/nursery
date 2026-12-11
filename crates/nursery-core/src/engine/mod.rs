@@ -304,6 +304,7 @@ impl Engine {
                 self.toggle_host(host);
                 Ok(())
             }
+            Action::SetTag { host, id, color } => self.set_tag(&host, &id, &color),
             Action::SetFilter { field, value } => self.change_filter(|f| f.set(&field, &value)),
             Action::ToggleFilter { field, value } => {
                 self.change_filter(|f| f.toggle(&field, value.as_deref()))

@@ -6,6 +6,7 @@
 
 use gpui_kit::component::Theme;
 use gpui_kit::*;
+use nursery_core::tags::TagColor;
 use nursery_core::ui::{Surface, TextStyle, Tint};
 
 /// The system UI font (SF Pro).
@@ -139,6 +140,14 @@ pub struct Palette {
     pub green: Hsla,
     pub blue: Hsla,
     pub purple: Hsla,
+    /// System yellow and system gray (only for color tags).
+    pub yellow: Hsla,
+    pub gray: Hsla,
+    /// Menu material (opaque enough to read without the system blur), its
+    /// hairline border and separators.
+    pub menu: Hsla,
+    pub menu_border: Hsla,
+    pub menu_separator: Hsla,
     pub window: Hsla,
     pub content: Hsla,
     pub sidebar: Hsla,
@@ -182,6 +191,11 @@ impl Palette {
                 green: rgb_hsla(0x32D74B),
                 blue: rgb_hsla(0x0A84FF),
                 purple: rgb_hsla(0xBF5AF2),
+                yellow: rgb_hsla(0xFFD60A),
+                gray: rgb_hsla(0x98989D),
+                menu: hsla(0., 0., 0.165, 0.97),
+                menu_border: gray(1., 0.14),
+                menu_separator: gray(1., 0.12),
                 window: gray(0.16, 1.),
                 content: gray(0.118, 1.),
                 sidebar: gray(0.17, 0.72),
@@ -208,6 +222,11 @@ impl Palette {
                 green: rgb_hsla(0x28CD41),
                 blue: rgb_hsla(0x007AFF),
                 purple: rgb_hsla(0xAF52DE),
+                yellow: rgb_hsla(0xFFCC00),
+                gray: rgb_hsla(0x8E8E93),
+                menu: hsla(0., 0., 0.965, 0.97),
+                menu_border: gray(0., 0.14),
+                menu_separator: gray(0., 0.1),
                 window: gray(0.925, 1.),
                 content: gray(1., 1.),
                 sidebar: gray(0.93, 0.72),
@@ -246,6 +265,19 @@ impl Palette {
             Tint::Green => self.green,
             Tint::Blue => self.blue,
             Tint::Purple => self.purple,
+        }
+    }
+
+    /// The system color of a Finder color tag.
+    pub fn tag(&self, c: TagColor) -> Hsla {
+        match c {
+            TagColor::Red => self.red,
+            TagColor::Orange => self.orange,
+            TagColor::Yellow => self.yellow,
+            TagColor::Green => self.green,
+            TagColor::Blue => self.blue,
+            TagColor::Purple => self.purple,
+            TagColor::Gray => self.gray,
         }
     }
 

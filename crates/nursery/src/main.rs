@@ -6,6 +6,7 @@ extern crate gpui_kit as gpui;
 mod deck;
 mod definition;
 mod interpret;
+mod menu;
 mod style;
 mod window_state;
 

@@ -587,7 +587,14 @@ fn open_switch_and_back_keeps_one_driver() {
     assert_eq!(row(&d, &a_ref.host, &a_ref.id)["selected"], true);
     // Sync commands went to A.
     let types: Vec<Value> = fake.log(|l| l.writes.iter().map(|(_, v)| v["type"].clone()).collect());
-    assert_eq!(types, [json!("get_state"), json!("get_messages")]);
+    assert_eq!(
+        types,
+        [
+            json!("get_state"),
+            json!("get_messages"),
+            json!("get_session_stats")
+        ]
+    );
 
     // Feed A some output, then switch to B: A's driver ends, B starts with
     // an empty transcript.
@@ -621,7 +628,8 @@ fn open_switch_and_back_keeps_one_driver() {
     deck.inject(vec![Update::Reset { messages: vec![] }]);
     deck.act(json!({"name": "send_rpc", "rpc": {"type": "get_state"}}))
         .unwrap();
-    deck.wait("the command", |f| f.log(|l| l.writes.len()) == 5);
+    // Three sync commands each for A and B, then this one.
+    deck.wait("the command", |f| f.log(|l| l.writes.len()) == 7);
     let last = fake.log(|l| l.writes.last().cloned()).unwrap();
     assert_eq!(last.0, b_ref);
     assert_eq!(last.1["type"], "get_state");
@@ -893,7 +901,8 @@ fn prompts_are_sent_only_while_connected() {
     assert_eq!(prompts[0]["message"], "hello");
     // Ids have a prefix of this client's own.
     let id = prompts[0]["id"].as_str().unwrap();
-    assert!(id.starts_with("nursery-") && id.ends_with("-3"), "{id}");
+    // (after get_state, get_messages and get_session_stats)
+    assert!(id.starts_with("nursery-") && id.ends_with("-4"), "{id}");
     // The first prompt names the untitled session, and the label follows.
     deck.wait("the title", |f| !f.log(|l| l.titles.is_empty()));
     assert_eq!(
@@ -1286,6 +1295,48 @@ fn filter_changes_are_persisted() {
     assert_eq!(deck.data()["filter"]["is_default"], true);
     let saved = crate::filter::DeckState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(saved.filter, Default::default());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn color_tags_are_toggled_persisted_and_searched() {
+    let path = scratch_state("tags");
+    let fake = Fake::all_kinds();
+    let deck = Deck::with_state(&fake, Some(path.clone()));
+    deck.show_all();
+    let d = deck.data();
+    let first = sessions(&d)[0].clone();
+    let (host, id) = (first["host"].clone(), first["id"].clone());
+    let set =
+        |color: &str| deck.act(json!({"name": "set_tag", "host": host, "id": id, "color": color}));
+    let (h, i) = (host.as_str().unwrap(), id.as_str().unwrap());
+    set("red").unwrap();
+    assert_eq!(row(&deck.data(), h, i)["tag"], "red");
+    // Its own color clears it; another replaces it.
+    set("red").unwrap();
+    assert_eq!(row(&deck.data(), h, i)["tag"], Value::Null);
+    set("red").unwrap();
+    set("purple").unwrap();
+    assert!(set("pink").is_err());
+    assert_eq!(row(&deck.data(), h, i)["tag"], "purple");
+    let saved = crate::filter::DeckState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved.tags.get(h, i), Some(crate::tags::TagColor::Purple));
+    // The filter query matches color names.
+    deck.act(json!({"name": "set_filter", "field": "query", "value": "purple"}))
+        .unwrap();
+    let shown: Vec<Value> = sessions(&deck.data())
+        .iter()
+        .map(|r| r["id"].clone())
+        .collect();
+    assert_eq!(shown, std::slice::from_ref(&id));
+    // Loaded again at the next start.
+    drop(deck);
+    let deck = Deck::with_state(&fake, Some(path.clone()));
+    let shown: Vec<Value> = sessions(&deck.data())
+        .iter()
+        .map(|r| r["tag"].clone())
+        .collect();
+    assert_eq!(shown, [json!("purple")]);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 

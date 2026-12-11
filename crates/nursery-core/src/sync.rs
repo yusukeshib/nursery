@@ -274,7 +274,28 @@ impl SyncState {
         vec![
             self.prepare(command::get_state()),
             self.prepare(command::get_messages()),
+            self.prepare(command::get_session_stats()),
         ]
+    }
+
+    /// Commands that refresh the status line after `update` (see
+    /// [`crate::stats`]): the session stats after each assistant message,
+    /// and the state too (model, thinking level) once a run settles. Never
+    /// on a timer.
+    pub fn refresh_after(&mut self, update: &Update) -> Vec<Vec<u8>> {
+        let Update::Line(Line::Json(r)) = update else {
+            return Vec::new();
+        };
+        match &r.kind {
+            Kind::MessageEnd(m) if m.role == "assistant" => {
+                vec![self.prepare(command::get_session_stats())]
+            }
+            Kind::AgentSettled { .. } => vec![
+                self.prepare(command::get_state()),
+                self.prepare(command::get_session_stats()),
+            ],
+            _ => Vec::new(),
+        }
     }
 
     /// Classifies one line read from the session.
@@ -512,12 +533,27 @@ async fn drive<T: Transport>(
             match event {
                 Event::Read(Ok(0)) | Event::Read(Err(_)) => attached = false,
                 Event::Read(Ok(n)) => {
+                    let mut refresh = Vec::new();
                     for frame in framer.push(&buf[..n]) {
                         if let Some(u) = sync.on_line(Line::parse(&frame.bytes)) {
+                            refresh.extend(sync.refresh_after(&u));
                             send(u);
                         }
                     }
                     send(Update::Offset(framer.offset()));
+                    // Best effort: a failed write ends the attachment like
+                    // any other, and the next attach reads on.
+                    if !refresh.is_empty() {
+                        let mut ok = true;
+                        for bytes in &refresh {
+                            ok = ok && att.writer.write_all(bytes).await.is_ok();
+                        }
+                        ok = ok && att.writer.flush().await.is_ok();
+                        if !ok {
+                            torn = true;
+                            attached = false;
+                        }
+                    }
                 }
                 Event::Command(Some(cmd)) => {
                     let bytes = sync.prepare(cmd.rpc.clone());
@@ -623,7 +659,7 @@ mod tests {
         // The attach broke; the next one sends them again with new ids.
         let again = s.sync_commands();
         let msgs: Value = serde_json::from_slice(&again[1]).unwrap();
-        assert_eq!(msgs["id"], "c-4");
+        assert_eq!(msgs["id"], "c-5");
         // Whichever answer comes first syncs; the other is then a plain line.
         let answer = |id: &str| {
             line(
@@ -635,7 +671,38 @@ mod tests {
             s.on_line(answer("c-2")),
             Some(Update::Reset { .. })
         ));
-        assert!(matches!(s.on_line(answer("c-4")), Some(Update::Line(_))));
+        assert!(matches!(s.on_line(answer("c-5")), Some(Update::Line(_))));
+    }
+
+    #[test]
+    fn stats_are_asked_for_after_assistant_messages_and_runs() {
+        let mut s = SyncState::with_prefix("c");
+        let types = |cmds: Vec<Vec<u8>>| -> Vec<String> {
+            cmds.iter()
+                .map(|b| {
+                    serde_json::from_slice::<Value>(b).unwrap()["type"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(
+            types(s.sync_commands()),
+            ["get_state", "get_messages", "get_session_stats"]
+        );
+        let up = |v: Value| Update::Line(line(v));
+        let assistant =
+            up(json!({"type": "message_end", "message": {"role": "assistant", "content": []}}));
+        assert_eq!(types(s.refresh_after(&assistant)), ["get_session_stats"]);
+        let user = up(json!({"type": "message_end", "message": {"role": "user", "content": "x"}}));
+        assert!(s.refresh_after(&user).is_empty());
+        let settled = up(json!({"type": "agent_settled"}));
+        assert_eq!(
+            types(s.refresh_after(&settled)),
+            ["get_state", "get_session_stats"]
+        );
+        assert!(s.refresh_after(&up(json!({"type": "turn_end"}))).is_empty());
     }
 
     #[test]

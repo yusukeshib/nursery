@@ -134,6 +134,9 @@ pub struct SessionData {
     title: Option<String>,
     /// The title, else the id (empty when none is open).
     label: String,
+    /// The open session's color tag (red, orange, yellow, green, blue,
+    /// purple, gray), null without one.
+    tag: Option<&'static str>,
 }
 
 fn stop_label(pending: bool) -> &'static str {
@@ -177,6 +180,7 @@ impl SessionData {
             error: None,
             title: None,
             label: String::new(),
+            tag: None,
         }
     }
 }
@@ -263,6 +267,7 @@ impl Connection {
             },
             title: None,
             label: String::new(),
+            tag: None,
         }
     }
 }
@@ -280,6 +285,8 @@ pub struct CurrentData<'a> {
     streaming: bool,
     /// Last `get_state` data from pi.
     state: &'a Value,
+    /// pi's footer status line (tokens, cache, cost, context, model).
+    stats: crate::stats::StatsData,
     /// What extensions set with setStatus / setWidget / setTitle.
     extension: ExtensionData<'a>,
     /// Pending steering and follow-up messages (`queue_update`).
@@ -415,7 +422,7 @@ impl Engine {
         key: &str,
         shown: &mut Option<Vec<&'a SessionInfo>>,
     ) -> Value {
-        let rows = || self.list.filter.apply(&self.list.sessions);
+        let rows = || self.list.filter.apply(&self.list.sessions, &self.list.tags);
         match key {
             "session" => to_value(self.session_data()),
             "current" => {
@@ -465,6 +472,11 @@ impl Engine {
         let title = self.list.title_of(&open.session);
         session.title = title.map(str::to_owned);
         session.label = title.unwrap_or(&open.session.id).to_owned();
+        session.tag = self
+            .list
+            .tags
+            .get(&open.session.host, &open.session.id)
+            .map(|c| c.as_str());
         session
     }
 
@@ -479,6 +491,7 @@ impl Engine {
             items: Vec::new(),
             streaming: t.streaming,
             state: t.state_value(),
+            stats: t.stats_data(),
             extension: t.extension_data(),
             queue: t.queue_data(),
             prepended,
@@ -535,6 +548,7 @@ impl Engine {
             &self.list.collapsed_hosts,
             self.current_ref().as_ref(),
             stop_pending,
+            &self.list.tags,
             self.uses.session_raw,
         );
         Value::Array(items.into_iter().map(to_value).collect())

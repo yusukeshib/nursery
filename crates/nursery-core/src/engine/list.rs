@@ -3,7 +3,7 @@
 //! (`state.json`).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Weak;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +18,7 @@ use super::{Engine, StateFile};
 use crate::filter::{DeckState, Filter, SavedSession};
 use crate::reducer::NoticeLevel;
 use crate::sessions::{self, POLL_INTERVAL};
+use crate::tags::{self, TagColor, Tags};
 use crate::transport::{SessionInfo, SessionRef, SharedTransport, Transport as _};
 use crate::watch::{HostEvent, HostSessions, watch_host};
 
@@ -56,6 +57,13 @@ pub(super) struct SessionList {
     pub(super) collapsed_hosts: Vec<String>,
     /// The session opened last (persisted).
     pub(super) last_session: Option<SessionRef>,
+    /// Color tags of sessions (persisted).
+    pub(super) tags: Tags,
+    /// Changes whenever `tags` does (rows and the filter depend on them).
+    pub(super) tags_rev: u64,
+    /// Hosts whose last list report was not an error: only their
+    /// sessions' tags can be pruned (see [`Tags::refresh`]).
+    pub(super) healthy_hosts: HashSet<String>,
 }
 
 impl SessionList {
@@ -93,6 +101,9 @@ impl SessionList {
             state_file,
             collapsed_hosts: state.collapsed_hosts,
             last_session: state.last_session.map(|s| SessionRef::new(s.host, s.id)),
+            tags: state.tags,
+            tags_rev: 0,
+            healthy_hosts: HashSet::new(),
         };
         (list, error)
     }
@@ -153,6 +164,7 @@ impl SessionList {
                 host: s.host.clone(),
                 id: s.id.clone(),
             }),
+            tags: self.tags.clone(),
         };
         path.parent()
             .map_or(Ok(()), std::fs::create_dir_all)
@@ -185,6 +197,7 @@ impl Engine {
             list.list_rev += 1;
         }
         list.list_loaded = loaded;
+        self.refresh_tags();
         // Hosts report separately: a session waiting for its row opens once
         // the row is there.
         if let Some((s, _)) = &self.pending_open
@@ -242,6 +255,39 @@ impl Engine {
             None => collapsed.push(host),
         }
         self.save_state();
+    }
+
+    /// Sets a session's color tag (its current color clears it).
+    pub(super) fn set_tag(&mut self, host: &str, id: &str, color: &str) -> Result<(), String> {
+        let Some(c) = TagColor::parse(color) else {
+            return self.fail(format!(
+                "set_tag: unknown color `{color}` ({})",
+                TagColor::names()
+            ));
+        };
+        self.list.tags.set(host, id, c, tags::now());
+        self.list.tags_rev += 1;
+        self.save_state();
+        Ok(())
+    }
+
+    /// Notes which tagged sessions are listed and prunes the tags of
+    /// sessions gone for long from hosts whose list is read fine; saves
+    /// when that changed anything.
+    fn refresh_tags(&mut self) {
+        let list = &mut self.list;
+        if list.tags.is_empty() {
+            return;
+        }
+        let listed: HashSet<String> = list
+            .sessions
+            .iter()
+            .map(|s| tags::key(&s.host, &s.id))
+            .collect();
+        if list.tags.refresh(&listed, &list.healthy_hosts, tags::now()) {
+            list.tags_rev += 1;
+            self.save_state();
+        }
     }
 
     /// Saves the persisted state; a failure is shown as an error notice.
@@ -429,6 +475,13 @@ async fn watch_sessions(weak: Weak<RefCell<Engine>>, transport: SharedTransport)
             e.list.list_error = error;
             e.mark();
         }
+        e.list.healthy_hosts = w
+            .known
+            .iter()
+            .flatten()
+            .filter(|h| state.reported(h) && !state.errors.contains_key(*h))
+            .cloned()
+            .collect();
         let now_loaded = w.loaded();
         if std::mem::take(&mut w.changed) || now_loaded != loaded {
             e.set_sessions(state.rows(), now_loaded);

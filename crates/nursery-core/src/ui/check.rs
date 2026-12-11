@@ -43,6 +43,7 @@ const ACTION_ARGS: &[(&str, &[&str])] = &[
     ("cancel_rename", &[]),
     ("rename_session", &["host", "session", "value"]),
     ("toggle_host", &["value"]),
+    ("set_tag", &["host", "session", "value"]),
     ("set_filter", &["field", "value"]),
     ("toggle_filter", &["field", "value"]),
     ("reset_filter", &[]),
@@ -102,6 +103,8 @@ fn escape(token: &str) -> String {
 struct Checker {
     issues: Vec<Issue>,
     uses: DataUses,
+    /// Checking the action of a menu's `tag` entry (which sets `value`).
+    in_tag_entry: bool,
 }
 
 /// Where a node tree lives: the main layout (no `item`) or a template (or
@@ -179,6 +182,73 @@ fn path_text(root: &Root, segments: &[Segment]) -> String {
 }
 
 impl Checker {
+    /// Checks the entries of a `menu_button` or a `context_menu` at `ptr`.
+    /// Returns false when an action is unknown.
+    fn menu_entries(&mut self, ptr: &str, items: &[MenuEntry], ctx: Ctx<'_>) -> bool {
+        let mut ok = true;
+        for (i, e) in items.iter().enumerate() {
+            let ep = format!("{ptr}/{i}");
+            let kinds = [
+                e.label.is_some(),
+                e.header.is_some(),
+                e.separator,
+                e.tag.is_some(),
+            ]
+            .iter()
+            .filter(|x| **x)
+            .count();
+            if kinds != 1 {
+                self.error(
+                    &ep,
+                    "a menu entry is one of: `label` (an item), `header`, `separator` or `tag`",
+                    None,
+                );
+            }
+            if let Some(f) = &e.for_each {
+                self.path(&format!("{ep}/for_each"), f, ctx, false);
+            }
+            // In a `for_each` entry, `item` is an entry of its list.
+            let entry = e.for_each.as_deref().and_then(|f| list_entry(f, ctx));
+            let entries = entry.as_slice();
+            let what = format!("an entry of `{}`", e.for_each.as_deref().unwrap_or(""));
+            let ectx = if e.for_each.is_some() {
+                Ctx::Template(Item {
+                    shapes: entries,
+                    what: &what,
+                })
+            } else {
+                ctx
+            };
+            for (k, s) in [("label", &e.label), ("header", &e.header)] {
+                if let Some(s) = s {
+                    self.template_string(&format!("{ep}/{k}"), s, ectx);
+                }
+            }
+            if let Some(c) = &e.checked {
+                self.condition(&format!("{ep}/checked"), c, ectx);
+            }
+            if let Some(c) = &e.visible {
+                self.condition(&format!("{ep}/visible"), c, ectx);
+            }
+            if let Some(t) = &e.tag {
+                self.path(&format!("{ep}/tag"), t, ectx, false);
+                if e.action.is_none() {
+                    self.error(
+                        &ep,
+                        "a `tag` entry needs an `action` (run with the color clicked)",
+                        Some("\"action\": \"set_tag\"".into()),
+                    );
+                }
+            }
+            if let Some(a) = &e.action {
+                self.in_tag_entry = e.tag.is_some();
+                ok &= self.action(&format!("{ep}/action"), a, ectx);
+                self.in_tag_entry = false;
+            }
+        }
+        ok
+    }
+
     /// A prop that is shown as written: `{{ path }}` in it would appear
     /// literally.
     fn static_text(&mut self, pointer: &str, text: &str) {
@@ -466,6 +536,21 @@ impl Checker {
                     );
                 }
             }
+            // A menu's `tag` entry gives the color of the dot clicked.
+            "set_tag" => match value {
+                None if !self.in_tag_entry => self.error(
+                    ptr,
+                    "set_tag needs a `value` (a color) outside a menu's `tag` entry",
+                    Some(crate::tags::TagColor::names()),
+                ),
+                Some(v) if !v.contains("{{") && crate::tags::TagColor::parse(v).is_none() => self
+                    .error(
+                        &format!("{ptr}/value"),
+                        format!("unknown tag color `{v}`"),
+                        Some(crate::tags::TagColor::names()),
+                    ),
+                _ => {}
+            },
             "set_view" => match value {
                 None => self.error(ptr, "set_view needs a `value`", Some(VIEWS.join(", "))),
                 Some(v) if !v.contains("{{") && !VIEWS.contains(&v) => self.error(
@@ -709,6 +794,11 @@ impl Checker {
                 NodeKind::Text(t)
             }
             "icon" => NodeKind::Icon(self.props(p, &ty, &props)?),
+            "tag" => {
+                let t: TagProps = self.props(p, &ty, &props)?;
+                self.path(&format!("{p}/value"), &t.value, ctx, false);
+                NodeKind::Tag(t)
+            }
             "menu_button" => {
                 let t: MenuButtonProps = self.props(p, &ty, &props)?;
                 if let Some(a) = &t.active {
@@ -717,47 +807,7 @@ impl Checker {
                 if let Some(s) = &t.tooltip {
                     self.note_template(&format!("{p}/tooltip"), s, ctx);
                 }
-                let mut ok = true;
-                for (i, e) in t.items.iter().enumerate() {
-                    let ep = format!("{p}/items/{i}");
-                    let kinds = [e.label.is_some(), e.header.is_some(), e.separator]
-                        .iter()
-                        .filter(|x| **x)
-                        .count();
-                    if kinds != 1 {
-                        self.error(
-                            &ep,
-                            "a menu entry is one of: `label` (an item), `header` or `separator`",
-                            None,
-                        );
-                    }
-                    if let Some(f) = &e.for_each {
-                        self.path(&format!("{ep}/for_each"), f, ctx, false);
-                    }
-                    // In a `for_each` entry, `item` is an entry of its list.
-                    let entry = e.for_each.as_deref().and_then(|f| list_entry(f, ctx));
-                    let entries = entry.as_slice();
-                    let what = format!("an entry of `{}`", e.for_each.as_deref().unwrap_or(""));
-                    let ectx = if e.for_each.is_some() {
-                        Ctx::Template(Item {
-                            shapes: entries,
-                            what: &what,
-                        })
-                    } else {
-                        ctx
-                    };
-                    for (k, s) in [("label", &e.label), ("header", &e.header)] {
-                        if let Some(s) = s {
-                            self.template_string(&format!("{ep}/{k}"), s, ectx);
-                        }
-                    }
-                    if let Some(c) = &e.checked {
-                        self.condition(&format!("{ep}/checked"), c, ectx);
-                    }
-                    if let Some(a) = &e.action {
-                        ok &= self.action(&format!("{ep}/action"), a, ectx);
-                    }
-                }
+                let ok = self.menu_entries(&format!("{p}/items"), &t.items, ctx);
                 if ok {
                     NodeKind::MenuButton(t)
                 } else {
@@ -872,7 +922,16 @@ impl Checker {
                         self.condition(&format!("{p}/{k}"), c, ctx);
                     }
                 }
-                if self.action(&format!("{p}/action"), &t.action, ctx) {
+                let menu_ok = match &t.context_menu {
+                    Some(entries) => self.menu_entries(&format!("{p}/context_menu"), entries, ctx),
+                    None => true,
+                };
+                if !menu_ok {
+                    NodeKind::Unsupported {
+                        type_name: ty.clone(),
+                        reason: "unknown action in a context menu entry".into(),
+                    }
+                } else if self.action(&format!("{p}/action"), &t.action, ctx) {
                     NodeKind::Pressable(t)
                 } else {
                     NodeKind::Unsupported {
@@ -940,6 +999,7 @@ pub fn check(text: &str) -> Checked {
     let mut c = Checker {
         issues: Vec::new(),
         uses: DataUses::NONE,
+        in_tag_entry: false,
     };
     let root: Value = match serde_json::from_str(text) {
         Ok(v) => v,
@@ -1478,6 +1538,71 @@ mod tests {
         // An unknown action in `change` makes a placeholder.
         let unknown = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
             {"id": "q", "type": "textarea", "change": "teleport"}
+        ]}}"#;
+        let c = check(unknown);
+        assert!(c.ok());
+        assert!(matches!(
+            c.definition.unwrap().layout.children[0].kind,
+            NodeKind::Unsupported { .. }
+        ));
+    }
+
+    #[test]
+    fn tags_context_menus_and_set_tag() {
+        let ok = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "t", "type": "tag", "value": "$.session.tag"},
+            {"id": "b", "type": "button", "label": "Red", "action": {"name": "set_tag", "value": "red"}},
+            {"id": "list", "type": "virtual_list", "items": "$.sessions"}
+        ]}, "templates": [{"name": "s", "match": {"kind": "session"}, "layout": {
+            "id": "row", "type": "pressable", "action": "open_session",
+            "context_menu": [
+                {"label": "Rename…", "action": "begin_rename"},
+                {"label": "Stop", "action": "stop_session", "visible": "item.can_stop"},
+                {"separator": true},
+                {"tag": "item.tag", "action": "set_tag"}
+            ],
+            "children": [
+                {"id": "i", "type": "icon", "symbol": "subagent"},
+                {"id": "rt", "type": "tag", "value": "item.tag"}
+            ]}}]}"#;
+        let c = check(ok);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+
+        let bad = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "a", "type": "button", "label": "x", "action": "set_tag"},
+            {"id": "b", "type": "button", "label": "x", "action": {"name": "set_tag", "value": "pink"}},
+            {"id": "c", "type": "pressable", "action": "open_session", "context_menu": [
+                {"tag": "$.session.tag"},
+                {"label": "x", "tag": "$.session.tag", "action": "set_tag"}
+            ]},
+            {"id": "d", "type": "pressable", "action": "open_session", "context_menu": [
+                {"label": "x", "action": "teleport"}
+            ]}
+        ]}}"#;
+        let c = check(bad);
+        assert!(!c.ok());
+        let p = pointers(bad);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        for ptr in [
+            "/layout/children/0/action",
+            "/layout/children/1/action/value",
+            "/layout/children/2/context_menu/0",
+            "/layout/children/2/context_menu/1",
+        ] {
+            assert!(p.contains(&e(ptr)), "{ptr}: {p:?}");
+        }
+        // A path the data model does not have is a warning.
+        let typo = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "t", "type": "tag", "value": "$.session.tagz"}
+        ]}}"#;
+        assert!(
+            pointers(typo).contains(&(Severity::Warning, "/layout/children/0/value".to_owned()))
+        );
+        // An unknown action in a context menu makes a placeholder.
+        let unknown = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "d", "type": "pressable", "action": "open_session", "context_menu": [
+                {"label": "x", "action": "teleport"}
+            ]}
         ]}}"#;
         let c = check(unknown);
         assert!(c.ok());

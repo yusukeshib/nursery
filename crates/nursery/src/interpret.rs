@@ -17,11 +17,12 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::*;
+use nursery_core::tags::TagColor;
 use nursery_core::ui::path::{self, Scope};
 use nursery_core::ui::{
-    ActionSpec, Align, ButtonVariant, ContainerProps, Direction, Edge, Justify, MenuButtonProps,
-    Node, NodeKind, PressStyle, Resizable, SheetProps, Surface, Symbol, Template, TextStyle,
-    TextareaVariant, Tint, markdown, select_template,
+    ActionCall, ActionSpec, Align, ButtonVariant, ContainerProps, Direction, Edge, Justify,
+    MenuButtonProps, MenuEntry, Node, NodeKind, PressStyle, Resizable, SheetProps, Surface, Symbol,
+    Template, TextStyle, TextareaVariant, Tint, markdown, select_template,
 };
 use serde_json::Value;
 
@@ -72,17 +73,17 @@ pub struct Env {
 }
 
 impl Env {
-    fn scope(&self) -> Scope<'_> {
+    pub(crate) fn scope(&self) -> Scope<'_> {
         let s = Scope::new(&self.data).with_input(&self.input);
         match &self.item {
             Some(i) => s.with_item(i),
             None => s,
         }
     }
-    fn text(&self, template: &str) -> String {
+    pub(crate) fn text(&self, template: &str) -> String {
         path::interpolate(template, self.scope())
     }
-    fn condition(&self, cond: &Option<String>) -> bool {
+    pub(crate) fn condition(&self, cond: &Option<String>) -> bool {
         cond.as_ref()
             .is_some_and(|c| path::condition(c, self.scope()))
     }
@@ -156,11 +157,14 @@ const LAPTOP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 const FILTER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M7 12h10"/><path d="M10 18h4"/></svg>"#;
 const DOT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="5"/></svg>"#;
 const PENCIL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>"#;
+/// Lucide `workflow`: a parent node linked down to a child node.
+const SUBAGENT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="8" x="3" y="3" rx="2"/><path d="M7 11v4a2 2 0 0 0 2 2h4"/><rect width="8" height="8" x="13" y="13" rx="2"/></svg>"#;
 const STOP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>"#;
 
 fn symbol_icon(s: Symbol) -> Icon {
     match s {
         Symbol::Agent => Icon::new(IconName::Bot),
+        Symbol::Subagent => Icon::default().data(SUBAGENT_SVG),
         Symbol::Terminal => Icon::new(IconName::SquareTerminal),
         Symbol::Laptop => Icon::default().data(LAPTOP_SVG),
         Symbol::Globe => Icon::new(IconName::Globe),
@@ -841,37 +845,152 @@ fn menu_button(node: &Node, p: &MenuButtonProps, env: &Env, cx: &App) -> AnyElem
     };
     let entries = p.items.clone();
     let env = env.clone();
-    let menu = b.dropdown_menu_with_anchor(anchor, move |mut menu: PopupMenu, _, _| {
-        for e in &entries {
-            let elements: Vec<Option<Rc<Value>>> = match &e.for_each {
-                Some(f) => path::eval(f, env.scope())
-                    .as_array()
-                    .map(|a| a.iter().map(|v| Some(Rc::new(v.clone()))).collect())
-                    .unwrap_or_default(),
-                None => vec![env.item.clone()],
-            };
-            for item in elements {
-                let mut scoped = env.clone();
-                scoped.item = item.clone();
-                if e.separator {
-                    menu = menu.separator();
-                } else if let Some(h) = &e.header {
-                    menu = menu.label(scoped.text(h));
-                } else if let Some(l) = &e.label {
-                    let mut it =
-                        PopupMenuItem::new(scoped.text(l)).checked(scoped.condition(&e.checked));
-                    if let Some(a) = &e.action
-                        && let Some(h) = scoped.handler_for(a, item)
-                    {
-                        it = it.on_click(h);
-                    }
-                    menu = menu.item(it);
-                }
-            }
-        }
-        menu
+    let menu = b.dropdown_menu_with_anchor(anchor, move |menu: PopupMenu, _, _| {
+        fill_menu(menu, &entries, &env)
     });
     keep_mouse_down(div().flex_none().child(menu)).into_any_element()
+}
+
+/// Adds the menu entries of a `menu_button` or a `context_menu` to `menu`.
+fn fill_menu(mut menu: PopupMenu, entries: &[MenuEntry], env: &Env) -> PopupMenu {
+    // Separators only between shown items (entries can be hidden).
+    let mut pending_separator = false;
+    let mut any = false;
+    for e in entries {
+        let elements: Vec<Option<Rc<Value>>> = match &e.for_each {
+            Some(f) => path::eval(f, env.scope())
+                .as_array()
+                .map(|a| a.iter().map(|v| Some(Rc::new(v.clone()))).collect())
+                .unwrap_or_default(),
+            None => vec![env.item.clone()],
+        };
+        for item in elements {
+            let mut scoped = env.clone();
+            scoped.item = item.clone();
+            if e.visible.is_some() && !scoped.condition(&e.visible) {
+                continue;
+            }
+            if e.separator {
+                pending_separator = any;
+                continue;
+            }
+            if std::mem::take(&mut pending_separator) {
+                menu = menu.separator();
+            }
+            any = true;
+            if let Some(h) = &e.header {
+                menu = menu.label(scoped.text(h));
+            } else if let Some(tag) = &e.tag {
+                let set = path::eval(tag, scoped.scope())
+                    .as_str()
+                    .and_then(TagColor::parse);
+                let action = e.action.clone();
+                let scoped = scoped.clone();
+                menu = menu.item(PopupMenuItem::element(move |_, cx| {
+                    tag_dots_row(set, action.as_ref(), &scoped, item.clone(), cx)
+                }));
+            } else if let Some(l) = &e.label {
+                let mut it =
+                    PopupMenuItem::new(scoped.text(l)).checked(scoped.condition(&e.checked));
+                if let Some(a) = &e.action
+                    && let Some(h) = scoped.handler_for(a, item)
+                {
+                    it = it.on_click(h);
+                }
+                menu = menu.item(it);
+            }
+        }
+    }
+    menu
+}
+
+/// Finder's row of color dots in a context menu: one dot per color, the
+/// one `set` checked; clicking a dot runs `action` with that color as its
+/// `value` (the menu then closes).
+fn tag_dots_row(
+    set: Option<TagColor>,
+    action: Option<&ActionSpec>,
+    env: &Env,
+    item: Option<Rc<Value>>,
+    cx: &App,
+) -> AnyElement {
+    let pal = Palette::global(cx);
+    let dots = TagColor::ALL.into_iter().map(|c| {
+        let on = set == Some(c);
+        let color = pal.tag(c);
+        let mut dot = div()
+            .id(SharedString::from(format!("tag-{}", c.as_str())))
+            .size(px(16.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(color)
+            .cursor_pointer()
+            .hover(move |s| s.border_2().border_color(pal.label.opacity(0.35)))
+            .tooltip(move |window, cx| Tooltip::new(c.label()).build(window, cx));
+        if on {
+            dot = dot.child(
+                Icon::new(IconName::Check)
+                    .with_size(px(11.))
+                    .text_color(pal.on_accent),
+            );
+        }
+        if let Some(a) = action {
+            let a = with_value(a, c.as_str());
+            if let Some(h) = env.handler_for(&a, item.clone()) {
+                dot = dot.on_click(h);
+            }
+        }
+        // Observed, so in-process drivers and tests can find it by id.
+        dot.test_support().into_any_element()
+    });
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .py(px(2.))
+        .children(dots.collect::<Vec<_>>())
+        .into_any_element()
+}
+
+/// `a` with its `value` argument set to `value`.
+fn with_value(a: &ActionSpec, value: &str) -> ActionSpec {
+    let mut call = match a {
+        ActionSpec::Name(n) => ActionCall {
+            name: n.clone(),
+            input: None,
+            rpc: None,
+            host: None,
+            session: None,
+            cwd: None,
+            field: None,
+            value: None,
+        },
+        ActionSpec::Full(c) => (**c).clone(),
+    };
+    call.value = Some(value.to_owned());
+    ActionSpec::Full(Box::new(call))
+}
+
+/// A `tag` node: a small dot in the tag's color (none without a tag).
+fn tag_dots(v: &Value, env: &Env, cx: &App) -> AnyElement {
+    let pal = Palette::global(cx);
+    let Some(c) = v.as_str().and_then(TagColor::parse) else {
+        return div().into_any_element();
+    };
+    let size = (8. * env.scale).round().max(6.);
+    let mut d = div()
+        .flex_none()
+        .size(px(size))
+        .rounded_full()
+        .bg(pal.tag(c));
+    // On a selected row a white hairline sets the dot off the accent color.
+    if env.on_accent {
+        d = d.border_1().border_color(pal.on_accent);
+    }
+    d.into_any_element()
 }
 
 fn sheet(node: &Node, p: &SheetProps, env: &Env, cx: &App) -> AnyElement {
@@ -974,6 +1093,18 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             }
             if let Some(handler) = env.on_action(&p.action) {
                 d = d.on_click(handler);
+            }
+            // A right click opens the row's context menu (see `menu.rs`).
+            if let (Some(entries), Some(view)) = (&p.context_menu, env.view.clone()) {
+                let entries = entries.clone();
+                let item = env.item.clone();
+                d = d.on_mouse_down(MouseButton::Right, move |e, _, cx| {
+                    cx.stop_propagation();
+                    let (entries, item) = (entries.clone(), item.clone());
+                    let _ = view.update(cx, |v, cx| {
+                        v.open_context_menu(e.position, entries, item, cx)
+                    });
+                });
             }
             // Observed, so in-process drivers and tests can find it by id.
             keep_mouse_down(d)
@@ -1124,6 +1255,7 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             }
         }
         NodeKind::MenuButton(p) => menu_button(node, p, env, cx),
+        NodeKind::Tag(p) => tag_dots(path::eval(&p.value, env.scope()), env, cx),
         NodeKind::VirtualList(p) => {
             let Some((state, items)) = env.lists.get(&node.id).cloned() else {
                 return unsupported("virtual_list", "no list state", cx);

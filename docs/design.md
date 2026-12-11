@@ -51,17 +51,31 @@ Decide details from these.
 
 - **Sidebar**: 260 pt wide by default; dragging its right edge resizes it
   (200 to 480 pt), and the width is remembered across restarts. One
-  collapsible section per host (This Mac, then tailnet hosts). A row is one line: the kind icon and the session title (babysit
-  `title`, e.g. a pi-babysit description or the first prompt), else its id.
-  Finished sessions are dimmed. A `+` appears when the pointer is over a
+  collapsible section per host (This Mac, then tailnet hosts). Within a
+  host, agents nursery started come first, then subagents, then
+  processes, each group newest first (no group headers). A row is one
+  line: the kind icon (a robot for an agent, two linked nodes for a
+  subagent, a terminal for a process), the session title (babysit
+  `title`, e.g. a pi-babysit description or the first prompt), else its
+  id, and right after it the session's color tag as a small dot, as
+  Finder shows tags after a file name (a long title is cut before the
+  dot). Finished sessions are dimmed. A `+` appears when the pointer is over a
   host header and opens the New Session sheet for that host. When the
   pointer is over a session row, a pencil opens the Rename sheet and, for a
   running session, a stop icon appears; stopping a session nursery did not
-  start needs a second click on the row's Confirm Stop. At the bottom, a Filter
+  start needs a second click on the row's Confirm Stop. A right click (or
+  Control-click) on a row opens its context menu: Rename…, Stop (when the
+  session can be stopped; Confirm Stop while one waits for confirmation,
+  with the same rule), a separator and Finder's row of color dots (Red,
+  Orange, Yellow, Green, Blue, Purple, Gray). A session has at most one
+  color: clicking a dot sets it, clicking the checked dot clears it.
+  nursery keeps the colors in `state.json`; the filter also matches color
+  names (`red`). At the bottom, a Filter
   field and a menu that opens upward (kinds, Running Only, hosts, Reset).
-- **Header**: the session title and one line of secondary text (host ·
-  kind · status; the id first when the session has a title). A pencil
-  appears when the pointer is over the title and opens the Rename sheet.
+- **Header**: the session title with its color dot and one line of
+  secondary text (host · kind · status; the id first when the session has
+  a title). A pencil appears when the pointer is over the title and opens
+  the Rename sheet.
 - **Transcript**: SF Mono. The user's messages are on an accent-tinted band.
   Thinking is dim italic. A tool call is a one-line header (tool name,
   summary, status) that expands to its arguments and result on a click; it
@@ -79,6 +93,12 @@ Decide details from these.
   forward, ⌃H delete back, ⌃K / ⌃U cut to the end / start of the line, ⌃W
   cut the word before the cursor, ⌃Y paste the text cut last. Every text
   field of the window has these keys.
+- **Status line**: below the composer, in tertiary text, pi's footer
+  numbers as pi's terminal interface shows them: input, output, cache
+  read and cache write tokens, the cache hit rate of the latest message,
+  the cost, context usage / window (left), and the model with its
+  thinking level (right). A read-only subagent shows it under its note
+  only when its output holds pi's stats; otherwise it is hidden.
 
 ## Focus, selection and drops
 
@@ -113,6 +133,7 @@ Decide details from these.
 | Tool that runs commands (bash, babysit_run) | Green |
 | Tool that reads or changes files (read, edit, write, grep) | Blue |
 | Tool that works with sessions or agents | Purple |
+| A session's color tag (the user's choice) | That system color (red, orange, yellow, green, blue, purple, gray) |
 | Edit diff | Removed lines red, added lines green |
 | Everything else | Label colors (primary, secondary, tertiary) |
 

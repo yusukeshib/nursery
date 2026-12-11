@@ -349,6 +349,9 @@ pub mod command {
     pub fn get_messages() -> Value {
         json!({"type": "get_messages"})
     }
+    pub fn get_session_stats() -> Value {
+        json!({"type": "get_session_stats"})
+    }
     pub fn extension_ui_cancel(request_id: &str) -> Value {
         json!({"type": "extension_ui_response", "id": request_id, "cancelled": true})
     }
