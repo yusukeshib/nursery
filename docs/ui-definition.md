@@ -47,8 +47,8 @@ refused.
 ```
 
 - **Nodes**: containers (`row`, `column`, `scroll`, `pressable`,
-  `collapsible`, `sheet`), content (`text`, `markdown`, `icon`, `tag`,
-  `raw_json`, `images`, `virtual_list`) and controls (`textarea`, `select`, `button`,
+  `collapsible`, `sheet`), content (`text`, `spans`, `markdown`, `icon`,
+  `tag`, `raw_json`, `images`, `virtual_list`) and controls (`textarea`, `select`, `button`,
   `menu_button`). Every node needs a stable `id`; any node can have
   `visible: "<condition>"`.
 - **Resizable containers**: a `row` or `column` with a fixed `width` can
@@ -78,6 +78,25 @@ refused.
 - **Selectable text**: `text`, `markdown` and `raw_json` can be selected
   and copied (⌘C), except inside a `pressable`. A collapsible's header
   toggles on a click, not on a drag that selects its text.
+- **Collapsed previews**: a `collapsible` with `"preview": N` shows its
+  first N children after the header while it is closed, instead of the
+  others (the body, shown while open). The default tool template uses it
+  for pi-style previews (`item.preview_text`, `item.preview_hint_above`,
+  `item.preview_hint_below`) and for an edit's diff, which shows in both
+  states.
+- **Runs and links**: a `spans` node (`{"type": "spans", "value":
+  "$.current.footer.spans", "style": "numeric"}`) draws one line from a
+  list of runs `{text, url, tint, quiet}`: a run with a `url` is a link
+  in the accent color that opens on a click (with the system, which
+  hands `babysit://` links to the app registered for them), `tint` colors
+  a run and `quiet` makes it tertiary. It keeps a line's height without
+  runs. `$.current.footer` is the status line (pi's stats, then the
+  extensions' statuses and one-line below-editor widgets, with OSC 8
+  hyperlinks as links and other escape sequences dropped).
+- **Stop confirmation**: the first `stop_session` of a session nursery
+  does not control sets `$.deck.confirm_stop` (`host`, `host_label`, `id`,
+  `label`, `kind`); a second one kills it, and `cancel_stop` (or any other
+  action) drops it. The default definition asks in a sheet.
 - **Color tags**: a `tag` node (`{"type": "tag", "value": "item.tag"}`)
   draws a session's color tag as a small dot in its system color, and
   nothing without one. A `pressable` can have a `context_menu` (a right
@@ -89,6 +108,10 @@ refused.
   clears it when it is the current one. `ui check` reports a `tag` entry
   without an action, `set_tag` without a `value` outside such an entry,
   and unknown colors.
+- **Double clicks**: a `pressable` can have a `double_action`: its first
+  click runs `action` as usual, the double click runs only
+  `double_action` (the default definition opens a session on a click and
+  renames it on a double click). `ui check` checks it like `action`.
 - **Images**: clicking an image of an `images` node opens it in the
   window's preview sheet (Esc, a click outside or its close button closes
   it).
@@ -109,12 +132,12 @@ refused.
 - **Templates** render `virtual_list` items: the first whose `match` fits
   (`kind`, optional `type` and `when`) wins. `type` is the record type of a
   `raw` item, the role of a `message` and the tool name of a `tool` (e.g.
-  `{"kind": "tool", "type": "babysit_run"}` before the generic tool
+  `{"kind": "tool", "type": "my_tool"}` before the generic tool
   template). Items without a template show as
   a collapsed raw-JSON row, so new pi record types stay visible.
 - **Actions** (a name, or an object with `name` and arguments):
   `send_prompt`, `abort`, `send_rpc`, `open_session`, `new_session`,
-  `stop_session`, `rename_session`, `set_filter`, `toggle_filter`,
+  `stop_session`, `cancel_stop`, `rename_session`, `set_filter`, `toggle_filter`,
   `reset_filter`, `toggle_host`, `set_tag`, `set_view`, and the window-only
   `begin_new_session` / `cancel_new_session` (the New Session sheet) and
   `begin_rename` / `cancel_rename` (the Rename sheet) and `apply_update`

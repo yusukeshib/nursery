@@ -50,6 +50,9 @@ pub enum TextStyle {
     Caption,
     /// Least important text (times, counts): 11 pt, tertiary label.
     Tertiary,
+    /// Small figures that change while shown (a status line): 11 pt,
+    /// secondary label, monospaced digits so the text does not jitter.
+    Numeric,
     /// Monospaced text (transcripts, commands): 12 pt, primary label.
     Code,
     /// Monospaced, secondary label.
@@ -118,9 +121,9 @@ pub enum Edge {
 pub enum Symbol {
     /// A pi agent session nursery started (deck).
     Agent,
-    /// A pi agent another agent started and drives (a pi_rpc session,
-    /// e.g. a pi-babysit subagent): two linked nodes, a parent and its
-    /// child.
+    /// A pi agent nursery did not start (a pi_rpc session, e.g. a
+    /// subagent another program drives): two linked nodes, a parent and
+    /// its child.
     Subagent,
     /// A process (terminal) session.
     Terminal,
@@ -185,10 +188,6 @@ pub struct ContainerProps {
     /// Monospaced text inside (transcripts).
     #[serde(default)]
     pub mono: bool,
-    /// Buttons with `hover_only` inside appear while the pointer is over
-    /// this container. Pressables always behave so.
-    #[serde(default)]
-    pub hover_group: bool,
     /// `row` and `column` with a fixed `width` only: the user can resize the
     /// container by dragging its right edge (like a Mac sidebar). The width
     /// stays within `min` and `max`, and the app remembers it by node `id`
@@ -244,6 +243,11 @@ pub enum PressStyle {
 #[serde(deny_unknown_fields)]
 pub struct PressableProps {
     pub action: ActionSpec,
+    /// Run on a double click, after `action` ran for its first click
+    /// (e.g. open a session, then rename it). The double click runs
+    /// nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub double_action: Option<ActionSpec>,
     /// Look (default `row`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<PressStyle>,
@@ -284,6 +288,23 @@ pub struct TagProps {
     /// Path to a color name (`red`, `orange`, `yellow`, `green`, `blue`,
     /// `purple`, `gray`) or null, e.g. `item.tag` or `$.session.tag`.
     pub value: String,
+}
+
+/// One line of text made of runs: a list of `{text, url, tint, quiet}`
+/// (e.g. `$.current.footer.spans`). A run with a `url` is a link: a click
+/// opens it (`babysit://` URLs in nursery, others with the system). `tint`
+/// colors a run, `quiet` makes it tertiary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpansProps {
+    /// Path to the list of runs.
+    pub value: String,
+    /// Text role of the runs (default `caption`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<TextStyle>,
+    /// Fill the remaining width.
+    #[serde(default)]
+    pub grow: bool,
 }
 
 /// A drop-down choice. Its selected value is `$.input.<id>` (`""` while
@@ -364,6 +385,10 @@ pub struct CollapsibleProps {
     /// it. Default: closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<String>,
+    /// The first this many children after the header are a preview: shown
+    /// while closed, instead of the other (body) children. Default: 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<u32>,
     /// Space between the header and the body children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<Px>,
@@ -478,8 +503,7 @@ pub struct ButtonProps {
     /// Condition (`path` or `!path`); the button is disabled while it holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<String>,
-    /// Shown only while the pointer is over the enclosing pressable or
-    /// `hover_group` container.
+    /// Shown only while the pointer is over the enclosing pressable.
     #[serde(default)]
     pub hover_only: bool,
 }
@@ -581,6 +605,7 @@ pub const ACTIONS: &[&str] = &[
     "begin_new_session",
     "cancel_new_session",
     "stop_session",
+    "cancel_stop",
     "begin_rename",
     "cancel_rename",
     "rename_session",
@@ -610,9 +635,10 @@ pub enum ActionSpec {
 #[serde(deny_unknown_fields)]
 pub struct ActionCall {
     /// One of: send_prompt, abort, open_session, new_session,
-    /// begin_new_session, cancel_new_session, stop_session, begin_rename,
-    /// cancel_rename, rename_session, send_rpc, set_filter, toggle_filter,
-    /// reset_filter, toggle_host, set_tag, set_view, apply_update.
+    /// begin_new_session, cancel_new_session, stop_session, cancel_stop,
+    /// begin_rename, cancel_rename, rename_session, send_rpc, set_filter,
+    /// toggle_filter, reset_filter, toggle_host, set_tag, set_view,
+    /// apply_update.
     pub name: String,
     /// `send_prompt`: id of the textarea whose text is sent (and cleared).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -690,7 +716,7 @@ pub struct TemplateMatch {
     /// notice (transcript items), session (`$.sessions` rows), or `*`.
     pub kind: String,
     /// For `raw` items: the record `type`. For `message` items: the role.
-    /// For `tool` items: the tool name (e.g. `babysit_run`).
+    /// For `tool` items: the tool name (e.g. `bash`).
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub record_type: Option<String>,
     /// Extra condition (`path` or `!path`, usually on `item`).

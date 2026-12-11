@@ -181,7 +181,7 @@ pub struct DeckView {
     rename_target: Option<SessionRef>,
     /// A verified update of the app bundle, offered in `$.deck.update`.
     update: Option<UpdateOffer>,
-    /// The pressable or `hover_group` container under the pointer.
+    /// The pressable under the pointer.
     hovered: Option<SharedString>,
     /// Widths the user gave `resizable` containers, by node id (clamped to
     /// each node's limits when rendered).
@@ -935,6 +935,7 @@ impl DeckView {
                 host: s.host,
                 id: s.id,
             },
+            Ok(UiAction::CancelStop) => Action::CancelStop,
             Ok(UiAction::SetFilter { field, value }) => Action::SetFilter { field, value },
             Ok(UiAction::ToggleFilter { field, value }) => Action::ToggleFilter { field, value },
             Ok(UiAction::ResetFilter) => {
@@ -1159,6 +1160,10 @@ impl DeckView {
         } else if self.new_session_host.take().is_some() | self.rename_target.take().is_some() {
             self.sheet_closed(window, cx);
             cx.notify();
+        } else if let Some(dismiss) = sheet_dismiss(&self.definition.layout, Scope::new(&self.data))
+        {
+            // A sheet the data shows: its `dismiss` action closes it.
+            self.run_action(&dismiss, None, None, window, cx);
         } else {
             cx.propagate();
         }
@@ -1272,6 +1277,17 @@ impl DeckView {
     fn keep_composer_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pending = std::mem::take(&mut self.focus_pending);
         if self.preview.is_some() || self.context_menu.is_some() {
+            if !self.focus_handle.is_focused(window) {
+                window.focus(&self.focus_handle, cx);
+            }
+            return;
+        }
+        // A sheet without a text field (e.g. one the engine's data shows,
+        // such as the Stop confirmation) takes the keys from the composer.
+        let scope = Scope::new(&self.data);
+        if sheet_shown(&self.definition.layout, scope)
+            && sheet_textarea(&self.definition.layout, scope).is_none()
+        {
             if !self.focus_handle.is_focused(window) {
                 window.focus(&self.focus_handle, cx);
             }
@@ -1956,6 +1972,17 @@ fn shown_textareas(node: &Node, scope: Scope<'_>, out: &mut Vec<(String, Textare
     for c in &node.children {
         shown_textareas(c, scope, out);
     }
+}
+
+/// The `dismiss` action of the first `sheet` node shown in `scope`.
+fn sheet_dismiss(node: &Node, scope: Scope<'_>) -> Option<ActionSpec> {
+    if !node_shown(node, scope) {
+        return None;
+    }
+    if let NodeKind::Sheet(p) = &node.kind {
+        return p.dismiss.clone();
+    }
+    node.children.iter().find_map(|c| sheet_dismiss(c, scope))
 }
 
 /// The first textarea of the first `sheet` node shown in `scope`.

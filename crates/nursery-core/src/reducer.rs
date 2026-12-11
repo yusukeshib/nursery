@@ -13,6 +13,7 @@
 //! `toolCallId`. The assistant message keeps its tool-call blocks too.
 
 pub mod data;
+pub mod preview;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1010,15 +1011,13 @@ impl ToolItem {
     }
 }
 
-/// What a tool does, for coloring its name: `shell` (runs commands),
-/// `file` (reads or changes files), `agent` (sessions and subagents) or
-/// `other`.
+/// What one of pi's built-in tools does, for coloring its name: `shell`
+/// (`bash`), `file` (`read`, `edit`, `write`, `grep`, `find`, `ls`), and
+/// `other` for every other tool (e.g. ones extensions add).
 pub fn tool_kind(name: &str) -> &'static str {
-    let n = name.to_ascii_lowercase();
-    match n.as_str() {
-        "bash" | "shell" | "babysit_run" => "shell",
-        "read" | "edit" | "write" | "grep" | "find" | "ls" | "glob" => "file",
-        _ if n.starts_with("babysit_") || n.contains("agent") || n == "task" => "agent",
+    match name {
+        "bash" => "shell",
+        "read" | "edit" | "write" | "grep" | "find" | "ls" => "file",
         _ => "other",
     }
 }

@@ -10,11 +10,14 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::preview::tool_preview;
 use super::{
     Block, ExtensionState, Item, ItemBody, NoticeLevel, Queue, ToolItem, ToolPhase, Transcript,
     cap_lines, edit_diff, format_duration, one_line, result_content_text, tool_kind, tool_summary,
 };
+use crate::ansi;
 use crate::ui::DataUses;
+use crate::ui::Tint;
 use crate::ui::data::const_str;
 
 /// `null`, for fields that borrow a value that may be absent.
@@ -156,15 +159,31 @@ pub struct ToolItemData<'a> {
     duration_ms: Option<u64>,
     /// `85 ms`, `1.2 s`.
     duration: Option<String>,
-    /// shell, file, agent or other, with one flag per kind.
+    /// shell (pi's `bash`), file (pi's `read`, `edit`, `write`, `grep`,
+    /// `find`, `ls`) or other (any other tool), with one flag per kind.
     tool_kind: &'static str,
     kind_shell: bool,
     kind_file: bool,
-    kind_agent: bool,
     kind_other: bool,
     has_diff: bool,
     /// edit: the changes as `- old` / `+ new` lines.
     diff_text: String,
+    /// What the block shows while collapsed, per tool as pi's terminal
+    /// interface does (bash: the last 5 output lines, write: the first 10
+    /// content lines, grep / find / ls: the first 15 / 20 / 20 result
+    /// lines, read and edit: none, others: the first 10; see
+    /// `reducer::preview`). Empty: none.
+    preview_text: String,
+    /// `... (N more lines)`, or `... (N earlier lines)` when
+    /// `preview_tail`; empty when nothing was left out.
+    preview_hint: String,
+    /// `preview_text` is the end of the output: the hint goes above it.
+    preview_tail: bool,
+    /// `preview_hint` when it goes above / below the lines, else empty.
+    preview_hint_above: String,
+    preview_hint_below: String,
+    /// There is a preview (`preview_text` or `preview_hint`).
+    has_preview: bool,
     /// The result has image blocks (show them with an `images` node on
     /// `item.result.content`).
     has_images: bool,
@@ -280,6 +299,28 @@ pub struct WidgetData<'a> {
     placement: &'static str,
 }
 
+/// `$.current.footer`: the status line under the composer (see
+/// [`Transcript::footer_data`]).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FooterData {
+    /// The line's runs in order (show them with a `spans` node).
+    spans: Vec<SpanData>,
+    /// The line as plain text (empty: nothing to show).
+    text: String,
+}
+
+/// A run of a `spans` node's text.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct SpanData {
+    pub text: String,
+    /// A link: clicking the text opens it.
+    pub url: Option<String>,
+    /// A system color that means something (e.g. orange for a warning).
+    pub tint: Option<Tint>,
+    /// Less important (a separator): tertiary label.
+    pub quiet: bool,
+}
+
 /// Pending steering and follow-up messages (`queue_update`).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct QueueData<'a> {
@@ -301,6 +342,7 @@ struct TranscriptData<'a> {
     state: &'a Value,
     stats: crate::stats::StatsData,
     extension: ExtensionData<'a>,
+    footer: FooterData,
     queue: QueueData<'a>,
 }
 
@@ -328,6 +370,7 @@ impl Transcript {
             state: self.state_value(),
             stats: self.stats_data(),
             extension: self.extension_data(),
+            footer: self.footer_data(),
             queue: self.queue_data(),
         };
         serde_json::to_value(data).expect("the transcript serializes")
@@ -341,18 +384,19 @@ impl Transcript {
     /// `$.current.extension`.
     pub fn extension_data(&self) -> ExtensionData<'_> {
         let ext: &ExtensionState = &self.extension;
+        // One-line below-editor widgets are on the footer line instead.
         let widget_text = |below: bool| {
             ext.widgets
                 .values()
-                .filter(|w| w.below == below)
-                .flat_map(|w| w.lines.iter().map(String::as_str))
+                .filter(|w| w.below == below && !(below && w.lines.len() == 1))
+                .flat_map(|w| w.lines.iter().map(|l| ansi::strip(l)))
                 .collect::<Vec<_>>()
                 .join("\n")
         };
         let status_text = ext
             .statuses
             .values()
-            .map(String::as_str)
+            .map(|s| ansi::strip(s))
             .collect::<Vec<_>>()
             .join(" · ");
         let above = widget_text(false);
@@ -382,6 +426,76 @@ impl Transcript {
             widgets_below_text: below,
             title: ext.title.as_deref(),
             toast: ext.toast.as_deref(),
+        }
+    }
+
+    /// `$.current.footer`: the status line under the composer, as pi's
+    /// footer orders it: pi's stats (the context usage tinted orange over
+    /// 70 % and red over 90 %, as pi does), then the extensions' statuses
+    /// sorted by key and joined with a space (pi's order), then the
+    /// below-editor widgets of one line. The groups are separated by a
+    /// quiet ` · `. Escape sequences in extension texts are dropped;
+    /// OSC 8 hyperlinks keep their URL.
+    pub fn footer_data(&self) -> FooterData {
+        let stats = self.stats_data();
+        let mut spans: Vec<SpanData> = Vec::new();
+        let plain = |text: String| SpanData {
+            text,
+            url: None,
+            tint: None,
+            quiet: false,
+        };
+        if stats.available {
+            if !stats.usage_text.is_empty() {
+                spans.push(plain(format!("{} ", stats.usage_text)));
+            }
+            spans.push(SpanData {
+                tint: if stats.context_error {
+                    Some(Tint::Red)
+                } else if stats.context_warning {
+                    Some(Tint::Orange)
+                } else {
+                    None
+                },
+                ..plain(stats.context_text.clone())
+            });
+        }
+        let ext = &self.extension;
+        let groups = [
+            ext.statuses.values().collect::<Vec<_>>(),
+            ext.widgets
+                .values()
+                .filter(|w| w.below && w.lines.len() == 1)
+                .map(|w| &w.lines[0])
+                .collect(),
+        ];
+        for group in groups {
+            let mut first = true;
+            for text in group {
+                // pi's sanitizeStatusText: one line.
+                let text = text.replace(['\r', '\n', '\t'], " ");
+                let runs = ansi::runs(&text);
+                if runs.iter().all(|r| r.text.trim().is_empty()) {
+                    continue;
+                }
+                if first && !spans.is_empty() {
+                    spans.push(SpanData {
+                        quiet: true,
+                        ..plain(" · ".into())
+                    });
+                } else if !first {
+                    spans.push(plain(" ".into()));
+                }
+                first = false;
+                spans.extend(runs.into_iter().map(|r| SpanData {
+                    url: r.url,
+                    ..plain(r.text)
+                }));
+            }
+        }
+        FooterData {
+            text: spans.iter().map(|s| s.text.as_str()).collect(),
+            spans,
         }
     }
 
@@ -582,6 +696,7 @@ impl ToolItem {
         };
         let tool_kind = tool_kind(&self.tool_name);
         let diff = edit_diff(&self.args);
+        let preview = tool_preview(&self.tool_name, &self.args, &result_text, self.is_error);
         ToolItemData {
             key,
             kind: ToolKind,
@@ -606,10 +721,23 @@ impl ToolItem {
             tool_kind,
             kind_shell: tool_kind == "shell",
             kind_file: tool_kind == "file",
-            kind_agent: tool_kind == "agent",
             kind_other: tool_kind == "other",
             has_diff: !diff.is_empty(),
             diff_text: cap_lines(&diff, 200, 20_000),
+            has_preview: !preview.text.is_empty() || !preview.hint.is_empty(),
+            preview_text: preview.text,
+            preview_hint_above: if preview.tail {
+                preview.hint.clone()
+            } else {
+                String::new()
+            },
+            preview_hint_below: if preview.tail {
+                String::new()
+            } else {
+                preview.hint.clone()
+            },
+            preview_hint: preview.hint,
+            preview_tail: preview.tail,
             has_images,
         }
     }

@@ -73,11 +73,14 @@ pub enum Action {
     /// Kill a session. A session that is not a deck session needs a second,
     /// confirming call with no other action in between, at least
     /// [`super::CONFIRM_DELAY`] after the first (an earlier one is the second
-    /// click of a double-click and is ignored).
+    /// click of a double-click and is ignored). The first call sets
+    /// `$.deck.confirm_stop` (the default definition's confirmation sheet).
     StopSession {
         host: String,
         id: String,
     },
+    /// Drop a Stop waiting for its confirmation (`$.deck.confirm_stop`).
+    CancelStop,
     /// Send a prompt to the open (deck) session; steers while it streams.
     /// The reply comes once it is written to the session (or failed).
     SendPrompt {
@@ -261,6 +264,7 @@ mod tests {
                 },
             ),
             (json!({"name": "reset_filter"}), Action::ResetFilter),
+            (json!({"name": "cancel_stop"}), Action::CancelStop),
             (
                 json!({"name": "toggle_host", "host": "ts://h"}),
                 Action::ToggleHost {

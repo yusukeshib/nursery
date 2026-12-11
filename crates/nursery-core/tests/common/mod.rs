@@ -271,6 +271,7 @@ pub fn engine_states_with(uses: DataUses) -> Vec<Value> {
             rpc: json!({"type": "get_state"}),
         },
     );
+    states.push(wait(&h, "the notice", |d| d["deck"]["notice"].is_object()));
     act(
         &h,
         Action::StopSession {
@@ -279,8 +280,8 @@ pub fn engine_states_with(uses: DataUses) -> Vec<Value> {
         },
     )
     .unwrap();
-    states.push(wait(&h, "the Stop and the notice", |d| {
-        d["deck"]["confirm_stop"].is_object() && d["deck"]["notice"].is_object()
+    states.push(wait(&h, "the Stop", |d| {
+        d["deck"]["confirm_stop"].is_object()
     }));
 
     // A process: Log, then Screen.

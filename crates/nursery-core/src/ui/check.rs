@@ -36,6 +36,7 @@ const ACTION_ARGS: &[(&str, &[&str])] = &[
     ("send_rpc", &["rpc"]),
     ("open_session", &["host", "session"]),
     ("stop_session", &["host", "session"]),
+    ("cancel_stop", &[]),
     ("new_session", &["host", "cwd"]),
     ("begin_new_session", &["host"]),
     ("cancel_new_session", &[]),
@@ -800,6 +801,11 @@ impl Checker {
                 self.path(&format!("{p}/value"), &t.value, ctx, false);
                 NodeKind::Tag(t)
             }
+            "spans" => {
+                let t: SpansProps = self.props(p, &ty, &props)?;
+                self.path(&format!("{p}/value"), &t.value, ctx, false);
+                NodeKind::Spans(t)
+            }
             "menu_button" => {
                 let t: MenuButtonProps = self.props(p, &ty, &props)?;
                 if let Some(a) = &t.active {
@@ -931,6 +937,15 @@ impl Checker {
                     NodeKind::Unsupported {
                         type_name: ty.clone(),
                         reason: "unknown action in a context menu entry".into(),
+                    }
+                } else if let Some(a) = t
+                    .double_action
+                    .as_ref()
+                    .filter(|a| !self.action(&format!("{p}/double_action"), a, ctx))
+                {
+                    NodeKind::Unsupported {
+                        type_name: ty.clone(),
+                        reason: format!("unknown action `{}`", a.name()),
                     }
                 } else if self.action(&format!("{p}/action"), &t.action, ctx) {
                     NodeKind::Pressable(t)
@@ -1256,7 +1271,10 @@ fn check_inputs(c: &mut Checker, n: &Node, inputs: &Inputs) {
     match &n.kind {
         NodeKind::Button(b) => check_action_inputs(c, &format!("{ptr}/action"), &b.action, inputs),
         NodeKind::Pressable(b) => {
-            check_action_inputs(c, &format!("{ptr}/action"), &b.action, inputs)
+            check_action_inputs(c, &format!("{ptr}/action"), &b.action, inputs);
+            if let Some(a) = &b.double_action {
+                check_action_inputs(c, &format!("{ptr}/double_action"), a, inputs);
+            }
         }
         NodeKind::Textarea(t) => {
             if let Some(a) = &t.submit {

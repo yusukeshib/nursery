@@ -20,8 +20,9 @@ Decide details from these.
   stays quiet.
 - **Places have roles.** The sidebar is where to look, the content pane is
   what you look at, and the toolbar, menus and sheets are where you act.
-  An action on one sidebar item (New Session on a host, Stop on a session)
-  sits on that item and appears on hover.
+  An action on one sidebar item sits on that item: New Session appears on
+  a host when the pointer is over it; a session's actions (Rename…, Stop,
+  color tags) are in its context menu.
 - **Progressive disclosure.** Frequent things are always visible. Details and
   rare actions appear on demand: on hover, in a menu, in a sheet, or when a
   block is expanded.
@@ -56,21 +57,22 @@ Decide details from these.
   processes, each group newest first (no group headers). A row is one
   line: the kind icon (a robot for an agent, two linked nodes for a
   subagent, a terminal for a process), the session title (babysit
-  `title`, e.g. a pi-babysit description or the first prompt), else its
+  `title`, e.g. a description its starter gave or the first prompt), else its
   id, and right after it the session's color tag as a small dot, as
   Finder shows tags after a file name (a long title is cut before the
   dot). Finished sessions are dimmed. A `+` appears when the pointer is over a
-  host header and opens the New Session sheet for that host. When the
-  pointer is over a session row, a pencil opens the Rename sheet and, for a
-  running session, a stop icon appears; stopping a session nursery did not
-  start needs a second click on the row's Confirm Stop. A right click (or
-  Control-click) on a row opens its context menu: Rename…, Stop (when the
-  session can be stopped; Confirm Stop while one waits for confirmation,
-  with the same rule), a separator and Finder's row of color dots (Red,
+  host header and opens the New Session sheet for that host. A session
+  row has no buttons: a click opens the session, a double click opens it
+  and then the Rename sheet (as Finder renames an item), and a right click (or Control-click) on it opens its
+  context menu: Rename… (the Rename sheet), Stop (while the session runs),
+  a separator and Finder's row of color dots (Red,
   Orange, Yellow, Green, Blue, Purple, Gray). A session has at most one
   color: clicking a dot sets it, clicking the checked dot clears it.
   nursery keeps the colors in `state.json`; the filter also matches color
-  names (`red`). When a verified update of the app is ready, a quiet
+  names (`red`). Stop kills a session nursery started at once; for any
+  other session (one nursery only reads) it first asks in a sheet, as a
+  Mac app confirms a destructive action: “Stop “title”?” with Cancel
+  (Esc) and a destructive Stop button. When a verified update of the app is ready, a quiet
   notice sits above the Filter field: "Update available (0.1.N)" in
   secondary text and a bordered Restart to Update button. It stays until
   clicked (nursery never restarts on its own); a failed install shows why
@@ -78,12 +80,19 @@ Decide details from these.
   field and a menu that opens upward (kinds, Running Only, hosts, Reset).
 - **Header**: the session title with its color dot and one line of
   secondary text (host · kind · status; the id first when the session has
-  a title). A pencil appears when the pointer is over the title and opens
-  the Rename sheet.
+  a title). Renaming is in the session row's context menu.
 - **Transcript**: SF Mono. The user's messages are on an accent-tinted band.
   Thinking is dim italic. A tool call is a one-line header (tool name,
-  summary, status) that expands to its arguments and result on a click; it
-  stays collapsed while it runs, so the transcript does not jump. Images in a
+  summary, status) that expands to its arguments and result on a click.
+  Collapsed, a block shows what pi's terminal interface shows for pi's
+  built-in tools: an `edit` its diff (always), a `write` the first 10
+  lines of the content, a `bash` the last 5 lines of its output (also
+  while it runs), a `grep` the first 15 and a `find` or `ls` the first 20
+  lines of the result, a `read` only the header; any other tool shows the
+  first 10 lines of its result. Lines left out are named in quiet text,
+  `... (N more lines)` below or, for `bash`, `... (N earlier lines)`
+  above. So a running tool grows by a few lines at most, and the
+  transcript does not jump. Images in a
   result (e.g. `read` of a screenshot) show below the header even while it
   is collapsed, as in pi's TUI. Clicking an image opens a preview sheet
   with the image as large as fits the window (its aspect kept); Esc, a
@@ -97,12 +106,20 @@ Decide details from these.
   forward, ⌃H delete back, ⌃K / ⌃U cut to the end / start of the line, ⌃W
   cut the word before the cursor, ⌃Y paste the text cut last. Every text
   field of the window has these keys.
-- **Status line**: below the composer, in tertiary text, pi's footer
-  numbers as pi's terminal interface shows them: input, output, cache
-  read and cache write tokens, the cache hit rate of the latest message,
-  the cost, context usage / window (left), and the model with its
-  thinking level (right). A read-only subagent shows it under its note
-  only when its output holds pi's stats; otherwise it is hidden.
+- **Status line**: one line below the composer, in secondary small text
+  (11 pt) with monospaced digits so it does not jitter, as pi's terminal
+  interface's footer: input, output, cache read and cache write tokens,
+  the cache hit rate of the latest message, the cost, context usage /
+  window (orange over 70 %, red over 90 %, pi's thresholds), then the
+  extensions' statuses (sorted by key, as pi orders them) and one-line
+  widgets below the editor, after a quiet `·` (left); the model with its
+  thinking level (right). The line keeps its place and height while the
+  composer shows, even before pi reports anything, so updates never move
+  the composer. Escape sequences in extension texts are not shown; OSC 8
+  hyperlinks are links (accent color) that open on a click (with the
+  system, which hands `babysit://` links to the app registered for
+  them). A read-only session shows the line under its note while there
+  is something to show.
 
 ## Focus, selection and drops
 
@@ -132,11 +149,10 @@ Decide details from these.
 | Meaning | Color |
 |---|---|
 | Selection, running, links, the user's messages | Accent |
-| Error, failed tool, session that ended with an error | Red |
-| Needs attention (pending dialog), warning, interrupted | Orange |
-| Tool that runs commands (bash, babysit_run) | Green |
-| Tool that reads or changes files (read, edit, write, grep) | Blue |
-| Tool that works with sessions or agents | Purple |
+| Error, failed tool, session that ended with an error, context over 90 % | Red |
+| Needs attention (pending dialog), warning, interrupted, context over 70 % | Orange |
+| pi's tool that runs commands (bash) | Green |
+| pi's tools that read or change files (read, edit, write, grep, find, ls) | Blue |
 | A session's color tag (the user's choice) | That system color (red, orange, yellow, green, blue, purple, gray) |
 | Edit diff | Removed lines red, added lines green |
 | Everything else | Label colors (primary, secondary, tertiary) |

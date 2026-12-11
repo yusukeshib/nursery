@@ -287,6 +287,7 @@ impl Palette {
             TextStyle::Headline
             | TextStyle::Secondary
             | TextStyle::Caption
+            | TextStyle::Numeric
             | TextStyle::CodeSecondary => self.secondary,
             TextStyle::Tertiary | TextStyle::CodeTertiary => self.tertiary,
             TextStyle::Error | TextStyle::CodeError => self.red,
@@ -302,7 +303,9 @@ pub fn text_metrics(s: TextStyle) -> (f32, FontWeight, bool) {
         TextStyle::Body | TextStyle::Secondary | TextStyle::Error => {
             (13., FontWeight::NORMAL, false)
         }
-        TextStyle::Caption | TextStyle::Tertiary => (11., FontWeight::NORMAL, false),
+        TextStyle::Caption | TextStyle::Tertiary | TextStyle::Numeric => {
+            (11., FontWeight::NORMAL, false)
+        }
         TextStyle::Code
         | TextStyle::CodeSecondary
         | TextStyle::CodeTertiary

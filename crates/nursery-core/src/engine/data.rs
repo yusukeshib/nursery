@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::open::{Body, OpenSession};
 use super::{Connection, Engine, Options, View};
-use crate::reducer::data::{ExtensionData, ItemData, QueueData};
+use crate::reducer::data::{ExtensionData, FooterData, ItemData, QueueData};
 use crate::reducer::{NoticeLevel, Transcript};
 use crate::screen::Screen;
 use crate::sessions::{self, SessionKind};
@@ -289,6 +289,9 @@ pub struct CurrentData<'a> {
     stats: crate::stats::StatsData,
     /// What extensions set with setStatus / setWidget / setTitle.
     extension: ExtensionData<'a>,
+    /// The status line under the composer: pi's stats, then the
+    /// extensions' statuses (with their links).
+    footer: FooterData,
     /// Pending steering and follow-up messages (`queue_update`).
     queue: QueueData<'a>,
     /// How far the items moved down in `items` since the session opened,
@@ -381,7 +384,11 @@ pub struct NoticeData<'a> {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConfirmStopData<'a> {
     host: &'a str,
+    /// The host as the sidebar names it (`This Mac`, node name, ...).
+    host_label: String,
     id: &'a str,
+    /// The session's title, else its id.
+    label: &'a str,
     /// deck, pi_rpc or process.
     kind: SessionKind,
 }
@@ -493,6 +500,7 @@ impl Engine {
             state: t.state_value(),
             stats: t.stats_data(),
             extension: t.extension_data(),
+            footer: t.footer_data(),
             queue: t.queue_data(),
             prepended,
         })
@@ -603,7 +611,9 @@ impl Engine {
             }),
             confirm_stop: self.pending_stop.as_ref().map(|p| ConfirmStopData {
                 host: &p.session.host,
+                host_label: sessions::host_label(&p.session.host),
                 id: &p.session.id,
+                label: self.list.title_of(&p.session).unwrap_or(&p.session.id),
                 kind: self.kind_of(&p.session),
             }),
         })
