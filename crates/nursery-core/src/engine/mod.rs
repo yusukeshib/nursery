@@ -39,9 +39,9 @@ use std::time::{Duration, Instant};
 
 use async_executor::{LocalExecutor, Task};
 use async_io::Timer;
-use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
 use futures::future::{Either, select};
+use futures::{FutureExt as _, StreamExt as _};
 use serde_json::{Value, json};
 
 use crate::filter::{DeckState, Filter, SavedSession};
@@ -52,7 +52,10 @@ use crate::screen::Screen;
 use crate::sessions::{self, POLL_INTERVAL, SessionKind, classify};
 use crate::sync::{ConnState, Update, exit_text, run_session};
 use crate::tail::{LogBuffer, TRANSCRIPT_STEP_BYTES, TailMode, fetch_earlier, run_tail};
-use crate::transport::{SessionInfo, SessionRef, SessionState, SharedTransport, Transport as _};
+use crate::transport::{
+    LogStream, SessionInfo, SessionRef, SessionState, SharedTransport, Transport as _,
+};
+use crate::ui::DataUses;
 use crate::watch::{HostEvent, HostSessions, watch_host};
 
 pub use protocol::{Action, Event, Method, Op, Request, Response};
@@ -259,6 +262,14 @@ impl EngineHandle {
         }
     }
 
+    /// Tells the engine which optional fields the client's definition reads
+    /// (see [`Method::Uses`]), without waiting for the answer. Requests are
+    /// served in order: a subscription made after this starts without the
+    /// other fields.
+    pub fn set_uses(&self, uses: DataUses) {
+        drop(self.call(Method::Uses(uses)));
+    }
+
     /// Runs an action (see [`Method::Action`]).
     pub fn action(
         &self,
@@ -279,19 +290,21 @@ impl EngineHandle {
 }
 
 /// The data model of a session shown without an engine (`ui render`):
-/// `connection` with `transcript`, and the session list `sessions`.
+/// `connection` with `transcript`, and the session list `sessions`, with
+/// the optional fields in `uses`.
 pub fn render_data(
     connection: Connection,
     transcript: Transcript,
     sessions: Option<Vec<SessionInfo>>,
+    uses: DataUses,
 ) -> Value {
     let engine = Engine::new(None, None);
     let mut e = engine.borrow_mut();
     e.connection = Some(connection);
     e.transcript = transcript;
+    e.uses = uses;
     if let Some(rows) = sessions {
-        e.sessions = rows;
-        e.list_loaded = true;
+        e.set_sessions(Ok(rows.into_iter().map(Arc::new).collect()), true);
     }
     e.data()
 }
@@ -337,7 +350,12 @@ pub struct Engine {
     driver: Option<Driver>,
     connection: Option<Connection>,
     transcript: Transcript,
-    sessions: Vec<SessionInfo>,
+    /// Shared with the host watchers' copy (see [`HostSessions::rows`]).
+    sessions: Vec<Arc<SessionInfo>>,
+    /// Changes whenever `sessions` does (see [`Self::changes`]).
+    list_rev: u64,
+    /// The optional fields of `$` the client's definition reads.
+    uses: DataUses,
     /// Remote hosts from `babysit hosts`.
     hosts: Vec<String>,
     list_error: Option<String>,
@@ -364,9 +382,11 @@ pub struct Engine {
     last_session: Option<SessionRef>,
     /// `restore_session` waiting for the last session's list row.
     pending_restore: Option<SessionRef>,
-    /// Lines a read-only transcript was built from (to rebuild it when
-    /// earlier output is loaded).
-    history: Vec<Line>,
+    /// The lines a read-only transcript was built from, as read, each
+    /// followed by a LF (see [`history_lines`]): parsed again to rebuild it
+    /// when earlier output is loaded. Raw bytes take a fraction of the
+    /// memory of parsed lines (a quarter to a sixth).
+    history: Vec<u8>,
     /// Where the read-only transcript's output starts, when it does not
     /// start at byte 0.
     history_from: Option<u64>,
@@ -388,6 +408,8 @@ pub struct Engine {
     kick_rx: Option<mpsc::UnboundedReceiver<()>>,
     publisher: Option<Task<()>>,
     published: Value,
+    /// What `published` was built from (see [`Self::changes`]).
+    cache: PublishCache,
     rev: u64,
     subscribers: Vec<mpsc::UnboundedSender<Event>>,
 }
@@ -465,6 +487,8 @@ impl Engine {
                 connection: None,
                 transcript: Transcript::new(),
                 sessions: Vec::new(),
+                list_rev: 0,
+                uses: DataUses::ALL,
                 hosts: Vec::new(),
                 list_error: None,
                 hosts_error: None,
@@ -496,6 +520,7 @@ impl Engine {
                 kick_rx: Some(kick_rx),
                 publisher: None,
                 published: Value::Null,
+                cache: PublishCache::default(),
                 rev: 0,
                 subscribers: Vec::new(),
             })
@@ -559,9 +584,17 @@ impl Engine {
             return;
         }
         self.dirty = false;
-        let data = self.data();
-        let ops = patch::diff(&self.published, &data);
-        self.published = data;
+        #[cfg(test)]
+        let before = self.published.clone();
+        let ops = self.changes();
+        // Every engine test checks the patch against the full rebuild and
+        // diff it replaces.
+        #[cfg(test)]
+        {
+            let full = self.data();
+            assert_eq!(self.published, full, "published data model");
+            assert_eq!(ops, patch::diff(&before, &full), "patch");
+        }
         if ops.is_empty() {
             return;
         }
@@ -607,6 +640,10 @@ impl Engine {
                     .into(),
             )),
             Method::Screenshot(_) => reply.send(Err("screenshot is not available yet".into())),
+            Method::Uses(uses) => {
+                self.uses = uses;
+                self.done(reply, Ok(json!({})));
+            }
             Method::Action(a) => self.action(a, reply),
         }
     }
@@ -683,9 +720,9 @@ impl Engine {
             }
         });
         // `babysit events` per host when the transport has it; else polling.
-        if let Ok(probe) = transport.events("local") {
-            drop(probe);
-            let watch = self.spawn_task(|weak| watch_sessions(weak, transport));
+        // The probe is the local host's first stream.
+        if let Ok(local) = transport.events("local") {
+            let watch = self.spawn_task(|weak| watch_sessions(weak, transport, local));
             self.pollers = vec![hosts, watch];
             return;
         }
@@ -699,7 +736,8 @@ impl Engine {
                     if ok {
                         e.list_error = None;
                     }
-                    e.set_sessions(r);
+                    // One list of every host.
+                    e.set_sessions(r.map(|rows| rows.into_iter().map(Arc::new).collect()), true);
                 }
                 let timer = Timer::after(POLL_INTERVAL);
                 let next = rx.next();
@@ -721,11 +759,15 @@ impl Engine {
         }
     }
 
-    fn set_sessions(&mut self, result: anyhow::Result<Vec<SessionInfo>>) {
+    /// A new session list, or why it failed. `loaded`: every known host has
+    /// reported (`$.deck.list_loaded`, which stays set once it is).
+    fn set_sessions(&mut self, result: anyhow::Result<Vec<Arc<SessionInfo>>>, loaded: bool) {
+        let loaded = loaded || self.list_loaded;
         match result {
-            // Unchanged list (the usual case): nothing to publish.
+            // Unchanged list (the usual case): nothing to publish. Rows
+            // shared with the last list compare by pointer.
             Ok(rows)
-                if self.list_loaded
+                if loaded == self.list_loaded
                     && self.list_error.is_none()
                     && self.pending_open.is_none()
                     && self.pending_restore.is_none()
@@ -734,12 +776,15 @@ impl Engine {
                 return;
             }
             Ok(rows) => {
-                self.sessions = rows;
+                if rows != self.sessions {
+                    self.sessions = rows;
+                    self.list_rev += 1;
+                }
             }
             // The last list is kept.
             Err(e) => self.list_error = Some(format!("session list failed: {e:#}")),
         }
-        self.list_loaded = true;
+        self.list_loaded = loaded;
         // Hosts report separately: wait for the session's own row.
         if let Some(s) = self.pending_open.take() {
             self.open_session(s);
@@ -835,7 +880,7 @@ impl Engine {
         self.sessions
             .iter()
             .find(|s| s.host == session.host && s.id == session.id)
-            .map(classify)
+            .map(|s| classify(s))
             .or_else(|| {
                 self.connection
                     .as_ref()
@@ -990,8 +1035,9 @@ impl Engine {
                         self.history_from = (*start > 0).then_some(*start);
                     }
                 }
-                Update::Line(line) if conn.kind == SessionKind::PiRpc => {
-                    self.history.push(line.clone());
+                Update::Frame(bytes) if conn.kind == SessionKind::PiRpc => {
+                    self.history.extend_from_slice(bytes);
+                    self.history.push(b'\n');
                 }
                 Update::Reset { .. } => conn.state = ConnState::Live,
                 Update::State(s) => conn.state = s.clone(),
@@ -1081,13 +1127,18 @@ impl Engine {
 
     fn prepend_history(&mut self, frames: Vec<Frame>, from: u64) {
         let old_count = self.transcript.items.len();
-        let mut lines: Vec<Line> = frames.iter().map(|f| Line::parse(&f.bytes)).collect();
-        lines.append(&mut self.history);
-        let mut t = Transcript::new();
-        for l in &lines {
-            apply(&mut t, l);
+        let earlier: usize = frames.iter().map(|f| f.bytes.len() + 1).sum();
+        let mut history = Vec::with_capacity(earlier + self.history.len());
+        for f in &frames {
+            history.extend_from_slice(&f.bytes);
+            history.push(b'\n');
         }
-        self.history = lines;
+        history.append(&mut self.history);
+        let mut t = Transcript::new();
+        for line in history_lines(&history) {
+            apply(&mut t, &Line::parse(line));
+        }
+        self.history = history;
         self.history_from = (from > 0).then_some(from);
         self.prepended += t.items.len().saturating_sub(old_count) as u64;
         self.transcript = t;
@@ -1420,9 +1471,63 @@ impl Engine {
     // -- Data model ----------------------------------------------------------
 
     /// The data model `$`, without the client's `input`, `ui` and
-    /// `deck.new_session`.
+    /// `deck.new_session`, built whole. Publishing builds only what changed
+    /// ([`Self::changes`]); this is the reference it must equal.
     fn data(&self) -> Value {
-        let current = self.connection.as_ref().map(Connection::session_ref);
+        let mut shown = None;
+        Value::Object(
+            DATA_KEYS
+                .iter()
+                .map(|k| (k.to_string(), self.key_value(k, &mut shown)))
+                .collect(),
+        )
+    }
+
+    /// The top-level key `key` of `$` (one of [`DATA_KEYS`]); `shown`: the
+    /// rows that pass the filter, computed once when needed.
+    fn key_value<'a>(&'a self, key: &str, shown: &mut Option<Vec<&'a SessionInfo>>) -> Value {
+        let rows = || self.filter.apply(&self.sessions);
+        match key {
+            "session" => self.session_value(),
+            "current" => {
+                let mut current = self.current_meta();
+                current["items"] = Value::Array(
+                    self.row_ids()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, id)| self.row_value(*id, i))
+                        .collect(),
+                );
+                current
+            }
+            "sessions" => self.sessions_value(shown.get_or_insert_with(rows)),
+            "filter" => self.filter_value(shown.get_or_insert_with(rows)),
+            "log" => self.log_value(),
+            "screen" => self.screen_value(),
+            "hosts" => json!(self.host_options()),
+            "deck" => self.deck_value(),
+            other => unreachable!("`{other}` is not in DATA_KEYS"),
+        }
+    }
+
+    /// The open session ref.
+    fn current_ref(&self) -> Option<SessionRef> {
+        self.connection.as_ref().map(Connection::session_ref)
+    }
+
+    /// While a read-only backlog is replayed, the transcript and log lists
+    /// stay empty: filling them at every progress update showed the history
+    /// scrolling by from the start. They are filled once the replay reaches
+    /// the end.
+    fn replaying(&self) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|c| c.catch_up.is_some())
+    }
+
+    /// `$.session`.
+    fn session_value(&self) -> Value {
+        let current = self.current_ref();
         let stop_pending = current.is_some() && self.pending_stop == current;
         let mut session = match &self.connection {
             Some(c) => c.to_value(self.transcript.streaming, self.view, stop_pending),
@@ -1446,37 +1551,78 @@ impl Engine {
                 .or(current.as_ref().map(|c| c.id.as_str()))
                 .unwrap_or("")
         );
-        // While a read-only backlog is replayed, the transcript and log
-        // lists stay empty: filling them at every progress update showed the
-        // history scrolling by from the start. They are filled once the
-        // replay reaches the end.
-        let loading = self
-            .connection
-            .as_ref()
-            .is_some_and(|c| c.catch_up.is_some());
-        let mut transcript = self.transcript.to_value();
-        if loading {
-            transcript["items"] = json!([]);
-        } else if self.history_from.is_some()
-            && let Some(items) = transcript["items"].as_array_mut()
-        {
-            // A read-only transcript that does not start at the beginning of
-            // the output: a first row for the earlier part (loaded on
-            // scrolling up).
-            items.insert(
-                0,
-                json!({"key": "earlier", "kind": "earlier", "loading": self.loading_earlier.is_some()}),
-            );
+        session
+    }
+
+    /// `$.current` with `items` set to `null` (see [`Self::row_ids`]).
+    fn current_meta(&self) -> Value {
+        let mut t = self.transcript.to_value_without_items();
+        t["prepended"] = json!(self.prepended);
+        t
+    }
+
+    /// The rows of `$.current.items`: none while replaying, else the items,
+    /// after a first row for the earlier part when a read-only transcript
+    /// does not start at the beginning of the output (loaded on scrolling
+    /// up).
+    fn row_ids(&self) -> Vec<RowId> {
+        if self.replaying() {
+            return Vec::new();
         }
-        transcript["prepended"] = json!(self.prepended);
+        let earlier = self.history_from.map(|_| RowId::Earlier {
+            loading: self.loading_earlier.is_some(),
+        });
+        earlier
+            .into_iter()
+            .chain(self.transcript.items.iter().map(|i| RowId::Item {
+                key: i.key,
+                rev: i.rev(),
+            }))
+            .collect()
+    }
+
+    /// Row `index` of `$.current.items`, whose id is `id`.
+    fn row_value(&self, id: RowId, index: usize) -> Value {
+        match id {
+            RowId::Earlier { loading } => {
+                json!({"key": "earlier", "kind": "earlier", "loading": loading})
+            }
+            RowId::Item { .. } => {
+                let offset = usize::from(self.history_from.is_some());
+                self.transcript.items[index - offset].to_value_with(self.uses)
+            }
+        }
+    }
+
+    /// `$.sessions`: the sidebar.
+    fn sessions_value(&self, shown: &[&SessionInfo]) -> Value {
+        Value::Array(sessions::sidebar_items(
+            shown,
+            &self.sidebar_hosts(),
+            &self.collapsed_hosts,
+            self.current_ref().as_ref(),
+            self.pending_stop.as_ref(),
+            self.uses.session_raw,
+        ))
+    }
+
+    /// `$.filter`.
+    fn filter_value(&self, shown: &[&SessionInfo]) -> Value {
+        self.filter
+            .to_value(&self.sessions, &self.hosts, shown.len())
+    }
+
+    /// `$.log`.
+    fn log_value(&self) -> Value {
         let mut log = self.log.to_value();
-        if loading {
+        if self.replaying() {
             log["lines"] = json!([]);
         }
-        let shown = self.filter.apply(&self.sessions);
-        let filter = self
-            .filter
-            .to_value(&self.sessions, &self.hosts, shown.len());
+        log
+    }
+
+    /// `$.screen`.
+    fn screen_value(&self) -> Value {
         let mut screen = self
             .screen
             .as_ref()
@@ -1484,38 +1630,190 @@ impl Engine {
             .unwrap_or_else(|| json!({"text": "", "cols": 0, "rows": 0, "seq": null, "hash": null, "alternate": false}));
         screen["loaded"] = json!(self.screen.is_some());
         screen["error"] = json!(self.screen_error);
+        screen
+    }
+
+    /// `$.deck`.
+    fn deck_value(&self) -> Value {
         let confirm_stop = self
             .pending_stop
             .as_ref()
             .map(|s| json!({"host": s.host, "id": s.id, "kind": self.kind_of(s).as_str()}));
         json!({
-            "session": session,
-            "current": transcript,
-            "sessions": sessions::sidebar_items(
-                &shown,
-                &self.sidebar_hosts(),
-                &self.collapsed_hosts,
-                current.as_ref(),
-                self.pending_stop.as_ref(),
-            ),
-            "filter": filter,
-            "log": log,
-            "screen": screen,
-            "hosts": self.host_options(),
-            "deck": {
-                "list_error": self.list_error,
-                "hosts_error": self.hosts_error,
-                "list_loaded": self.list_loaded,
-                "busy": self.busy,
-                "notice": self.notice.as_ref().map(|(level, text)| json!({
-                    "level": level,
-                    "error": *level == "error",
-                    "text": text,
-                })),
-                "confirm_stop": confirm_stop,
-            },
+            "list_error": self.list_error,
+            "hosts_error": self.hosts_error,
+            "list_loaded": self.list_loaded,
+            "busy": self.busy,
+            "notice": self.notice.as_ref().map(|(level, text)| json!({
+                "level": level,
+                "error": *level == "error",
+                "text": text,
+            })),
+            "confirm_stop": confirm_stop,
         })
     }
+
+    /// The patch from `published` to the data model now, applied to
+    /// `published`: the same ops as [`patch::diff`] of `published` and
+    /// [`Self::data`], but built from what changed. The session list and
+    /// filter are rebuilt only when the list, the filter, the hosts, the
+    /// collapsed hosts, the open session or the fields in use changed; the
+    /// log only when it changed; transcript items only when the reducer
+    /// changed them (see [`crate::reducer::Item::rev`]). The other keys are
+    /// small and are built and compared every time.
+    fn changes(&mut self) -> Vec<Op> {
+        let mut published = std::mem::take(&mut self.published);
+        let mut cache = std::mem::take(&mut self.cache);
+        let ops = self.changes_to(&mut published, &mut cache);
+        self.published = published;
+        self.cache = cache;
+        ops
+    }
+
+    fn changes_to(&self, published: &mut Value, cache: &mut PublishCache) -> Vec<Op> {
+        let Value::Object(top) = published else {
+            unreachable!("the data model is an object")
+        };
+        if cache.uses != Some(self.uses) {
+            // Other fields: every row is built again (and compared).
+            let rows = top["current"]["items"].as_array().map_or(0, Vec::len);
+            *cache = PublishCache {
+                uses: Some(self.uses),
+                rows: vec![None; rows],
+                ..PublishCache::default()
+            };
+        }
+        let list = ListInputs {
+            list_rev: self.list_rev,
+            filter: self.filter.clone(),
+            hosts: self.hosts.clone(),
+        };
+        let sidebar = SidebarInputs {
+            list: list.clone(),
+            collapsed: self.collapsed_hosts.clone(),
+            selected: self.current_ref(),
+            stop_pending: self.pending_stop.clone(),
+        };
+        let log = (self.log.revision(), self.replaying());
+        let mut shown = None;
+        let mut ops = Vec::new();
+        // In the order of `data()`'s keys, as the full diff has them.
+        for (key, old) in top.iter_mut() {
+            match key.as_str() {
+                "current" => {
+                    self.current_changes(old, &mut cache.rows, &mut ops);
+                    continue;
+                }
+                "sessions" if cache.sidebar.as_ref() == Some(&sidebar) => continue,
+                "filter" if cache.filter.as_ref() == Some(&list) => continue,
+                "log" if cache.log == Some(log) => continue,
+                _ => {}
+            }
+            let new = self.key_value(key, &mut shown);
+            patch::diff_at(&format!("/{key}"), old, &new, &mut ops);
+            *old = new;
+        }
+        cache.sidebar = Some(sidebar);
+        cache.filter = Some(list);
+        cache.log = Some(log);
+        ops
+    }
+
+    /// The ops for `$.current` (an object holding a spliced list, see
+    /// [`patch`]): every key but `items` is built and compared; `items`
+    /// builds only the rows whose ids differ from `ids`.
+    fn current_changes(&self, old: &mut Value, ids: &mut Vec<Option<RowId>>, ops: &mut Vec<Op>) {
+        let (Value::Object(old), Value::Object(new)) = (old, self.current_meta()) else {
+            unreachable!("`current` is an object")
+        };
+        let gone: Vec<String> = old
+            .keys()
+            .filter(|k| !new.contains_key(*k))
+            .cloned()
+            .collect();
+        for (key, value) in new {
+            let path = format!("/current/{key}");
+            if key == "items" {
+                let rows = old
+                    .get_mut("items")
+                    .and_then(Value::as_array_mut)
+                    .expect("`current.items` is a list");
+                let new_ids = self.row_ids();
+                ops.extend(patch::splice_rows(&path, rows, ids, &new_ids, |i| {
+                    self.row_value(new_ids[i], i)
+                }));
+                continue;
+            }
+            match old.get_mut(&key) {
+                Some(o) => {
+                    patch::diff_at(&path, o, &value, ops);
+                    *o = value;
+                }
+                None => {
+                    ops.push(Op::Set {
+                        path,
+                        value: value.clone(),
+                    });
+                    old.insert(key, value);
+                }
+            }
+        }
+        for key in gone {
+            ops.push(Op::Remove {
+                path: format!("/current/{key}"),
+            });
+            old.remove(&key);
+        }
+    }
+}
+
+/// The top-level keys of the data model, in order (see [`Engine::key_value`]).
+const DATA_KEYS: [&str; 8] = [
+    "session", "current", "sessions", "filter", "log", "screen", "hosts", "deck",
+];
+
+/// A row of `$.current.items`: rows with equal ids are equal (for the same
+/// [`DataUses`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RowId {
+    /// The first row of a read-only transcript that does not start at the
+    /// beginning of the output.
+    Earlier { loading: bool },
+    /// A transcript item at a revision.
+    Item { key: u64, rev: u64 },
+}
+
+/// What `$.filter` is built from.
+#[derive(Debug, Clone, PartialEq)]
+struct ListInputs {
+    /// [`Engine::list_rev`].
+    list_rev: u64,
+    filter: Filter,
+    hosts: Vec<String>,
+}
+
+/// What `$.sessions` is built from (with [`DataUses::session_raw`]).
+#[derive(Debug, Clone, PartialEq)]
+struct SidebarInputs {
+    list: ListInputs,
+    collapsed: Vec<String>,
+    selected: Option<SessionRef>,
+    /// The session whose Stop waits for its confirmation.
+    stop_pending: Option<SessionRef>,
+}
+
+/// What the published data model was built from (see [`Engine::changes`]).
+/// `None`: build it again.
+#[derive(Debug, Default)]
+struct PublishCache {
+    /// The optional fields the data model has.
+    uses: Option<DataUses>,
+    /// The id of each row of `$.current.items`.
+    rows: Vec<Option<RowId>>,
+    sidebar: Option<SidebarInputs>,
+    filter: Option<ListInputs>,
+    /// The log's revision, and whether its lines were left out.
+    log: Option<((u64, u64), bool)>,
 }
 
 /// The engine thread: serves requests until every handle is dropped.
@@ -1559,44 +1857,148 @@ async fn publisher(weak: Weak<RefCell<Engine>>, mut kick: mpsc::UnboundedReceive
     }
 }
 
-/// Keeps the session list current with one `babysit events` stream per host
-/// (local, then every host `babysit hosts` names, checked again every
-/// minute). Changes are applied at most twice a second.
-async fn watch_sessions(weak: Weak<RefCell<Engine>>, transport: SharedTransport) {
-    let (tx, mut rx) = mpsc::unbounded::<(String, HostEvent)>();
-    let mut watchers: HashMap<String, Task<()>> = HashMap::new();
-    let mut state = HostSessions::default();
-    let mut next_hosts = Instant::now();
-    loop {
-        if Instant::now() >= next_hosts {
-            let hosts = transport.hosts().await.unwrap_or_default();
-            let Some(e) = weak.upgrade() else { return };
-            for host in std::iter::once("local".to_owned()).chain(hosts) {
-                if watchers.contains_key(&host) {
-                    continue;
+/// The lines of [`Engine::history`] (each is followed by a LF).
+fn history_lines(history: &[u8]) -> impl Iterator<Item = &[u8]> {
+    history
+        .split_inclusive(|b| *b == b'\n')
+        .map(|l| &l[..l.len() - 1])
+}
+
+/// How long changes of the session list are gathered before they are
+/// applied, so a burst of them is published once. A host's first report is
+/// applied at once. (Long in tests, to tell the two apart.)
+const LIST_COALESCE: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_millis(500)
+};
+/// How often `babysit hosts` is read again for new hosts.
+const HOSTS_INTERVAL: Duration = Duration::from_secs(60);
+
+/// What [`watch_sessions`] waits for.
+enum WatchMsg {
+    /// `babysit hosts` answered (no hosts when it failed).
+    Hosts(Vec<String>),
+    Event(String, HostEvent),
+}
+
+/// The host watchers and what they reported.
+struct Watch {
+    transport: SharedTransport,
+    tx: mpsc::UnboundedSender<(String, HostEvent)>,
+    watchers: HashMap<String, Task<()>>,
+    state: HostSessions,
+    /// `local` and the hosts of `babysit hosts`, once it has answered.
+    known: Option<Vec<String>>,
+    changed: bool,
+}
+
+impl Watch {
+    /// Follows `host` (`first`: its first event stream).
+    fn watch(&mut self, ex: &LocalExecutor<'static>, host: String, first: Option<LogStream>) {
+        if self.watchers.contains_key(&host) {
+            return;
+        }
+        let (t, tx, h) = (self.transport.clone(), self.tx.clone(), host.clone());
+        let task = ex.spawn(async move { watch_host(&t, h, first, tx).await });
+        self.watchers.insert(host, task);
+    }
+
+    /// Applies `msg`. Returns true when it should be published at once: a
+    /// host's first report, or the host list.
+    fn apply(&mut self, ex: &LocalExecutor<'static>, msg: WatchMsg) -> bool {
+        match msg {
+            WatchMsg::Hosts(hosts) => {
+                let mut known = vec!["local".to_owned()];
+                for h in hosts {
+                    if !known.contains(&h) {
+                        known.push(h.clone());
+                    }
+                    self.watch(ex, h, None);
                 }
-                let (t, tx, h) = (transport.clone(), tx.clone(), host.clone());
-                let task = e
-                    .borrow()
-                    .ex
-                    .spawn(async move { watch_host(&t, h, tx).await });
-                watchers.insert(host, task);
+                self.known = Some(known);
+                true
             }
-            next_hosts = Instant::now() + Duration::from_secs(60);
-        }
-        let timer = Timer::after(POLL_INTERVAL);
-        let next = rx.next();
-        futures::pin_mut!(timer, next);
-        let mut changed = false;
-        if let Either::Right((Some((host, ev)), _)) = select(timer, next).await {
-            changed |= state.apply(&host, ev);
-            // Take what else arrived, then wait a little so a burst of
-            // changes is published once.
-            Timer::after(Duration::from_millis(500)).await;
-            while let Ok((host, ev)) = rx.try_recv() {
-                changed |= state.apply(&host, ev);
+            WatchMsg::Event(host, ev) => {
+                let first = !self.state.reported(&host);
+                self.changed |= self.state.apply(&host, ev);
+                first
             }
         }
+    }
+
+    /// Every known host has reported (its snapshot, or an error).
+    fn loaded(&self) -> bool {
+        self.known
+            .as_ref()
+            .is_some_and(|k| k.iter().all(|h| self.state.reported(h)))
+    }
+}
+
+/// Keeps the session list current with one `babysit events` stream per host:
+/// `local` from the start (`local` is its first stream), then every host
+/// `babysit hosts` names (read again every minute). A host's first report
+/// is published at once; later changes are gathered for
+/// [`LIST_COALESCE`]. The list is loaded once every known host has
+/// reported.
+async fn watch_sessions(weak: Weak<RefCell<Engine>>, transport: SharedTransport, local: LogStream) {
+    let (tx, rx) = mpsc::unbounded::<(String, HostEvent)>();
+    let (hosts_tx, hosts_rx) = mpsc::unbounded::<Vec<String>>();
+    let mut w = Watch {
+        transport: transport.clone(),
+        tx,
+        watchers: HashMap::new(),
+        state: HostSessions::default(),
+        known: None,
+        changed: false,
+    };
+    let ex = match weak.upgrade() {
+        Some(e) => e.borrow().ex.clone(),
+        None => return,
+    };
+    w.watch(&ex, "local".to_owned(), Some(local));
+    let _hosts = ex.spawn(async move {
+        loop {
+            let hosts = transport.hosts().await.unwrap_or_default();
+            if hosts_tx.unbounded_send(hosts).is_err() {
+                return;
+            }
+            Timer::after(HOSTS_INTERVAL).await;
+        }
+    });
+    drop(ex);
+    let mut msgs = futures::stream::select(
+        rx.map(|(host, ev)| WatchMsg::Event(host, ev)),
+        hosts_rx.map(WatchMsg::Hosts),
+    );
+    let mut loaded = false;
+    loop {
+        let Some(msg) = msgs.next().await else { return };
+        let Some(ex) = weak.upgrade().map(|e| e.borrow().ex.clone()) else {
+            return;
+        };
+        if !w.apply(&ex, msg) {
+            // Gather later changes, unless a host reports first meanwhile.
+            let timer = Timer::after(LIST_COALESCE);
+            futures::pin_mut!(timer);
+            loop {
+                match select(timer.as_mut(), msgs.next()).await {
+                    Either::Left(_) => break,
+                    Either::Right((None, _)) => return,
+                    Either::Right((Some(msg), _)) => {
+                        if w.apply(&ex, msg) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // What else has arrived.
+        while let Some(Some(msg)) = msgs.next().now_or_never() {
+            w.apply(&ex, msg);
+        }
+        drop(ex);
+        let state = &w.state;
         let error = (!state.errors.is_empty()).then(|| {
             state
                 .errors
@@ -1608,13 +2010,15 @@ async fn watch_sessions(weak: Weak<RefCell<Engine>>, transport: SharedTransport)
         let Some(e) = weak.upgrade() else { return };
         let mut e = e.borrow_mut();
         let error_changed = error != e.list_error;
-        if changed {
+        let now_loaded = w.loaded();
+        if std::mem::take(&mut w.changed) || now_loaded != loaded {
             e.list_error = error;
-            e.set_sessions(Ok(state.rows()));
+            e.set_sessions(Ok(state.rows()), now_loaded);
         } else if error_changed {
             e.list_error = error;
             e.mark();
         }
+        loaded = now_loaded;
     }
 }
 

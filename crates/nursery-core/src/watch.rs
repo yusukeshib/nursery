@@ -8,6 +8,7 @@
 //! host and reconnects when its stream ends.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::AsyncReadExt as _;
@@ -15,7 +16,7 @@ use futures::channel::mpsc::UnboundedSender;
 use serde_json::Value;
 
 use crate::framing::Framer;
-use crate::transport::{SessionInfo, Transport};
+use crate::transport::{LogStream, SessionInfo, Transport};
 
 /// What a host's event stream said.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,20 +32,20 @@ pub enum HostEvent {
 /// Parses one `babysit events` line of `host`. Lines that change nothing
 /// (`hello`, `synced`, unknown types) give `None`.
 pub fn parse_event(host: &str, line: &[u8]) -> Option<HostEvent> {
-    let v: Value = serde_json::from_slice(line).ok()?;
+    let mut v: Value = serde_json::from_slice(line).ok()?;
     let row = |mut r: Value| {
         r["host"] = Value::String(host.to_owned());
         SessionInfo::from_value(r).ok()
     };
+    // Rows are taken out of the parsed line, not copied.
     match v.get("type").and_then(Value::as_str)? {
-        "snapshot" => Some(HostEvent::Snapshot(
-            v.get("sessions")?
-                .as_array()?
-                .iter()
-                .filter_map(|r| row(r.clone()))
-                .collect(),
-        )),
-        "changed" => row(v.get("session")?.clone()).map(|s| HostEvent::Changed(Box::new(s))),
+        "snapshot" => match v.get_mut("sessions")?.take() {
+            Value::Array(rows) => Some(HostEvent::Snapshot(
+                rows.into_iter().filter_map(row).collect(),
+            )),
+            _ => None,
+        },
+        "changed" => row(v.get_mut("session")?.take()).map(|s| HostEvent::Changed(Box::new(s))),
         "removed" => Some(HostEvent::Removed(v.get("id")?.as_str()?.to_owned())),
         "error" => Some(HostEvent::Disconnected(
             v.get("message")
@@ -56,10 +57,11 @@ pub fn parse_event(host: &str, line: &[u8]) -> Option<HostEvent> {
     }
 }
 
-/// Every host's sessions, by host and id.
+/// Every host's sessions, by host and id. Rows are shared with the engine's
+/// list ([`Self::rows`]), not copied.
 #[derive(Debug, Clone, Default)]
 pub struct HostSessions {
-    hosts: BTreeMap<String, BTreeMap<String, SessionInfo>>,
+    hosts: BTreeMap<String, BTreeMap<String, Arc<SessionInfo>>>,
     /// Hosts whose stream is down, with why.
     pub errors: BTreeMap<String, String>,
 }
@@ -70,14 +72,34 @@ impl HostSessions {
         match event {
             HostEvent::Snapshot(rows) => {
                 self.errors.remove(host);
-                let new: BTreeMap<String, SessionInfo> =
-                    rows.into_iter().map(|s| (s.id.clone(), s)).collect();
-                let old = self.hosts.insert(host.to_owned(), new);
-                old.as_ref() != self.hosts.get(host)
+                let first = !self.hosts.contains_key(host);
+                let old = self.hosts.remove(host).unwrap_or_default();
+                let mut changed = first;
+                // Unchanged rows keep their shared copy.
+                let new: BTreeMap<String, Arc<SessionInfo>> = rows
+                    .into_iter()
+                    .map(|s| {
+                        let row = match old.get(&s.id) {
+                            Some(o) if **o == s => o.clone(),
+                            _ => {
+                                changed = true;
+                                Arc::new(s)
+                            }
+                        };
+                        (row.id.clone(), row)
+                    })
+                    .collect();
+                changed |= new.len() != old.len();
+                self.hosts.insert(host.to_owned(), new);
+                changed
             }
             HostEvent::Changed(s) => {
                 let rows = self.hosts.entry(host.to_owned()).or_default();
-                rows.insert(s.id.clone(), (*s).clone()) != Some(*s)
+                if rows.get(&s.id).is_some_and(|o| **o == *s) {
+                    return false;
+                }
+                rows.insert(s.id.clone(), Arc::new(*s));
+                true
             }
             HostEvent::Removed(id) => self
                 .hosts
@@ -90,25 +112,37 @@ impl HostSessions {
         }
     }
 
-    /// All rows (any order; the sidebar sorts them).
-    pub fn rows(&self) -> Vec<SessionInfo> {
+    /// All rows (any order; the sidebar sorts them), shared.
+    pub fn rows(&self) -> Vec<Arc<SessionInfo>> {
         self.hosts
             .values()
             .flat_map(|r| r.values().cloned())
             .collect()
     }
+
+    /// Whether `host` has reported: its snapshot arrived, or its stream
+    /// failed.
+    pub fn reported(&self, host: &str) -> bool {
+        self.hosts.contains_key(host) || self.errors.contains_key(host)
+    }
 }
 
 /// Follows `host`'s `babysit events` until the receiver goes away,
-/// reconnecting after a pause whenever the stream ends.
+/// reconnecting after a pause whenever the stream ends. `first`: a stream
+/// already started for it.
 pub async fn watch_host<T: Transport>(
     transport: &T,
     host: String,
+    mut first: Option<LogStream>,
     events: UnboundedSender<(String, HostEvent)>,
 ) {
     let send = |e: HostEvent| events.unbounded_send((host.clone(), e)).is_ok();
     loop {
-        let why = match transport.events(&host) {
+        let stream = match first.take() {
+            Some(s) => Ok(s),
+            None => transport.events(&host),
+        };
+        let why = match stream {
             Err(e) => format!("{e:#}"),
             Ok(mut stream) => {
                 let mut framer = Framer::new(0);

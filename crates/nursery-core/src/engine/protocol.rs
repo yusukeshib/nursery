@@ -2,8 +2,8 @@
 //! JSON is used in-process (through [`super::EngineHandle`]) and, as JSON
 //! lines, on the control socket.
 //!
-//! - Request: `{"id": n, "method": "state"|"subscribe"|"action"|"screenshot",
-//!   "params": {...}}`.
+//! - Request: `{"id": n, "method": "state"|"subscribe"|"action"|"uses"|
+//!   "screenshot", "params": {...}}`.
 //! - Response: `{"id": n, "result": ...}` or `{"id": n, "error": {"message"}}`.
 //! - Events after `subscribe`: a `snapshot` of the data model, then `patch`es
 //!   (see [`super::patch`]).
@@ -13,6 +13,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::ui::DataUses;
 
 /// A request to the engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -32,6 +34,10 @@ pub enum Method {
     /// Run an action. The result is `{"rev": n}`: the revision whose patch
     /// (or snapshot) shows the action's effect.
     Action(Action),
+    /// The optional fields of the data model the client's definition reads
+    /// (see [`DataUses`]); the others are left out from then on. Until a
+    /// client says, every field is there. The result is `{"rev": n}`.
+    Uses(DataUses),
     /// An offscreen rendering (served by the window side, not the engine).
     Screenshot(Value),
 }
@@ -53,6 +59,9 @@ impl TryFrom<RawRequest> for Request {
             "action" => Method::Action(
                 serde_json::from_value(r.params).map_err(|e| format!("action: {e}"))?,
             ),
+            "uses" => {
+                Method::Uses(serde_json::from_value(r.params).map_err(|e| format!("uses: {e}"))?)
+            }
             "screenshot" => Method::Screenshot(r.params),
             other => return Err(format!("unknown method `{other}`")),
         };
@@ -66,6 +75,7 @@ impl From<Request> for RawRequest {
             Method::State => ("state", Value::Null),
             Method::Subscribe => ("subscribe", Value::Null),
             Method::Action(a) => ("action", serde_json::to_value(a).expect("serializable")),
+            Method::Uses(u) => ("uses", serde_json::to_value(u).expect("serializable")),
             Method::Screenshot(p) => ("screenshot", p),
         };
         RawRequest {
@@ -263,6 +273,25 @@ mod tests {
                 .method,
             Method::Screenshot(json!({"width": 800}))
         );
+        let uses = request(json!({"id": 8, "method": "uses", "params": {"result": false}}))
+            .unwrap()
+            .method;
+        assert_eq!(
+            uses,
+            Method::Uses(DataUses {
+                result: false,
+                ..DataUses::ALL
+            })
+        );
+        let back: Request = serde_json::from_value(
+            serde_json::to_value(Request {
+                id: 8,
+                method: uses.clone(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(back.method, uses);
         assert!(
             request(json!({"id": 6, "method": "teleport"}))
                 .unwrap_err()

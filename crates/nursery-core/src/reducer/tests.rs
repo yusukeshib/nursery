@@ -610,3 +610,101 @@ fn one_line_and_caps() {
     assert_eq!(format_duration(107), "107 ms");
     assert_eq!(format_duration(6012), "6.0 s");
 }
+
+/// Each item's value with its key and revision, before and after `f`.
+fn check_revisions(t: &mut Transcript, what: &str, f: impl FnOnce(&mut Transcript)) {
+    let before: Vec<(u64, u64, Value)> = t
+        .items
+        .iter()
+        .map(|i| (i.key, i.rev(), i.to_value()))
+        .collect();
+    f(t);
+    for item in &t.items {
+        if let Some((_, _, old)) = before
+            .iter()
+            .find(|(k, r, _)| *k == item.key && *r == item.rev())
+        {
+            assert_eq!(
+                &item.to_value(),
+                old,
+                "{what}: item {} changed without a new revision",
+                item.key
+            );
+        }
+    }
+}
+
+/// An item whose key and revision are unchanged has the same value (the
+/// engine reuses it), over every line of the recorded sessions and the
+/// other ways the transcript changes.
+#[test]
+fn unchanged_revisions_mean_unchanged_items() {
+    for (name, fixture) in [("pi-session", FIXTURE), ("pi-session-tools", TOOLS_FIXTURE)] {
+        let mut t = Transcript::new();
+        for (n, l) in lines_of(fixture).iter().enumerate() {
+            check_revisions(&mut t, &format!("{name} line {n}"), |t| apply(t, l));
+        }
+        let messages: Vec<Value> = t
+            .items
+            .iter()
+            .filter_map(|i| match &i.body {
+                ItemBody::Message { raw, .. } => Some(raw.clone()),
+                _ => None,
+            })
+            .collect();
+        check_revisions(&mut t, "settle", Transcript::settle);
+        check_revisions(&mut t, "reset", |t| t.reset_from_messages(&messages));
+    }
+    let mut t = Transcript::new();
+    let records = [
+        json!({"type": "extension_ui_request", "id": "d1", "method": "select",
+            "title": "Allow?", "options": ["Allow", "Block"]}),
+        json!({"type": "future_event", "x": 1}),
+        json!({"type": "future_event", "x": 2}),
+        json!({"type": "agent_start"}),
+        json!({"type": "message_update", "assistantMessageEvent":
+            {"type": "toolcall_start", "contentIndex": 0, "id": "c1", "toolName": "bash"}}),
+        json!({"type": "message_update", "assistantMessageEvent":
+            {"type": "toolcall_delta", "contentIndex": 0, "delta": "{\"command\""}}),
+    ];
+    for (n, r) in records.iter().enumerate() {
+        check_revisions(&mut t, &format!("record {n}"), |t| {
+            apply(t, &line(r.clone()))
+        });
+    }
+    check_revisions(&mut t, "dialog answered", |t| {
+        assert!(t.extension_ui_responded("d1", &json!({"cancelled": true})));
+    });
+    check_revisions(&mut t, "session ended", Transcript::session_ended);
+}
+
+/// Left-out fields are absent; everything else is as with every field.
+#[test]
+fn optional_fields_are_left_out_unless_used() {
+    let t = replay(&lines_of(TOOLS_FIXTURE));
+    let optional = ["args", "partial", "result", "blocks"];
+    let mut seen = Vec::new();
+    for item in &t.items {
+        let mut all = item.to_value();
+        let none = item.to_value_with(DataUses::NONE);
+        for k in optional {
+            if all.as_object_mut().unwrap().remove(k).is_some() {
+                seen.push(k);
+            }
+            assert!(none.get(k).is_none(), "{k} left out");
+        }
+        assert_eq!(all, none);
+        let only_result = item.to_value_with(DataUses {
+            result: true,
+            ..DataUses::NONE
+        });
+        assert_eq!(
+            only_result.get("result"),
+            item.to_value().get("result"),
+            "result kept"
+        );
+    }
+    for k in optional {
+        assert!(seen.contains(&k), "the fixture has {k}");
+    }
+}

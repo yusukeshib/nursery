@@ -13,6 +13,7 @@ pub mod action;
 pub mod markdown;
 pub mod model;
 pub mod path;
+pub mod uses;
 
 use std::collections::HashSet;
 
@@ -22,6 +23,7 @@ use serde_json::{Map, Value, json};
 
 pub use model::*;
 use path::{Path, Root, Scope};
+pub use uses::DataUses;
 
 /// The built-in default definition.
 pub const DEFAULT_DEFINITION: &str = include_str!("default.json");
@@ -84,6 +86,9 @@ const ACTION_ARGS: &[(&str, &[&str])] = &[
 pub struct Definition {
     pub layout: Node,
     pub templates: Vec<Template>,
+    /// The optional raw fields of `$` its bindings read (the engine leaves
+    /// the others out).
+    pub uses: DataUses,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,6 +187,7 @@ fn escape(token: &str) -> String {
 
 struct Checker {
     issues: Vec<Issue>,
+    uses: DataUses,
 }
 
 /// Where a node tree lives: the main layout (no `item`) or a template.
@@ -209,7 +215,10 @@ impl Checker {
         });
     }
 
-    fn check_path(&mut self, ptr: &str, p: &Path, ctx: Ctx) {
+    /// Checks a path; `whole`: its value is shown or copied as a whole (see
+    /// [`DataUses`]).
+    fn check_path(&mut self, ptr: &str, p: &Path, ctx: Ctx, whole: bool) {
+        self.uses.note(p, whole);
         match p.root {
             Root::Item if ctx == Ctx::Layout => self.error(
                 ptr,
@@ -237,9 +246,9 @@ impl Checker {
         }
     }
 
-    fn path(&mut self, ptr: &str, s: &str, ctx: Ctx) {
+    fn path(&mut self, ptr: &str, s: &str, ctx: Ctx, whole: bool) {
         match Path::parse(s) {
-            Ok(p) => self.check_path(ptr, &p, ctx),
+            Ok(p) => self.check_path(ptr, &p, ctx, whole),
             Err(e) => self.error(
                 ptr,
                 e,
@@ -250,7 +259,7 @@ impl Checker {
 
     fn condition(&mut self, ptr: &str, s: &str, ctx: Ctx) {
         match path::parse_condition(s) {
-            Ok((_, p)) => self.check_path(ptr, &p, ctx),
+            Ok((_, p)) => self.check_path(ptr, &p, ctx, false),
             Err(e) => self.error(ptr, e, Some("`path` or `!path`".into())),
         }
     }
@@ -260,11 +269,21 @@ impl Checker {
             Ok(pieces) => {
                 for p in pieces {
                     if let path::Piece::Path(p) = p {
-                        self.check_path(ptr, &p, ctx);
+                        self.check_path(ptr, &p, ctx, true);
                     }
                 }
             }
             Err(e) => self.error(ptr, e, Some("text with `{{ path }}` placeholders".into())),
+        }
+    }
+
+    /// Notes what a `{{ path }}` text that is not validated reads (see
+    /// [`DataUses`]).
+    fn note_template(&mut self, s: &str) {
+        for piece in path::parse_template(s).unwrap_or_default() {
+            if let path::Piece::Path(p) = piece {
+                self.uses.note(&p, true);
+            }
         }
     }
 
@@ -600,6 +619,9 @@ impl Checker {
                 if let Some(a) = &t.active {
                     self.condition(&format!("{p}/active"), a, ctx);
                 }
+                if let Some(s) = &t.tooltip {
+                    self.note_template(s);
+                }
                 let mut ok = true;
                 for (i, e) in t.items.iter().enumerate() {
                     let ep = format!("{p}/items/{i}");
@@ -615,7 +637,7 @@ impl Checker {
                         );
                     }
                     if let Some(f) = &e.for_each {
-                        self.path(&format!("{ep}/for_each"), f, ctx);
+                        self.path(&format!("{ep}/for_each"), f, ctx, false);
                     }
                     let ectx = if e.for_each.is_some() {
                         Ctx::Template
@@ -653,17 +675,18 @@ impl Checker {
                 if ctx == Ctx::Template {
                     self.error(p, "virtual_list cannot be used inside a template", None);
                 }
-                self.path(&format!("{p}/items"), &t.items, ctx);
+                self.path(&format!("{p}/items"), &t.items, ctx, false);
                 NodeKind::VirtualList(t)
             }
             "raw_json" => {
                 let t: RawJsonProps = self.props(p, &ty, &props)?;
-                self.path(&format!("{p}/value"), &t.value, ctx);
+                self.path(&format!("{p}/value"), &t.value, ctx, true);
                 NodeKind::RawJson(t)
             }
             "images" => {
                 let t: ImagesProps = self.props(p, &ty, &props)?;
-                self.path(&format!("{p}/value"), &t.value, ctx);
+                // The images are read from the blocks below it.
+                self.path(&format!("{p}/value"), &t.value, ctx, true);
                 NodeKind::Images(t)
             }
             "collapsible" => {
@@ -710,7 +733,7 @@ impl Checker {
                 if ctx == Ctx::Template {
                     self.error(p, "select cannot be used inside a template", None);
                 }
-                self.path(&format!("{p}/options"), &t.options, ctx);
+                self.path(&format!("{p}/options"), &t.options, ctx, true);
                 if let Some(d) = &t.default {
                     self.template_string(&format!("{p}/default"), d, ctx);
                 }
@@ -796,7 +819,10 @@ pub fn prop_names<T: JsonSchema>() -> Vec<String> {
 
 /// Validates a definition file's text.
 pub fn check(text: &str) -> Checked {
-    let mut c = Checker { issues: Vec::new() };
+    let mut c = Checker {
+        issues: Vec::new(),
+        uses: DataUses::NONE,
+    };
     let root: Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(e) => {
@@ -940,9 +966,15 @@ pub fn check(text: &str) -> Checked {
         }
     }
     let has_errors = c.issues.iter().any(|i| i.severity == Severity::Error);
+    c.uses.untemplated(&templates);
+    let uses = c.uses;
     Checked {
         definition: match (has_errors, layout) {
-            (false, Some(layout)) => Some(Definition { layout, templates }),
+            (false, Some(layout)) => Some(Definition {
+                layout,
+                templates,
+                uses,
+            }),
             _ => None,
         },
         issues: c.issues,
@@ -1401,7 +1433,8 @@ struct SessionRowData {
     started: Option<String>,
     /// This is the open session.
     selected: bool,
-    /// The babysit list row as is.
+    /// The babysit list row as is. Only when the definition reads it (see
+    /// ui-definition.md).
     raw: Value,
 }
 
@@ -1412,7 +1445,8 @@ struct DeckData {
     list_error: Option<String>,
     /// `babysit hosts` failed (only `local` is offered).
     hosts_error: Option<String>,
-    /// The first list poll has finished.
+    /// Every known host (`local` and `babysit hosts`) has reported its list
+    /// or an error at least once.
     list_loaded: bool,
     /// A started action is in progress (e.g. starting a session).
     busy: Option<String>,
@@ -1557,6 +1591,7 @@ struct ItemData {
     /// assistant: thinking text.
     thinking: Option<String>,
     /// assistant: content blocks (`{type: text|thinking|toolCall, ...}`).
+    /// Only when the definition reads them (see ui-definition.md).
     blocks: Option<Vec<Value>>,
     /// assistant: still streaming.
     streaming: Option<bool>,
@@ -1582,7 +1617,7 @@ struct ItemData {
     grouped: Option<bool>,
     records: Option<Vec<Value>>,
     /// tool: the tool call id, tool name and arguments (`Null` while they
-    /// stream).
+    /// stream; `args` only when the definition reads it, see ui-definition.md).
     tool_call_id: Option<String>,
     tool_name: Option<String>,
     args: Option<Value>,
@@ -1601,7 +1636,8 @@ struct ItemData {
     interrupted: Option<bool>,
     /// tool: finished without an error.
     succeeded: Option<bool>,
-    /// tool: latest partial result and final result as sent by pi.
+    /// tool: latest partial result and final result as sent by pi. Only
+    /// when the definition reads them (see ui-definition.md).
     partial: Option<Value>,
     result: Option<Value>,
     /// tool: text of the result (or partial result), at most 200 lines.
@@ -1694,6 +1730,52 @@ mod tests {
         let c = check(DEFAULT_DEFINITION);
         assert!(c.issues.is_empty(), "{:#?}", c.issues);
         assert!(c.ok());
+    }
+
+    /// The optional fields a definition reads; definitions that read them
+    /// are valid and get them.
+    #[test]
+    fn definitions_name_the_optional_fields_they_read() {
+        let uses = |text: &str| check(text).definition.expect("valid").uses;
+        // The default reads tool results only for their images.
+        assert_eq!(
+            uses(DEFAULT_DEFINITION),
+            DataUses {
+                result: true,
+                ..DataUses::NONE
+            }
+        );
+        let def = |tool: &str, menu: &str| {
+            format!(
+                r#"{{"version": 1, "layout": {{"id": "root", "type": "column", "children": [
+                    {{"id": "l", "type": "virtual_list", "items": "$.current.items"}},
+                    {{"id": "m", "type": "menu_button", "icon": "filter", "tooltip": "{menu}", "items": [{{"label": "x"}}]}}
+                ]}}, "templates": [
+                    {{"name": "t", "match": {{"kind": "tool"}}, "layout": {{"id": "t", "type": "text", "text": "{tool}"}}}},
+                    {{"name": "a", "match": {{"kind": "assistant"}}, "layout": {{"id": "a", "type": "text", "text": "{{{{ item.text }}}}"}}}},
+                    {{"name": "s", "match": {{"kind": "session"}}, "layout": {{"id": "s", "type": "text", "text": "{{{{ item.id }}}}"}}}}
+                ]}}"#
+            )
+        };
+        assert_eq!(uses(&def("{{ item.summary }}", "")), DataUses::NONE);
+        assert_eq!(
+            uses(&def("{{ item.result.content }}", "")),
+            DataUses {
+                result: true,
+                ..DataUses::NONE
+            }
+        );
+        // Menu tooltips are interpolated too.
+        assert_eq!(
+            uses(&def("", "{{ $.sessions[0].raw.cmd }}")),
+            DataUses {
+                session_raw: true,
+                ..DataUses::NONE
+            }
+        );
+        // Items without a template are shown whole.
+        let untemplated = r#"{"version": 1, "layout": {"id": "l", "type": "virtual_list", "items": "$.current.items"}}"#;
+        assert_eq!(uses(untemplated), DataUses::ALL);
     }
 
     fn pointers(text: &str) -> Vec<(Severity, String)> {

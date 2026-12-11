@@ -130,12 +130,14 @@ pub fn short_time(rfc3339: &str) -> String {
 /// `read_only`, `host`, `id`, `title` (null without one), `label` (the
 /// title, else the id), `namespace`, `command` (one line), `cwd`,
 /// `state`, `running`, `failed`, `can_stop`, `stop_pending`, `exit_code`,
-/// `started_at`, `started` (short form), `selected` and `raw` (the babysit
-/// row).
+/// `started_at`, `started` (short form), `selected` and, with `with_raw`,
+/// `raw` (the babysit row; large, so only when a definition reads it, see
+/// [`crate::ui::DataUses`]).
 pub fn session_rows<'a>(
     list: impl IntoIterator<Item = &'a SessionInfo>,
     selected: Option<&SessionRef>,
     stop_pending: Option<&SessionRef>,
+    with_raw: bool,
 ) -> Vec<Value> {
     let mut rows: Vec<&SessionInfo> = list.into_iter().collect();
     // RFC 3339 UTC timestamps sort as strings; rows without one go last.
@@ -151,7 +153,7 @@ pub fn session_rows<'a>(
             let is_selected = is(selected);
             let pending = is(stop_pending);
             let kind = classify(s);
-            json!({
+            let mut row = json!({
                 "key": format!("{}/{}", s.host, s.id),
                 "kind": "session",
                 "session_kind": kind.as_str(),
@@ -182,8 +184,11 @@ pub fn session_rows<'a>(
                 "started_at": s.started_at,
                 "started": s.started_at.as_deref().map(short_time),
                 "selected": is_selected,
-                "raw": s.raw,
-            })
+            });
+            if with_raw {
+                row["raw"] = s.raw.clone();
+            }
+            row
         })
         .collect()
 }
@@ -210,6 +215,7 @@ pub fn sidebar_items(
     collapsed: &[String],
     selected: Option<&SessionRef>,
     stop_pending: Option<&SessionRef>,
+    with_raw: bool,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     for host in hosts {
@@ -217,6 +223,7 @@ pub fn sidebar_items(
             shown.iter().copied().filter(|s| &s.host == host),
             selected,
             stop_pending,
+            with_raw,
         );
         let is_collapsed = collapsed.contains(host);
         out.push(json!({
@@ -253,7 +260,7 @@ mod tests {
         .unwrap();
         let shown: Vec<&SessionInfo> = list.iter().collect();
         let hosts = vec!["local".to_owned(), "ts://a".to_owned(), "ts://b".to_owned()];
-        let items = sidebar_items(&shown, &hosts, &[], None, None);
+        let items = sidebar_items(&shown, &hosts, &[], None, None, true);
         let keys: Vec<&str> = items.iter().map(|i| i["key"].as_str().unwrap()).collect();
         assert_eq!(
             keys,
@@ -271,7 +278,7 @@ mod tests {
         assert_eq!(items[2]["count"], 2);
         assert_eq!(items[5]["empty"], true);
 
-        let items = sidebar_items(&shown, &hosts, &["ts://a".to_owned()], None, None);
+        let items = sidebar_items(&shown, &hosts, &["ts://a".to_owned()], None, None, true);
         let keys: Vec<&str> = items.iter().map(|i| i["key"].as_str().unwrap()).collect();
         assert_eq!(
             keys,
@@ -293,7 +300,12 @@ mod tests {
         .unwrap();
         let sel = SessionRef::new("ts://a", "old");
         let pending = SessionRef::new("local", "new");
-        let rows = session_rows(&list, Some(&sel), Some(&pending));
+        let rows = session_rows(&list, Some(&sel), Some(&pending), true);
+        assert!(
+            session_rows(&list, None, None, false)[0]
+                .get("raw")
+                .is_none()
+        );
         let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["new", "old", "nostamp"]);
         assert_eq!(rows[0]["key"], "local/new");
@@ -403,7 +415,7 @@ mod tests {
     #[test]
     fn recorded_list_has_every_kind() {
         let list = parse_list(ALL_KINDS).unwrap();
-        let rows = session_rows(&list, None, None);
+        let rows = session_rows(&list, None, None, true);
         let kind_of =
             |id: &str| rows.iter().find(|r| r["id"] == id).unwrap()["session_kind"].clone();
         assert_eq!(kind_of("d632eb0a"), "deck");

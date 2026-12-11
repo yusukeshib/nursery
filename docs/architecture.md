@@ -29,11 +29,18 @@ check with `ui check` and `ui render`, which renders recorded data or, with
   - `engine`: owns the session list, the open session, its transcript,
     filters, notices and the actions, and builds the data model (`$`). It
     runs on its own thread with a single-threaded executor.
-  - `engine::protocol`: requests (`state`, `subscribe`, `action`,
+  - `engine::protocol`: requests (`state`, `subscribe`, `action`, `uses`,
     `screenshot`), responses and events. A subscription gets a snapshot,
     then patches: `set` for a changed key, `splice` for the long lists
     (transcript items, sessions, log lines). Patches are coalesced (at most
-    about 30 per second).
+    about 30 per second). They are built from what changed, not by
+    rebuilding and diffing all of `$`: the session list and filter only
+    when the list, filter, hosts, selection or pending Stop changed, and
+    only the transcript items the reducer changed (each item has a
+    revision), with
+    the same result as the full diff (checked in every engine test).
+    `uses` names the large raw fields the window's definition reads; the
+    others are left out of `$`.
   - `reducer`: turns pi RPC records into transcript items; pure and tested
     against recorded sessions.
   - `ui`: the UI definition model, validation and bindings (see
@@ -58,10 +65,14 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
     a subagent, ask its parent.
   - `process`: anything else. Read-only Log and Screen views.
 - **The list** follows one `babysit events` stream per host (a snapshot, then
-  changes), applied every 0.5 s; the host list is re-read every 60 s. If
-  events are unavailable it falls back to polling `babysit list
-  --all-hosts`. `babysit events` ends when its stdin closes, so nursery keeps
-  that pipe open. Each row's `status` from babysit is shown as is (`dead`
+  changes). `local` starts at once; the other hosts once `babysit hosts`
+  answers (re-read every 60 s). Each host's first snapshot is shown at
+  once; later changes are applied every 0.5 s. The list counts as loaded
+  (`$.deck.list_loaded`) once every known host has reported its snapshot
+  or an error. If events are unavailable it falls back to polling
+  `babysit list --all-hosts`. `babysit events` ends when its stdin closes,
+  so nursery keeps that pipe open. Rows are shared (`Arc`) between the
+  host watchers and the engine, not copied. Each row's `status` from babysit is shown as is (`dead`
   when the owner died without recording an exit); for older babysit it is
   derived from `state` and `alive`.
 - **Opening a deck session**: `status` gives the output size O, `attach
@@ -70,7 +81,9 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   has read, so nothing is lost or duplicated.
 - **Opening a read-only session**: `babysit log --raw --follow` from the
   last 256 KiB, so even multi-megabyte subagents open in about a second.
-  Scrolling to the top reads the previous 256 KiB and keeps the position.
+  Scrolling to the top reads the previous 256 KiB and keeps the position;
+  the transcript is rebuilt from the raw lines read so far, which the
+  engine keeps as bytes (not parsed).
   Nothing is ever written to a read-only session.
 - **Stop** runs `babysit kill` only from an explicit action. Sessions nursery
   did not start need a second, confirming Stop. Closing the window never

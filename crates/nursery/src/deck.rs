@@ -149,6 +149,8 @@ impl DeckView {
             _subscriptions: vec![appearance, activation],
         };
         if let Some(engine) = engine {
+            // Before subscribing: the snapshot has only the fields in use.
+            engine.set_uses(view.definition.uses);
             let mut rx = engine.subscribe();
             // The snapshot comes at once. Data first: textareas take their
             // initial `value` from it.
@@ -203,6 +205,11 @@ impl DeckView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(engine) = &self.engine
+            && definition.uses != self.definition.uses
+        {
+            engine.set_uses(definition.uses);
+        }
         self.definition = Rc::new(definition);
         self.ui_errors = errors;
         self.compose();
