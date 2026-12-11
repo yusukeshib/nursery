@@ -27,12 +27,16 @@ release build). `cargo run`, a local `scripts/bundle.sh` build (its
 `CFBundleVersion` is the Cargo version) and a translocated copy never
 check.
 
-- **Check**: 15 s after launch and then every 6 hours, nursery asks the
-  GitHub API (unauthenticated) for the `releases/latest` of
-  `yusukeshib/nursery`. Drafts, prereleases and tags other than
-  `v0.1.<N>` are ignored; N is compared with the running bundle's
-  `CFBundleVersion`. When offline or rate limited it retries quietly after
-  15 minutes, doubling up to 6 hours.
+- **Check**: 15 s after launch and then every 30 minutes (releases are
+  cut on every merge), nursery asks the GitHub API (unauthenticated) for
+  the `releases/latest` of `yusukeshib/nursery`. It also checks when the
+  window becomes active and the last successful check is 30 minutes old
+  or older (for example after the Mac slept), at most once every 5
+  minutes. Drafts, prereleases and tags other than `v0.1.<N>` are
+  ignored; N is compared with the running bundle's `CFBundleVersion`.
+  When offline or rate limited it retries quietly after 15 minutes, then
+  every 30 minutes. That stays well below GitHub's limit of 60
+  unauthenticated requests an hour per IP.
 - **Download and verify**: a newer release's `nursery-0.1.<N>-arm64.dmg`
   is downloaded in the background into `~/Library/Caches/nursery/updates`
   (size and SHA-256 from the API checked), mounted read-only
