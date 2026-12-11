@@ -168,8 +168,13 @@ pub enum ActionSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<String>,
     },
-    /// Send `abort`.
+    /// Interrupt the run as pi's TUI does (Esc): send `clear_queue`, then
+    /// `abort`; the queued steering and follow-up messages go back to the
+    /// composer (before its text).
     Abort {},
+    /// Put the queued steering and follow-up messages back in the composer
+    /// (before its text) without interrupting: `clear_queue` (pi's Alt+Up).
+    Dequeue {},
     /// Open a session: `session` (and `host`), or the template item's
     /// `host`/`id`. Closes the previously open session's connection (the
     /// session keeps running). Deck sessions get full control; pi_rpc
@@ -844,6 +849,13 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
                 id: s.id,
             })
         }
+        ActionSpec::Dequeue {} => {
+            let s = open()?;
+            Engine(Action::Dequeue {
+                host: s.host,
+                id: s.id,
+            })
+        }
         ActionSpec::SendRpc { rpc } => {
             let rpc = path::interpolate_value(rpc, scope);
             let s = open()?;
@@ -978,6 +990,7 @@ mod tests {
             [
                 "send_prompt",
                 "abort",
+                "dequeue",
                 "open_session",
                 "new_session",
                 "begin_new_session",
@@ -1438,6 +1451,13 @@ mod tests {
         assert_eq!(
             resolve(&spec(json!("abort")), cx(scope, None)),
             Err("abort: no session is open".into())
+        );
+        assert_eq!(
+            engine(resolve(&spec(json!("dequeue")), cx(scope, Some(&current)))),
+            Action::Dequeue {
+                host: "local".into(),
+                id: "s".into()
+            }
         );
         assert_eq!(
             engine(resolve(

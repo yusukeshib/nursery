@@ -1634,7 +1634,7 @@ mod tests {
             &at(0, ""),
             w,
             "unknown action `stop_sesion`; the node renders as unsupported; did you mean `stop_session`?",
-            "send_prompt, abort, open_session",
+            "send_prompt, abort, dequeue, open_session",
         );
         has(&at(1, "/name"), w, "unknown action `teleport`", "set_view");
         has(&at(2, "/cwd"), e, "`abort` takes no `cwd`", "no arguments");

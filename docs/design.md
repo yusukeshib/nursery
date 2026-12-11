@@ -44,8 +44,9 @@ Decide details from these.
   remembered across restarts.
 - Translucent sidebar unified with the titlebar; 28 pt rows; the selection
   is a rounded accent highlight.
-- Standard keys: ⌘N new session, ⌘F filter, Esc closes a sheet or the
-  image preview, ⌘. aborts, ⌘C copies selected text, ⌘+ / ⌘- / ⌘0 text
+- Standard keys: ⌘N new session, ⌘F filter, Esc closes a sheet, a menu or the
+  image preview, and otherwise, in the composer during a run, interrupts
+  it (as ⌘. does), ⌘C copies selected text, ⌘+ / ⌘- / ⌘0 text
   size.
 
 ## Layout
@@ -99,7 +100,15 @@ Decide details from these.
   click outside the image or the close button closes it. A read-only
   session shows a note where the composer would be.
 - **Composer**: a text field that grows with its text up to 8 lines, then
-  scrolls. Return sends; ⇧Return and ⌥Return insert a line break; pasted
+  scrolls. During a run, messages sent steer it; pi queues them, and the
+  composer lists them above it as pi's terminal interface does
+  (`Steering: …`, `Follow-up: …`, then `↳ ⌥↑ to edit all queued
+  messages`). Interrupt (the button, Esc or ⌘.) works as pi's Esc: the
+  queued messages are taken back (`clear_queue`) before the run is
+  aborted, so no new turn starts with them, and they return to the
+  composer, before the text it holds, separated by blank lines, the
+  cursor at the end. ⌥↑ takes them back the same way without
+  interrupting. Return sends; ⇧Return and ⌥Return insert a line break; pasted
   text keeps its lines. Besides the standard macOS text keys it has the
   readline (Emacs) keys pi's terminal interface has: ⌃A / ⌃E line start /
   end, ⌃B / ⌃F and ⌥B / ⌥F a character / word back / forward, ⌃D delete

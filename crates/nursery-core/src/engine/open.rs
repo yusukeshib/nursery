@@ -21,11 +21,13 @@ use serde_json::{Value, json};
 
 use super::{Engine, Reply};
 use crate::framing::Frame;
-use crate::protocol::{Line, StreamingBehavior, command};
+use crate::protocol::{Kind, Line, Response, StreamingBehavior, command};
 use crate::reducer::{NoticeLevel, Transcript, apply};
 use crate::screen::Screen;
 use crate::sessions::{SessionKind, classify};
-use crate::sync::{Command, ConnState, Update, gap_source, line_source, run_session};
+use crate::sync::{
+    Command, ConnState, Update, client_prefix, gap_source, line_source, run_session,
+};
 use crate::tail::{LogBuffer, TRANSCRIPT_STEP_BYTES, TailMode, fetch_earlier, run_tail};
 use crate::transport::{SessionInfo, SessionRef, SessionStatus, Transport as _};
 
@@ -127,6 +129,9 @@ pub(super) enum Body {
     Deck {
         /// To the driver, which writes them while attached.
         commands: mpsc::UnboundedSender<Command>,
+        /// Commands whose response the engine waits for (`clear_queue`),
+        /// by id. Dropped with the session: the waiters then give up.
+        awaiting: HashMap<String, oneshot::Sender<Response>>,
     },
     /// A read-only transcript replayed from the session's output, with
     /// load earlier: `pi_rpc` sessions, and deck sessions that do not run
@@ -178,7 +183,10 @@ impl Body {
         if conn.control {
             // Without a driver (`ui render`): nothing reads the commands.
             let commands = commands.unwrap_or_else(|| mpsc::unbounded().0);
-            Body::Deck { commands }
+            Body::Deck {
+                commands,
+                awaiting: HashMap::new(),
+            }
         } else if conn.kind == SessionKind::Process {
             Body::Process(Process {
                 view: ProcessView::Log,
@@ -528,6 +536,13 @@ impl Engine {
                 (Update::Reset { .. }, _) => conn.state = ConnState::Live,
                 (Update::Offset(o), _) => conn.offset = *o,
                 (Update::LogLine(text), Body::Process(p)) => p.log.push(text.clone()),
+                (Update::Line(Line::Json(r)), Body::Deck { awaiting, .. }) => {
+                    if let Kind::Response(resp) = &r.kind
+                        && let Some(tx) = resp.id.as_ref().and_then(|id| awaiting.remove(id))
+                    {
+                        let _ = tx.send(resp.clone());
+                    }
+                }
                 _ => {}
             }
             if let Update::State(s) = u {
@@ -664,33 +679,113 @@ impl Engine {
     /// would have shown its effect). An `extension_ui_response` marks its
     /// dialog as answered once written.
     pub(super) fn send(&mut self, cmd: Value, reply: Reply) {
-        let ty = cmd
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("command")
-            .to_owned();
+        let ty = command_type(&cmd);
+        match self.submit(&cmd) {
+            Ok(written) => self.sending(cmd, ty, written, reply),
+            Err(text) => self.done(reply, Err(text)),
+        }
+    }
+
+    /// Gives a pi command to the open deck session's driver; the receiver
+    /// says whether it was written. Refused (see [`Self::send`]) with the
+    /// error, shown as a transcript notice when a session is open.
+    fn submit(&mut self, cmd: &Value) -> Result<oneshot::Receiver<Result<(), String>>, String> {
+        let ty = command_type(cmd);
         let Some(open) = self.open.as_mut() else {
-            return self.done(reply, Err(format!("no session is open: {ty} not sent")));
+            return Err(format!("no session is open: {ty} not sent"));
         };
         let refused = match &open.body {
-            _ if !open.conn.control => Some(format!("read-only session: {ty} not sent")),
-            _ if !open.conn.is_live() => Some(format!(
-                "not connected ({}): {ty} not sent",
-                open.conn.status().1
-            )),
-            Body::Deck { commands } => {
+            _ if !open.conn.control => format!("read-only session: {ty} not sent"),
+            _ if !open.conn.is_live() => {
+                format!("not connected ({}): {ty} not sent", open.conn.status().1)
+            }
+            Body::Deck { commands, .. } => {
                 let (command, written) = Command::new(cmd.clone());
                 match commands.unbounded_send(command) {
-                    Ok(()) => return self.sending(cmd, ty, written, reply),
-                    Err(_) => Some(format!("not connected: {ty} not sent")),
+                    Ok(()) => return Ok(written),
+                    Err(_) => format!("not connected: {ty} not sent"),
                 }
             }
-            Body::Replay(_) | Body::Process(_) => Some(format!("not connected: {ty} not sent")),
+            Body::Replay(_) | Body::Process(_) => format!("not connected: {ty} not sent"),
         };
-        let text = refused.expect("sent or refused");
         open.transcript
-            .push_notice(NoticeLevel::Warning, text.clone());
-        self.done(reply, Err(text))
+            .push_notice(NoticeLevel::Warning, refused.clone());
+        Err(refused)
+    }
+
+    /// Takes the queued steering and follow-up messages out of the open
+    /// session with `clear_queue`, then, when `abort`, sends `abort` (also
+    /// when `clear_queue` fails), as pi's TUI does on Esc (`abort` alone
+    /// would go on with the queued messages). Replies with the texts taken
+    /// (see [`super::Action::Abort`] and [`super::Action::Dequeue`]).
+    pub(super) fn take_queue(&mut self, abort: bool, reply: Reply) {
+        let id = clear_queue_id();
+        let mut cmd = command::clear_queue();
+        cmd["id"] = json!(id);
+        let cleared = self.submit(&cmd).map(|written| {
+            let (tx, rx) = oneshot::channel();
+            if let Some(OpenSession {
+                body: Body::Deck { awaiting, .. },
+                ..
+            }) = self.open.as_mut()
+            {
+                awaiting.insert(id.clone(), tx);
+            }
+            (written, rx)
+        });
+        if !abort && let Err(e) = &cleared {
+            return self.done(reply, Err(e.clone()));
+        }
+        let aborted = abort.then(|| self.submit(&command::abort()));
+        let session = self.current_ref();
+        self.spawn_task(|weak| async move {
+            // Refusals are notices already; failures after that become ones.
+            let mut notices = Vec::new();
+            let queue = match cleared {
+                Ok((written, rx)) => queue_response(written, rx).await.map_err(|why| {
+                    let text = format!("clear_queue failed: {why}");
+                    notices.push(text.clone());
+                    text
+                }),
+                Err(e) => Err(e),
+            };
+            let aborted = match aborted {
+                None => Ok(()),
+                Some(Err(e)) => Err(e),
+                Some(Ok(written)) => written
+                    .await
+                    .unwrap_or_else(|_| Err("not connected: not sent".into()))
+                    .map_err(|why| {
+                        let text = format!("abort not sent: {why}");
+                        notices.push(text.clone());
+                        text
+                    }),
+            };
+            let Some(e) = weak.upgrade() else { return };
+            let mut e = e.borrow_mut();
+            let still_open = e.current_ref() == session;
+            if let Some(open) = e.open.as_mut().filter(|_| still_open) {
+                if let Body::Deck { awaiting, .. } = &mut open.body {
+                    awaiting.remove(&id);
+                }
+                for text in notices {
+                    open.transcript.push_notice(NoticeLevel::Warning, text);
+                }
+            }
+            // The texts taken from the queue go back to the client even
+            // when `abort` failed: pi no longer has them. Without any, the
+            // interrupt failed only when `abort` did.
+            let result = match (queue, aborted) {
+                (Ok((steering, follow_up)), _) if !steering.is_empty() || !follow_up.is_empty() => {
+                    Ok(json!({"steering": steering, "follow_up": follow_up}))
+                }
+                (_, Err(why)) => Err(why),
+                (Err(why), Ok(())) if !abort => Err(why),
+                _ => Ok(json!({"steering": [], "follow_up": []})),
+            };
+            e.done(reply, result);
+        })
+        .detach();
     }
 
     /// Waits for a command given to the driver to be written, then replies.
@@ -907,6 +1002,66 @@ impl History {
         }
         apply_others(t, usize::MAX);
     }
+}
+
+/// How long [`Engine::take_queue`] waits for the `clear_queue` response.
+const QUEUE_RESPONSE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(5)
+};
+
+/// A command's `type`, for messages.
+fn command_type(cmd: &Value) -> String {
+    cmd.get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("command")
+        .to_owned()
+}
+
+/// A `clear_queue` id no other command (of any client) has: its response
+/// is matched by it.
+fn clear_queue_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-clear-queue-{n}", client_prefix())
+}
+
+/// The steering and follow-up texts a `clear_queue` took, once it was
+/// written and pi answered (within [`QUEUE_RESPONSE_TIMEOUT`]).
+async fn queue_response(
+    written: oneshot::Receiver<Result<(), String>>,
+    response: oneshot::Receiver<Response>,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    written
+        .await
+        .unwrap_or_else(|_| Err("not connected: not sent".into()))
+        .map_err(|why| format!("not sent: {why}"))?;
+    let timeout = async {
+        Timer::after(QUEUE_RESPONSE_TIMEOUT).await;
+        None
+    };
+    let response = async { response.await.ok() };
+    let resp = futures::future::select(Box::pin(response), Box::pin(timeout))
+        .await
+        .factor_first()
+        .0
+        .ok_or("no response")?;
+    if !resp.success {
+        return Err(resp.error.unwrap_or_else(|| "failed".into()));
+    }
+    let texts = |key: &str| -> Vec<String> {
+        resp.data
+            .as_ref()
+            .and_then(|d| d.get(key))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    Ok((texts("steering"), texts("followUp")))
 }
 
 /// The lines of [`History::bytes`] (each is followed by a LF).

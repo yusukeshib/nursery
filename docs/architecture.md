@@ -158,9 +158,15 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   was last listed. An entry whose session has not been listed for 7 days
   is dropped, but only while its host's list is read without an error,
   so an unreachable host keeps its sessions' colors.
-- **Actions on the open session** (`send_prompt`, `abort`, `send_rpc`,
-  `set_view`, `load_earlier`) name the session the window shows; the
-  engine refuses them when another session is open by then.
+- **Actions on the open session** (`send_prompt`, `abort`, `dequeue`,
+  `send_rpc`, `set_view`, `load_earlier`) name the session the window
+  shows; the engine refuses them when another session is open by then.
+- **Interrupt** (`abort`) is pi's Esc: the engine sends `clear_queue`,
+  then `abort` (also when `clear_queue` fails, since `abort` alone goes on
+  with the queued messages), and answers with the texts `clear_queue`
+  took (matched to its response by a command id of the engine's own;
+  none after 5 s without one). `dequeue` (pi's ⌥↑) sends only
+  `clear_queue`. The window puts the texts back in the composer.
 - **Stop** runs `babysit kill` only from an explicit action. Sessions nursery
   does not control need a second, confirming Stop; a confirming Stop less
   than 500 ms after the first is the second click of a double-click and is

@@ -869,6 +869,102 @@ fn cancel_answers_an_extension_dialog() {
     assert!(path::condition(&cond, Scope::new(&d).with_item(&item)));
 }
 
+impl Deck {
+    /// Runs an action on the open session, answering its `clear_queue` with
+    /// `steering` and `follow_up` (`None`: never answered) while it waits.
+    fn act_answering_queue(
+        &self,
+        name: &str,
+        answer: Option<(Value, Value)>,
+    ) -> Result<Value, String> {
+        let d = self.data();
+        let action: Action = serde_json::from_value(json!({
+            "name": name, "host": d["session"]["host"], "id": d["session"]["id"]}))
+        .unwrap();
+        let before = writes_of(&self.fake, "clear_queue").len();
+        let reply = self.h.action(action);
+        if let Some((steering, follow_up)) = answer {
+            self.wait("the clear_queue", |f| {
+                writes_of(f, "clear_queue").len() > before
+            });
+            let id = writes_of(&self.fake, "clear_queue")[before]["id"].clone();
+            self.inject(vec![line(json!({"id": id, "type": "response",
+                "command": "clear_queue", "success": true,
+                "data": {"steering": steering, "followUp": follow_up}}))]);
+        }
+        futures::executor::block_on(reply)
+    }
+}
+
+/// Interrupting sends `clear_queue`, then `abort` (as pi's TUI does on
+/// Esc; `abort` alone would go on with the queued messages), and replies
+/// with the texts taken from the queue. `dequeue` takes them without
+/// aborting.
+#[test]
+fn interrupt_clears_the_queue_then_aborts() {
+    let fake = Fake::new();
+    let deck = Deck::new(&fake);
+    deck.open("local", "s1");
+    deck.inject(vec![
+        Update::Reset { messages: vec![] },
+        line(json!({"type": "agent_start"})),
+    ]);
+    assert_eq!(deck.data()["session"]["can_abort"], true);
+
+    let r = deck
+        .act_answering_queue("abort", Some((json!(["one"]), json!(["two"]))))
+        .unwrap();
+    assert_eq!(r["steering"], json!(["one"]));
+    assert_eq!(r["follow_up"], json!(["two"]));
+    let kinds: Vec<Value> = fake.log(|l| {
+        l.writes
+            .iter()
+            .map(|(_, v)| v["type"].clone())
+            .filter(|t| t == "clear_queue" || t == "abort")
+            .collect()
+    });
+    assert_eq!(kinds, [json!("clear_queue"), json!("abort")]);
+    // The id is this client's own, so only its response is taken.
+    let id = writes_of(&fake, "clear_queue")[0]["id"].clone();
+    assert!(id.as_str().unwrap().starts_with("nursery-"), "{id}");
+
+    // No answer to clear_queue: aborted anyway, nothing to restore, and
+    // the failure is a notice.
+    let r = deck.act_answering_queue("abort", None).unwrap();
+    assert_eq!(r["steering"], json!([]));
+    assert_eq!(r["follow_up"], json!([]));
+    assert_eq!(writes_of(&fake, "abort").len(), 2);
+    assert!(
+        deck.data()["current"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["text"] == "clear_queue failed: no response"),
+    );
+
+    // Dequeue: clear_queue only.
+    let r = deck
+        .act_answering_queue("dequeue", Some((json!(["a", "b"]), json!([]))))
+        .unwrap();
+    assert_eq!(r["steering"], json!(["a", "b"]));
+    assert_eq!(writes_of(&fake, "clear_queue").len(), 3);
+    assert_eq!(writes_of(&fake, "abort").len(), 2);
+    // A dequeue pi does not answer fails.
+    let e = deck.act_answering_queue("dequeue", None).unwrap_err();
+    assert_eq!(e, "clear_queue failed: no response");
+
+    // Not connected: both refused.
+    deck.inject(vec![Update::State(ConnState::Reconnecting { offset: 1 })]);
+    let e = deck.act_answering_queue("abort", None).unwrap_err();
+    assert!(
+        e.starts_with("not connected") && e.ends_with("abort not sent"),
+        "{e}"
+    );
+    let e = deck.act_answering_queue("dequeue", None).unwrap_err();
+    assert!(e.ends_with("clear_queue not sent"), "{e}");
+    assert_eq!(writes_of(&fake, "abort").len(), 2);
+}
+
 #[test]
 fn prompts_are_sent_only_while_connected() {
     let fake = Fake::new();
