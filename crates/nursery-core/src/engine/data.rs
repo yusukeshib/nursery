@@ -14,11 +14,11 @@ use serde_json::Value;
 
 use super::open::{Body, OpenSession};
 use super::{Connection, Engine, Options, SessionHeader, View};
-use crate::reducer::data::{ExtensionData, FooterData, ItemData, QueueData};
-use crate::reducer::{NoticeLevel, Transcript};
+use crate::pi::reducer::data::{ExtensionData, FooterData, ItemData, QueueData};
+use crate::pi::reducer::{NoticeLevel, Transcript};
+use crate::pi::sync::{ConnState, exit_text};
 use crate::screen::Screen;
 use crate::sessions::{self, SessionKind};
-use crate::sync::{ConnState, exit_text};
 use crate::tail::LogData;
 use crate::transport::{SessionInfo, SessionState};
 use crate::ui::DataUses;
@@ -289,7 +289,7 @@ pub struct CurrentData<'a> {
     /// Last `get_state` data from pi.
     state: &'a Value,
     /// pi's footer status line (tokens, cache, cost, context, model).
-    stats: crate::stats::StatsData,
+    stats: crate::pi::stats::StatsData,
     /// What extensions set with setStatus / setWidget / setTitle.
     extension: ExtensionData<'a>,
     /// The status line under the composer: pi's stats, then the

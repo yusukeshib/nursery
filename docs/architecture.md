@@ -58,8 +58,14 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     the header against the `$` it comes with).
     `uses` names the large raw fields the window's definition reads; the
     others are left out of `$`.
-  - `reducer`: turns pi RPC records into transcript items; pure and tested
-    against recorded sessions.
+  - `pi`: what nursery knows about `pi --mode rpc` sessions: `pi::rpc`
+    (the tolerant pi RPC record types and command builders, the pi wire
+    protocol, unrelated to `engine::protocol`), `pi::sync` (opening a deck
+    session that runs), `pi::reducer` (turns pi RPC records into
+    transcript items; pure and tested against recorded sessions) and
+    `pi::stats` (pi's footer status line). `tail` replays read-only
+    sessions (transcripts and process logs) and `watch` keeps the session
+    list current.
   - `ui`: the UI definition model (`model`), validation (`check`, which
     resolves every binding path against the data model), the data model's
     schema (from the types `$` is built from) and shape (`data`), the
@@ -91,7 +97,16 @@ check with `ui check` and `ui render`, which renders recorded data or, with
   definition: keys (`shortcut`, `shortcuts`, a textarea's `keys`), a
   list's `on_reach_start`
   (the transcript's `load_earlier`), a sheet's `focus`. Appearance comes
-  from `style.rs` (see [design.md](design.md)).
+  from `style.rs` (see [design.md](design.md)). The window is
+  `window::WindowView`; `window.rs` follows the engine's events, composes
+  `$.view` and renders, and the rest is by concern: `lists` (list states
+  kept in line with `$`), `widgets` (textarea and select states and
+  their actions), `actions` (running definition actions and handling the
+  answers), `overlays` (sheets, image preview, context menu), `keys`
+  (key bindings and menus), `focus` (the composer's focus), `editing`
+  (readline keys, dropped files), `update_offer` (`$.view.update`) and
+  `layout` (queries over the definition's layout). `interpret.rs` turns
+  definition nodes into GPUI elements.
 
 No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
 `async-io`).
@@ -161,7 +176,7 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   `get_session_stats` when it syncs, `get_session_stats` after each
   assistant `message_end`, and `get_state` and `get_session_stats` after
   each `agent_settled`; never on a timer. The reducer keeps the last
-  stats and state and the latest assistant `usage`, and `stats.rs`
+  stats and state and the latest assistant `usage`, and `pi::stats`
   formats them as pi 1.9.0's footer does (`↑945k ↓2.6M R645M W7.6M
   CH98.8% $246.322 54.6%/1.0M`, model • thinking). A read-only session
   shows it only when its output holds a `get_session_stats` response

@@ -26,8 +26,8 @@ use nursery_core::ui::{
 };
 use serde_json::Value;
 
-use crate::deck::{DeckView, OptionSelect};
 use crate::style::{MONO_FONT, Palette, RADIUS, ROW_HEIGHT, TITLEBAR_HEIGHT, text_metrics};
+use crate::window::{OptionSelect, WindowView};
 
 /// A list state and the items it was last synced to.
 pub type ListSnapshot = (ListState, Rc<Vec<Value>>);
@@ -42,7 +42,7 @@ pub struct Env {
     pub item: Option<Rc<Value>>,
     /// Element-id prefix (per list item).
     pub prefix: SharedString,
-    pub view: Option<WeakEntity<DeckView>>,
+    pub view: Option<WeakEntity<WindowView>>,
     pub inputs: Rc<HashMap<String, Entity<TextareaState>>>,
     pub selects: Rc<HashMap<String, Entity<OptionSelect>>>,
     pub templates: Rc<Vec<Template>>,
@@ -330,7 +330,7 @@ fn resize_handle(
     node: &Node,
     width: f32,
     limits: Resizable,
-    view: WeakEntity<DeckView>,
+    view: WeakEntity<WindowView>,
     env: &Env,
 ) -> Stateful<Div> {
     let id = node.id.clone();
@@ -1050,7 +1050,7 @@ fn spans(node: &Node, p: &nursery_core::ui::SpansProps, env: &Env, cx: &App) -> 
 /// Opens a link from a `spans` node: a `babysit://open` URL opens its
 /// session in this window (as when the system hands such a URL to the
 /// app), any other URL is opened by the system.
-fn open_link(url: &str, view: Option<&WeakEntity<DeckView>>, cx: &mut App) {
+fn open_link(url: &str, view: Option<&WeakEntity<WindowView>>, cx: &mut App) {
     use nursery_core::link::{self, Link, LinkError};
     match (link::parse(url), view) {
         (Ok(Link::Open(session)), Some(view)) => {

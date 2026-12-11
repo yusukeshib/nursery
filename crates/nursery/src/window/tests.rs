@@ -21,7 +21,7 @@ use nursery_core::transport::{
 use nursery_core::ui::ActionProp;
 use serde_json::{Value, json};
 
-use super::DeckView;
+use super::WindowView;
 
 const ALL_KINDS: &[u8] =
     include_bytes!("../../../nursery-core/tests/fixtures/babysit-list-all-kinds.json");
@@ -269,11 +269,11 @@ impl Transport for Fake {
     }
 }
 
-fn deck<'a>(
+fn open_window<'a>(
     cx: &'a mut TestAppContext,
     fake: &Fake,
     state: Option<std::path::PathBuf>,
-) -> (Entity<DeckView>, &'a mut VisualTestContext) {
+) -> (Entity<WindowView>, &'a mut VisualTestContext) {
     // The engine runs on its own thread and wakes the window's tasks.
     cx.executor().allow_parking();
     cx.update(gpui_kit::init);
@@ -282,7 +282,7 @@ fn deck<'a>(
         state.map(nursery_core::engine::StateFile::read_write),
     );
     let (view, cx) = cx.add_window_view(|window, cx| {
-        DeckView::new(crate::definition::builtin(), Some(engine), window, cx)
+        WindowView::new(crate::definition::builtin(), Some(engine), window, cx)
     });
     settle(cx, &view, "the first list", |v, _| {
         v.data()["deck"]["list_loaded"] == true
@@ -293,9 +293,9 @@ fn deck<'a>(
 /// Runs the window until `f` holds (the engine answers on its own thread).
 fn settle(
     cx: &mut VisualTestContext,
-    view: &Entity<DeckView>,
+    view: &Entity<WindowView>,
     what: &str,
-    f: impl Fn(&DeckView, &App) -> bool,
+    f: impl Fn(&WindowView, &App) -> bool,
 ) {
     let end = Instant::now() + Duration::from_secs(10);
     loop {
@@ -308,7 +308,7 @@ fn settle(
     }
 }
 
-fn action(cx: &mut VisualTestContext, view: &Entity<DeckView>, spec: Value, item: Option<Value>) {
+fn action(cx: &mut VisualTestContext, view: &Entity<WindowView>, spec: Value, item: Option<Value>) {
     let spec: ActionProp = serde_json::from_value(spec).unwrap();
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -318,15 +318,15 @@ fn action(cx: &mut VisualTestContext, view: &Entity<DeckView>, spec: Value, item
     cx.run_until_parked();
 }
 
-fn data(cx: &mut VisualTestContext, view: &Entity<DeckView>) -> Value {
+fn data(cx: &mut VisualTestContext, view: &Entity<WindowView>) -> Value {
     view.read_with(cx, |v, _| v.data().clone())
 }
 
-fn input_text(cx: &mut VisualTestContext, view: &Entity<DeckView>, id: &str) -> String {
+fn input_text(cx: &mut VisualTestContext, view: &Entity<WindowView>, id: &str) -> String {
     view.read_with(cx, |v, cx| v.inputs[id].read(cx).value().to_string())
 }
 
-fn set_input(cx: &mut VisualTestContext, view: &Entity<DeckView>, id: &str, text: &str) {
+fn set_input(cx: &mut VisualTestContext, view: &Entity<WindowView>, id: &str, text: &str) {
     let state = view.read_with(cx, |v, _| v.inputs[id].clone());
     cx.update(|window, cx| state.update(cx, |s, cx| s.set_value(text, window, cx)));
 }
@@ -338,7 +338,7 @@ fn items_len(d: &Value, key: &str) -> usize {
 #[gpui_kit::test]
 fn lists_follow_the_engine(cx: &mut TestAppContext) {
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     let d = data(cx, &view);
     assert!(items_len(&d, "/sessions") > 0);
     view.read_with(cx, |v, _| {
@@ -374,7 +374,7 @@ fn lists_follow_the_engine(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn composer_clears_only_what_was_sent(cx: &mut TestAppContext) {
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     action(
         cx,
         &view,
@@ -428,7 +428,7 @@ fn composer_clears_only_what_was_sent(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn sheet_stop_and_unresolved_actions(cx: &mut TestAppContext) {
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
 
     // No session open and no item: nothing to stop, a notice says why.
     action(cx, &view, json!("stop_session"), None);
@@ -514,7 +514,7 @@ fn sheet_stop_and_unresolved_actions(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn collapsible_state_is_per_session(cx: &mut TestAppContext) {
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     action(
         cx,
         &view,
@@ -550,7 +550,7 @@ fn collapsible_state_is_per_session(cx: &mut TestAppContext) {
 fn an_edit_block_starts_open_and_collapses_to_its_header(cx: &mut TestAppContext) {
     use gpui_kit::base::test_support::find;
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     live_s1(cx, &view, &fake);
     // Runs tool `name` to completion (`args`, a one-line result).
     let tool = |id: &str, name: &str, args: Value| {
@@ -628,7 +628,7 @@ fn an_edit_block_starts_open_and_collapses_to_its_header(cx: &mut TestAppContext
 fn tool_links_in_the_header_open_without_toggling(cx: &mut TestAppContext) {
     use gpui_kit::base::test_support::find;
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     live_s1(cx, &view, &fake);
     fake.output(&json!({"type": "tool_execution_start", "toolCallId": "c1",
         "toolName": "job", "args": {"command": "run it"}}));
@@ -708,7 +708,7 @@ fn filter_controls_show_saved_and_reset_values(cx: &mut TestAppContext) {
     let path = dir.join("state.json");
     std::fs::write(&path, r#"{"filter": {"query": "make"}}"#).unwrap();
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, Some(path.clone()));
+    let (view, cx) = open_window(cx, &fake, Some(path.clone()));
     // The controls start from the saved values.
     assert_eq!(input_text(cx, &view, "filter-query"), "make");
     // Typing runs the query's `change` action.
@@ -729,14 +729,14 @@ fn filter_controls_show_saved_and_reset_values(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn update_notice(cx: &mut TestAppContext) {
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     assert_eq!(data(cx, &view)["view"]["update"], Value::Null);
     // Nothing offered: apply_update only says so.
     action(cx, &view, json!("apply_update"), None);
     assert_eq!(data(cx, &view)["view"]["update"], Value::Null);
     assert_eq!(data(cx, &view)["view"]["notice"]["error"], true);
 
-    let dir = std::env::temp_dir().join(format!("nursery-deck-update-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("nursery-window-update-{}", std::process::id()));
     let staged = crate::update::Staged {
         build: 99,
         version: "0.1.99".into(),
@@ -771,7 +771,7 @@ fn update_notice(cx: &mut TestAppContext) {
 fn update_toast(cx: &mut TestAppContext) {
     use gpui_kit::base::test_support::find;
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     let bounds = |cx: &mut VisualTestContext, id: &str| {
         cx.update(|window, _| find(window, &[], &id.to_owned().into()).map(|e| e.bounds()))
     };
@@ -789,7 +789,7 @@ fn update_toast(cx: &mut TestAppContext) {
     action(cx, &view, json!("dismiss_update"), None);
     assert_eq!(data(cx, &view)["view"]["notice"]["error"], true);
 
-    let dir = std::env::temp_dir().join(format!("nursery-deck-toast-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("nursery-window-toast-{}", std::process::id()));
     let offer = |cx: &mut VisualTestContext, build: u64| {
         let staged = crate::update::Staged {
             build,
@@ -851,7 +851,7 @@ fn update_toast(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn rename_sheet(cx: &mut TestAppContext) {
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     settle(cx, &view, "the list", |v, _| {
         v.data()["sessions"]
             .as_array()
@@ -932,7 +932,7 @@ fn rename_sheet(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn abort_key_follows_can_abort(cx: &mut TestAppContext) {
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     let abort = |cx: &mut VisualTestContext| {
         redraw(cx, &view);
         cx.simulate_keystrokes("cmd-.");
@@ -999,7 +999,7 @@ fn abort_key_follows_can_abort(cx: &mut TestAppContext) {
 fn interrupt_puts_the_queue_back_in_the_composer(cx: &mut TestAppContext) {
     use gpui_kit::component::input::Position;
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     cx.update(|_, cx| super::bind_keys(cx));
     live_s1(cx, &view, &fake);
     redraw(cx, &view);
@@ -1122,7 +1122,7 @@ fn interrupt_puts_the_queue_back_in_the_composer(cx: &mut TestAppContext) {
 fn a_bad_patch_resubscribes(cx: &mut TestAppContext) {
     use nursery_core::engine::{Event, Op};
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     let sessions = data(cx, &view)["sessions"].clone();
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -1151,7 +1151,7 @@ fn a_bad_patch_resubscribes(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn an_ended_event_stream_is_shown(cx: &mut TestAppContext) {
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             let (tx, rx) = mpsc::unbounded();
@@ -1172,11 +1172,11 @@ fn an_ended_event_stream_is_shown(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn an_ended_deck_session_has_no_composer(cx: &mut TestAppContext) {
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     let shown = |cx: &mut VisualTestContext, id: &str| {
         view.read_with(cx, |v, _| {
             let mut out = Vec::new();
-            super::shown_nodes(
+            super::layout::shown_nodes(
                 &v.definition.layout,
                 nursery_core::ui::path::Scope::new(v.data()),
                 &mut out,
@@ -1232,7 +1232,7 @@ fn an_ended_deck_session_has_no_composer(cx: &mut TestAppContext) {
 }
 
 /// Opens `s1` and makes it live: its composer is enabled.
-fn live_s1(cx: &mut VisualTestContext, view: &Entity<DeckView>, fake: &Fake) {
+fn live_s1(cx: &mut VisualTestContext, view: &Entity<WindowView>, fake: &Fake) {
     action(
         cx,
         view,
@@ -1249,14 +1249,14 @@ fn live_s1(cx: &mut VisualTestContext, view: &Entity<DeckView>, fake: &Fake) {
 }
 
 /// Whether textarea `id` has keyboard focus.
-fn focused(cx: &mut VisualTestContext, view: &Entity<DeckView>, id: &str) -> bool {
+fn focused(cx: &mut VisualTestContext, view: &Entity<WindowView>, id: &str) -> bool {
     let state = view.read_with(cx, |v, _| v.inputs[id].clone());
     use gpui_kit::Focusable as _;
     cx.update(|window, cx| state.read(cx).focus_handle(cx).is_focused(window))
 }
 
 /// Draws a frame (the view keeps the composer's focus as it renders).
-fn redraw(cx: &mut VisualTestContext, view: &Entity<DeckView>) {
+fn redraw(cx: &mut VisualTestContext, view: &Entity<WindowView>) {
     view.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
 }
@@ -1264,7 +1264,7 @@ fn redraw(cx: &mut VisualTestContext, view: &Entity<DeckView>) {
 #[gpui_kit::test]
 fn the_composer_keeps_focus(cx: &mut TestAppContext) {
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     cx.update(|_, cx| super::bind_keys(cx));
     live_s1(cx, &view, &fake);
     redraw(cx, &view);
@@ -1315,7 +1315,7 @@ fn the_composer_keeps_focus(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn readline_keys_in_the_composer(cx: &mut TestAppContext) {
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     cx.update(|_, cx| super::bind_keys(cx));
     live_s1(cx, &view, &fake);
     redraw(cx, &view);
@@ -1379,7 +1379,7 @@ fn readline_keys_in_the_composer(cx: &mut TestAppContext) {
 
 #[test]
 fn kill_ranges() {
-    use super::{Kill, kill_range};
+    use super::editing::{Kill, kill_range};
     let t = "one two  \nthree";
     assert_eq!(kill_range(t, 4, Kill::ToLineEnd), 4..9);
     // At the end of a line: the line break.
@@ -1396,7 +1396,7 @@ fn kill_ranges() {
 
 #[test]
 fn dropped_paths_are_shell_words() {
-    use super::paths_text;
+    use super::editing::paths_text;
     use std::path::PathBuf;
     let paths = [
         PathBuf::from("/tmp/a.png"),
@@ -1414,7 +1414,7 @@ fn dropped_paths_are_shell_words() {
 fn dropped_files_go_into_the_composer(cx: &mut TestAppContext) {
     use gpui_kit::{ExternalPaths, FileDropEvent, point, px};
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     live_s1(cx, &view, &fake);
     redraw(cx, &view);
     set_input(cx, &view, "input", "look at");
@@ -1454,7 +1454,7 @@ fn dropped_files_go_into_the_composer(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn image_preview_opens_and_closes(cx: &mut TestAppContext) {
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     cx.update(|_, cx| super::bind_keys(cx));
     live_s1(cx, &view, &fake);
     redraw(cx, &view);
@@ -1485,7 +1485,7 @@ fn text_size_steps_and_is_saved(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
     let path = dir.join("window.json");
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     cx.update(|_, cx| super::bind_keys(cx));
     view.update(cx, |v, _| {
         v.keep_window_state(path.clone(), Default::default())
@@ -1513,7 +1513,7 @@ fn text_size_steps_and_is_saved(cx: &mut TestAppContext) {
 fn the_window_writes_only_view(cx: &mut TestAppContext) {
     use nursery_core::engine::Method;
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     live_s1(cx, &view, &fake);
     // A sheet, a notice of the window's own, and the rename sheet.
     action(
@@ -1560,11 +1560,11 @@ fn the_window_writes_only_view(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn definition_keys(cx: &mut TestAppContext) {
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     cx.update(|_, cx| super::bind_keys(cx));
     let def = crate::definition::builtin();
-    assert_eq!(super::new_session_key(&def).as_deref(), Some("cmd-n"));
-    let mut keys = super::definition_keys(&def);
+    assert_eq!(super::keys::new_session_key(&def).as_deref(), Some("cmd-n"));
+    let mut keys = super::keys::definition_keys(&def);
     keys.sort();
     assert_eq!(keys, ["alt-up", "cmd-.", "cmd-f", "cmd-n", "escape"]);
     redraw(cx, &view);
@@ -1690,7 +1690,7 @@ fn window_keys_cannot_be_bound_by_a_definition(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn opening_a_sheet_sets_and_focuses_its_field(cx: &mut TestAppContext) {
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     live_s1(cx, &view, &fake);
     set_input(cx, &view, "new-cwd", "left over");
     action(
@@ -1727,7 +1727,7 @@ fn opening_a_sheet_sets_and_focuses_its_field(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn reaching_the_start_runs_the_lists_action(cx: &mut TestAppContext) {
     let fake = Fake::new();
-    let (view, cx) = deck(cx, &fake, None);
+    let (view, cx) = open_window(cx, &fake, None);
     live_s1(cx, &view, &fake);
     settle(cx, &view, "an item", |v, _| {
         v.list_item_count("transcript") > 0

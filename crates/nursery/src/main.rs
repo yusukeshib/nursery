@@ -3,12 +3,12 @@
 // GPUI macros (e.g. `#[gpui_kit::test]`) expand to `gpui::` paths.
 extern crate gpui_kit as gpui;
 
-mod deck;
 mod definition;
 mod interpret;
 mod menu;
 mod style;
 mod update;
+mod window;
 mod window_state;
 
 use std::path::{Path, PathBuf};
@@ -21,15 +21,15 @@ use clap::{Parser, Subcommand};
 use gpui_kit::*;
 use nursery_core::framing::Framer;
 use nursery_core::link;
-use nursery_core::protocol::Line;
-use nursery_core::reducer::{Transcript, apply};
-use nursery_core::sync::ConnState;
+use nursery_core::pi::reducer::{Transcript, apply};
+use nursery_core::pi::rpc::Line;
+use nursery_core::pi::sync::ConnState;
 use nursery_core::transport::{CliTransport, SessionRef, SharedTransport, parse_list};
 use nursery_core::ui;
 
-use deck::DeckView;
 use definition::DefinitionStore;
 use nursery_core::engine::{self, Connection, Engine, StateFile};
+use window::WindowView;
 
 #[derive(Parser)]
 #[command(
@@ -259,11 +259,11 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
     app.run(move |cx| {
         let first_definition = store.definition.clone();
         gpui_kit::init(cx);
-        deck::bind_keys(cx);
-        cx.on_action(|_: &deck::Quit, cx| cx.quit());
+        window::bind_keys(cx);
+        cx.on_action(|_: &window::Quit, cx| cx.quit());
         // The menus, with the definition's New Session key (bound here, so
         // macOS shows it); the window sets them again on a reload.
-        deck::set_menus(&first_definition, cx);
+        window::set_menus(&first_definition, cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let cli = CliTransport::new();
         // Attach processes do not end with the app on their own.
@@ -304,7 +304,7 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                 cx.new(|cx| {
                     let state = definition::config_dir().join("state.json");
                     let engine = Engine::spawn(transport, Some(StateFile::read_write(state)));
-                    let mut v = DeckView::new(first, Some(engine), window, cx);
+                    let mut v = WindowView::new(first, Some(engine), window, cx);
                     if !first_errors.is_empty() {
                         v.set_ui_errors(first_errors, cx);
                     }
@@ -315,7 +315,7 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                     // Remember where the window is and the widths of
                     // resizable containers for the next start.
                     v.keep_window_state(window_path, saved_widths);
-                    cx.observe_window_bounds(window, |v: &mut DeckView, window, cx| {
+                    cx.observe_window_bounds(window, |v: &mut WindowView, window, cx| {
                         v.save_window_state(window, cx);
                     })
                     .detach();
@@ -664,7 +664,7 @@ fn ui_render(
             cx,
             move |window, cx| {
                 cx.new(|cx| {
-                    let mut v = DeckView::new(definition, None, window, cx);
+                    let mut v = WindowView::new(definition, None, window, cx);
                     v.show_data(data, cx);
                     v
                 })

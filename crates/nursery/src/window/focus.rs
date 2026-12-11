@@ -1,0 +1,136 @@
+//! Keyboard focus: the composer (the first `autofocus` textarea) gets it
+//! when nothing else should have it, and typing outside text fields goes
+//! to it.
+
+use gpui_kit::component::input::TextareaState;
+use gpui_kit::*;
+use nursery_core::ui::path::{self, Scope};
+
+use super::WindowView;
+use super::keys::TEXT_VIEW_CONTEXT;
+use super::layout::{collect, sheet_focus, sheet_shown, shown_sheets, shown_textareas};
+
+impl WindowView {
+    /// The composer's state (the first `autofocus` textarea of the
+    /// definition), shown or not: the queued messages go back to it even
+    /// while a sheet hides it.
+    pub(super) fn composer_state(&self) -> Option<Entity<TextareaState>> {
+        let mut textareas = Vec::new();
+        collect(
+            &self.definition.layout,
+            &mut textareas,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        let (id, _) = textareas.into_iter().find(|(_, p)| p.autofocus)?;
+        self.inputs.get(&id).cloned()
+    }
+
+    /// The composer (the first `autofocus` textarea) while it can take
+    /// focus: shown and enabled, with no sheet and no preview open.
+    fn composer(&self, cx: &App) -> Option<Entity<TextareaState>> {
+        if self.preview.is_some() {
+            return None;
+        }
+        let input = self.input_values(cx);
+        let scope = Scope::new(&self.data).with_input(&input);
+        if sheet_shown(&self.definition.layout, scope) {
+            return None;
+        }
+        let mut shown = Vec::new();
+        shown_textareas(&self.definition.layout, scope, &mut shown);
+        let (id, props) = shown.into_iter().find(|(_, p)| p.autofocus)?;
+        let disabled = props
+            .disabled
+            .as_ref()
+            .is_some_and(|d| path::condition(d, scope));
+        if disabled {
+            return None;
+        }
+        self.inputs.get(&id).cloned()
+    }
+
+    /// Gives the composer focus when nothing else should have it: after a
+    /// session opened (`focus_pending`), or while focus is on the window
+    /// itself (at launch, after a sheet closed, after a click outside text
+    /// fields). A focused text field (the Filter, a sheet's field) keeps
+    /// it.
+    pub(super) fn keep_composer_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = std::mem::take(&mut self.focus_pending);
+        if self.preview.is_some() || self.context_menu.is_some() {
+            if !self.focus_handle.is_focused(window) {
+                window.focus(&self.focus_handle, cx);
+            }
+            return;
+        }
+        // A sheet without a text field (e.g. one the engine's data shows,
+        // such as the Stop confirmation) takes the keys from the composer.
+        let scope = Scope::new(&self.data);
+        let mut sheets = Vec::new();
+        shown_sheets(&self.definition.layout, scope, &mut sheets);
+        if sheets.first().is_some_and(|s| sheet_focus(s).is_none()) {
+            if !self.focus_handle.is_focused(window) {
+                window.focus(&self.focus_handle, cx);
+            }
+            return;
+        }
+        let idle = self.focus_is_idle(window, cx);
+        match self.composer(cx) {
+            Some(state) if pending || idle => {
+                if !state.read(cx).focus_handle(cx).is_focused(window) {
+                    state.update(cx, |s, cx| s.focus(window, cx));
+                }
+            }
+            // Something must hold focus for key bindings (⌘N, Esc) to
+            // reach the window.
+            _ if window.focused(cx).is_none() => window.focus(&self.focus_handle, cx),
+            _ => {}
+        }
+    }
+
+    /// Whether focus is somewhere that takes no typing: nowhere, the window
+    /// itself (after a click outside text fields or a closed sheet), or
+    /// selectable text (a Markdown view focuses itself when clicked). Not in
+    /// a text field, menu or other control.
+    fn focus_is_idle(&self, window: &Window, cx: &App) -> bool {
+        match window.focused(cx) {
+            None => true,
+            Some(f) if f == self.focus_handle => true,
+            Some(_) => window
+                .context_stack()
+                .last()
+                .is_some_and(|c| c.contains(TEXT_VIEW_CONTEXT)),
+        }
+    }
+
+    /// A printable key typed while focus is not in a text field (see
+    /// [`Self::focus_is_idle`]) goes to the composer.
+    pub(super) fn on_key_down(
+        &mut self,
+        e: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = &e.keystroke.modifiers;
+        if m.control || m.platform || m.function || !self.focus_is_idle(window, cx) {
+            return;
+        }
+        let Some(text) = e
+            .keystroke
+            .key_char
+            .as_deref()
+            .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+        else {
+            return;
+        };
+        let Some(state) = self.composer(cx) else {
+            return;
+        };
+        let text = text.to_owned();
+        state.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.replace(text, window, cx);
+        });
+        cx.stop_propagation();
+    }
+}

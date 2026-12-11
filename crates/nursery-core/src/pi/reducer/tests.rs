@@ -1,12 +1,13 @@
+use super::data::{cap_lines, edit_diff, format_duration, tool_kind};
 use super::*;
 use crate::framing::Framer;
 use crate::ui::DataUses;
 
-const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/pi-session.jsonl");
+const FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/pi-session.jsonl");
 /// Recorded on yusuke-t4-3 (pi 1.9.0): a shell tool call with output, a read
 /// of a missing file (tool error), a steering message sent during a tool
 /// call (`queue_update`), and a run aborted during a tool execution.
-const TOOLS_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/pi-session-tools.jsonl");
+const TOOLS_FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/pi-session-tools.jsonl");
 
 fn lines_of(bytes: &[u8]) -> Vec<Line> {
     let mut f = Framer::new(0);
@@ -500,7 +501,7 @@ fn extension_dialogs_and_fire_and_forget_requests() {
     assert_eq!(t.to_value()["extension"]["widgets_above_text"], "");
 
     // Answering a dialog marks it.
-    assert!(t.extension_ui_responded("d1", &crate::protocol::command::extension_ui_cancel("d1")));
+    assert!(t.extension_ui_responded("d1", &crate::pi::rpc::command::extension_ui_cancel("d1")));
     assert!(!t.extension_ui_responded("nope", &json!({"cancelled": true})));
     let select = t.items[0].to_value();
     assert_eq!(select["response"], "cancelled");
@@ -923,6 +924,23 @@ fn one_line_and_caps() {
     assert!(capped.ends_with("… (100 more lines)"));
     assert_eq!(format_duration(107), "107 ms");
     assert_eq!(format_duration(6012), "6.0 s");
+}
+
+#[test]
+fn tool_kinds_and_edit_diffs() {
+    assert_eq!(tool_kind("bash"), "shell");
+    assert_eq!(tool_kind("edit"), "file");
+    assert_eq!(tool_kind("ls"), "file");
+    // Only pi's built-in tools have a kind.
+    assert_eq!(tool_kind("my_tool"), "other");
+    assert_eq!(tool_kind("run_agent"), "other");
+    assert_eq!(tool_kind("web_search"), "other");
+    let args = serde_json::json!({"path": "a", "edits": [
+        {"oldText": "x\ny", "newText": "z"},
+        {"oldText": "p", "newText": "q"}
+    ]});
+    assert_eq!(edit_diff(&args), "- x\n- y\n+ z\n\n- p\n+ q");
+    assert_eq!(edit_diff(&serde_json::json!({"command": "ls"})), "");
 }
 
 /// Each item's value with its key and revision, before and after `f`.

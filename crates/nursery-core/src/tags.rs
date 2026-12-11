@@ -1,7 +1,7 @@
 //! Color tags of sessions, like Finder's, but one color per session.
 //!
 //! nursery keeps them itself (babysit knows nothing of them): in
-//! [`crate::filter::DeckState`] (`~/.config/nursery/state.json`), keyed by
+//! [`crate::filter::SavedState`] (`~/.config/nursery/state.json`), keyed by
 //! `host/id`. Entries of sessions that have not been listed for
 //! [`PRUNE_AFTER`] are dropped, but only while their host's list is read
 //! fine: a host that cannot be reached (or has not reported yet) keeps its

@@ -1,9 +1,9 @@
-//! Session list filters and the persisted deck state.
+//! Session list filters and the state nursery saves between runs.
 //!
 //! Pure functions: the app keeps one [`Filter`], changes it through the
 //! definition's `set_filter` / `toggle_filter` / `reset_filter` actions,
 //! shows it as `$.filter` ([`Filter::to_value`]) and persists it as
-//! [`DeckState`] in `~/.config/nursery/state.json`.
+//! [`SavedState`] in `~/.config/nursery/state.json`.
 
 use std::borrow::Borrow;
 
@@ -341,7 +341,7 @@ pub struct HostItemData {
 /// What nursery persists between runs (`~/.config/nursery/state.json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct DeckState {
+pub struct SavedState {
     pub filter: Filter,
     /// Hosts whose sidebar section is closed.
     pub collapsed_hosts: Vec<String>,
@@ -360,7 +360,7 @@ pub struct SavedSession {
     pub id: String,
 }
 
-impl DeckState {
+impl SavedState {
     /// Parses a state file. Missing fields take their defaults.
     pub fn parse(text: &str) -> Result<Self, String> {
         serde_json::from_str(text).map_err(|e| e.to_string())
@@ -598,23 +598,23 @@ mod tests {
 
     #[test]
     fn state_round_trip_and_defaults() {
-        let mut s = DeckState::default();
+        let mut s = SavedState::default();
         s.filter.query = "x".into();
         s.filter.kinds = vec![SessionKind::Process];
-        assert_eq!(DeckState::parse(&s.to_json()).unwrap(), s);
+        assert_eq!(SavedState::parse(&s.to_json()).unwrap(), s);
         // Missing fields take defaults; unknown kinds are an error.
-        let partial = DeckState::parse(r#"{"filter": {"query": "q"}}"#).unwrap();
+        let partial = SavedState::parse(r#"{"filter": {"query": "q"}}"#).unwrap();
         assert_eq!(partial.filter.query, "q");
         assert_eq!(partial.filter.kinds, Filter::default().kinds);
         assert!(partial.filter.running_only);
-        assert_eq!(DeckState::parse("{}").unwrap(), DeckState::default());
-        assert!(DeckState::parse(r#"{"filter": {"kinds": ["robot"]}}"#).is_err());
-        assert!(DeckState::parse("nope").is_err());
+        assert_eq!(SavedState::parse("{}").unwrap(), SavedState::default());
+        assert!(SavedState::parse(r#"{"filter": {"kinds": ["robot"]}}"#).is_err());
+        assert!(SavedState::parse("nope").is_err());
         // Tags round-trip; files written before tags existed read fine.
-        let mut s = DeckState::default();
+        let mut s = SavedState::default();
         s.tags.set("local", "a", crate::tags::TagColor::Green, 7);
-        assert_eq!(DeckState::parse(&s.to_json()).unwrap(), s);
-        assert!(!DeckState::default().to_json().contains("tags"));
+        assert_eq!(SavedState::parse(&s.to_json()).unwrap(), s);
+        assert!(!SavedState::default().to_json().contains("tags"));
     }
 
     #[test]

@@ -16,9 +16,9 @@ use nursery_core::ui::path;
 use nursery_core::ui::{ActionProp, MenuEntry};
 use serde_json::Value;
 
-use crate::deck::DeckView;
 use crate::interpret::Env;
 use crate::style::{Palette, UI_FONT};
+use crate::window::WindowView;
 
 /// An open context menu.
 pub struct ContextMenuState {
@@ -107,7 +107,7 @@ const DOT: f32 = 12.;
 
 /// The menu over the window: a transparent layer that closes it on a click
 /// outside, and the menu at its position (kept inside the window).
-pub fn render(state: &ContextMenuState, env: &Env, cx: &mut Context<DeckView>) -> AnyElement {
+pub fn render(state: &ContextMenuState, env: &Env, cx: &mut Context<WindowView>) -> AnyElement {
     let p = *Palette::global(cx);
     let rows = state.rows(env);
     let item = state.item.clone();

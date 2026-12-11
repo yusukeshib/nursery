@@ -15,8 +15,8 @@ use futures::future::{Either, select};
 use futures::{FutureExt as _, StreamExt as _};
 
 use super::{Engine, StateFile};
-use crate::filter::{DeckState, Filter, SavedSession};
-use crate::reducer::NoticeLevel;
+use crate::filter::{Filter, SavedSession, SavedState};
+use crate::pi::reducer::NoticeLevel;
 use crate::sessions::{self, POLL_INTERVAL};
 use crate::tags::{self, TagColor, Tags};
 use crate::transport::{SessionInfo, SessionRef, SharedTransport, Transport as _};
@@ -71,17 +71,17 @@ impl SessionList {
     /// without one), and why that state could not be read.
     pub(super) fn load(state_file: Option<StateFile>) -> (Self, Option<String>) {
         let (state, error) = match &state_file {
-            None => (DeckState::default(), None),
+            None => (SavedState::default(), None),
             Some(StateFile { path: p, .. }) => match std::fs::read_to_string(p) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (DeckState::default(), None),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (SavedState::default(), None),
                 Err(e) => (
-                    DeckState::default(),
+                    SavedState::default(),
                     Some(format!("cannot read {}: {e}", p.display())),
                 ),
-                Ok(text) => match DeckState::parse(&text) {
+                Ok(text) => match SavedState::parse(&text) {
                     Ok(s) => (s, None),
                     Err(e) => (
-                        DeckState::default(),
+                        SavedState::default(),
                         Some(format!(
                             "{} is invalid ({e}); default filter in use",
                             p.display()
@@ -157,7 +157,7 @@ impl SessionList {
         else {
             return Ok(());
         };
-        let state = DeckState {
+        let state = SavedState {
             filter: self.filter.clone(),
             collapsed_hosts: self.collapsed_hosts.clone(),
             last_session: self.last_session.as_ref().map(|s| SavedSession {

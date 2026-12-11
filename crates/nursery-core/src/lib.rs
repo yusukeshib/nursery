@@ -2,18 +2,23 @@
 //!
 //! - [`transport`]: how bytes reach babysit sessions (CLI transport).
 //! - [`framing`]: strict JSONL framing with offset accounting.
-//! - [`protocol`]: tolerant pi RPC record types and command builders.
-//! - [`sync`]: opening a session without lost or duplicated events.
-//! - [`reducer`]: pure transcript reducer.
-//! - [`tail`]: read-only views of sessions nursery does not control.
+//! - [`pi`]: `pi --mode rpc` sessions: the pi RPC records ([`pi::rpc`]),
+//!   opening a deck session without lost or duplicated events
+//!   ([`pi::sync`]), the pure transcript reducer ([`pi::reducer`]) and
+//!   pi's footer status line ([`pi::stats`]).
+//! - [`tail`]: read-only views of sessions nursery does not control, or no
+//!   longer controls.
 //! - [`screen`]: a session's rendered terminal screen.
 //! - [`sessions`]: the session list across hosts, session kinds and
 //!   new-session specs.
-//! - [`filter`]: session list filters and the persisted deck state.
+//! - [`watch`]: the session list kept current with `babysit events`.
+//! - [`link`]: `babysit://` URLs.
+//! - [`ansi`]: terminal text from extensions, without escape sequences.
+//! - [`filter`]: session list filters and the state nursery saves
+//!   (`state.json`).
 //! - [`tags`]: Finder-style color tags of sessions.
-//! - [`stats`]: pi's footer status line (tokens, cost, context, model).
-//! - [`engine`]: all state and behavior below the views, and its control
-//!   protocol.
+//! - [`engine`]: all state and behavior below the views, and its
+//!   in-process API ([`engine::protocol`]).
 //! - [`ui`]: UI definition model, validation, bindings, templates, schema.
 
 pub mod ansi;
@@ -21,12 +26,9 @@ pub mod engine;
 pub mod filter;
 pub mod framing;
 pub mod link;
-pub mod protocol;
-pub mod reducer;
+pub mod pi;
 pub mod screen;
 pub mod sessions;
-pub mod stats;
-pub mod sync;
 pub mod tags;
 pub mod tail;
 pub mod transport;
