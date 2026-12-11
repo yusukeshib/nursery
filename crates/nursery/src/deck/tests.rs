@@ -835,14 +835,14 @@ fn readline_keys_in_the_composer(cx: &mut TestAppContext) {
     assert_eq!(input_text(cx, &view, "input"), "ls -la ");
     cx.simulate_keystrokes("ctrl-y");
     assert_eq!(input_text(cx, &view, "input"), "ls -la /tmp");
-    // ⌃A, ⌥F, ⌃K: cut to the end of the line from after the first word.
-    cx.simulate_keystrokes("ctrl-a alt-f ctrl-k");
+    // ⌥F, ⌃K: cut to the end of the line from after the first word.
+    cx.simulate_keystrokes("home alt-f ctrl-k");
     assert_eq!(input_text(cx, &view, "input"), "ls");
-    // ⌃E, ⌃Y: the cut text at the end again.
-    cx.simulate_keystrokes("ctrl-e ctrl-y");
+    // ⌃Y: the cut text at the end again.
+    cx.simulate_keystrokes("end ctrl-y");
     assert_eq!(input_text(cx, &view, "input"), "ls -la /tmp");
-    // ⌃B ⌃B, ⌃D: delete forward; ⌃H: backspace; ⌃F moves on.
-    cx.simulate_keystrokes("ctrl-b ctrl-b ctrl-d ctrl-h ctrl-f");
+    // ⌃D: delete forward.
+    cx.simulate_keystrokes("left left ctrl-d backspace right");
     assert_eq!(input_text(cx, &view, "input"), "ls -la /p");
     // ⌃U: cut to the start of the line.
     cx.simulate_keystrokes("ctrl-u");
@@ -855,9 +855,18 @@ fn readline_keys_in_the_composer(cx: &mut TestAppContext) {
     let t = input_text(cx, &view, "input");
     assert_ne!(t, "ls -la /pX");
     assert_eq!(t.replace('X', ""), "ls -la /p");
+    // GPUI Kit's own readline keys (macOS only): ⌃E, ⌃B, ⌃H, ⌃A, ⌃F.
+    #[cfg(target_os = "macos")]
+    {
+        set_input(cx, &view, "input", "one two");
+        cx.simulate_keystrokes("ctrl-e ctrl-b ctrl-h");
+        assert_eq!(input_text(cx, &view, "input"), "one to");
+        cx.simulate_keystrokes("ctrl-a ctrl-f ctrl-k");
+        assert_eq!(input_text(cx, &view, "input"), "o");
+    }
     // ⇧Return and ⌥Return insert line breaks; Return sends.
     set_input(cx, &view, "input", "p");
-    cx.simulate_keystrokes("ctrl-e shift-enter");
+    cx.simulate_keystrokes("end shift-enter");
     cx.simulate_input("two");
     cx.simulate_keystrokes("alt-enter");
     cx.simulate_input("three");
