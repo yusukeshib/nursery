@@ -1133,14 +1133,15 @@ fn spans(node: &Node, p: &nursery_core::ui::SpansProps, env: &Env, cx: &App) -> 
     d.into_any_element()
 }
 
-/// Opens a link from a `spans` node: a `babysit://open` URL opens its
-/// session in this window (as when the system hands such a URL to the
-/// app), any other URL is opened by the system.
+/// Opens a link of a `link` or `spans` node: a `babysit://open` URL opens
+/// its session in this window, its `local` host meaning the host of the
+/// open session, whose view shows it (see [`WindowView::open_link`]); any
+/// other URL is opened by the system.
 fn open_link(url: &str, view: Option<&WeakEntity<WindowView>>, cx: &mut App) {
     use nursery_core::link::{self, Link, LinkError};
     match (link::parse(url), view) {
         (Ok(Link::Open(session)), Some(view)) => {
-            let _ = view.update(cx, |v, cx| v.open_session(session, cx));
+            let _ = view.update(cx, |v, cx| v.open_link(session, true, cx));
         }
         (Ok(_), None) | (Err(LinkError::Scheme(_) | LinkError::Malformed(_)), _) => {
             cx.open_url(url)

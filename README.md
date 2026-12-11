@@ -144,7 +144,18 @@ the front. It works whether nursery is running or the link starts it. The
 babysit pi extension's widget rows link to these URLs, so clicking a running
 session in pi opens it in nursery. Such a link clicked inside nursery (in the
 status line or a tool block's header) opens its session in that window
-directly. Links with another action or without a
+directly.
+
+`local` names the machine that made the link. A link clicked in the view of
+a session on another host (a pi session on `ts://yusuke-t4` names the
+sessions it starts there `local`) opens the session on that host; a link
+from outside nursery keeps `local` as this Mac. A link naming this Mac's own
+tailnet host (`ts://<name>`, as `babysit tailnet status --json` reports its
+node `babysit-<name>`) opens the local session. A link opens its session
+whether or not the filter or a closed host section hides its row; when the
+host lists no such session, a notice says it was not found.
+
+Links with another action or without a
 `session` are ignored with a warning on stderr. Try one with
 `open 'babysit://open?host=local&session=<id>'`.
 

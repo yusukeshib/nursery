@@ -45,6 +45,29 @@ impl WindowView {
         );
     }
 
+    /// Opens the session of a `babysit://open` link (`session` as the link
+    /// names it). `in_view`: the link was clicked in the window, in the open
+    /// session's view (its transcript, its status line), where `local`
+    /// means that session's host; otherwise it came from outside (the
+    /// system URL handler), where `local` is this machine.
+    pub fn open_link(&mut self, session: SessionRef, in_view: bool, cx: &mut Context<Self>) {
+        // The window shows one session's view: the open session's.
+        let from = if in_view {
+            self.current_session().map(|s| s.host)
+        } else {
+            None
+        };
+        self.send_action(
+            Action::OpenLink {
+                host: session.host,
+                id: session.id,
+                from,
+            },
+            Then::Nothing,
+            cx,
+        );
+    }
+
     /// Reopens the session opened last, if it is still listed.
     pub fn restore_session(&mut self, cx: &mut Context<Self>) {
         self.send_action(Action::RestoreSession, Then::Nothing, cx);

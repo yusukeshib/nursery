@@ -67,6 +67,8 @@ struct Fake {
     outputs: Arc<Mutex<std::collections::HashMap<SessionRef, Vec<u8>>>>,
     /// Remote hosts (`babysit hosts`).
     hosts: Arc<Mutex<Vec<String>>>,
+    /// This machine's tailnet host (`babysit tailnet status`).
+    this_host: Arc<Mutex<Option<String>>>,
     fail_writes: Arc<AtomicBool>,
     /// `babysit events` starts and ends at once, before `hello` (an older
     /// babysit), instead of failing to start.
@@ -102,6 +104,7 @@ impl Fake {
             rows: Arc::new(Mutex::new(rows)),
             outputs: Arc::default(),
             hosts: Arc::new(Mutex::new(hosts)),
+            this_host: Arc::default(),
             fail_writes: Arc::default(),
             events_eof: Arc::default(),
         }
@@ -317,6 +320,9 @@ impl Transport for Fake {
     }
     async fn hosts(&self) -> Result<Vec<String>> {
         Ok(self.hosts.lock().unwrap().clone())
+    }
+    async fn self_host(&self) -> Result<Option<String>> {
+        Ok(self.this_host.lock().unwrap().clone())
     }
     async fn run(&self, spec: &RunSpec) -> Result<SessionRef> {
         self.log.lock().unwrap().runs.push(spec.clone());
@@ -2857,6 +2863,128 @@ fn a_pending_open_reopens_when_its_row_arrives() {
     deck.wait("the attach", |f| {
         f.log(|l| l.attaches.clone()) == [SessionRef::new("local", "late")]
     });
+}
+
+/// `ts://h1/r1` and `ts://h1/r2` (running deck sessions) besides the
+/// default rows; this machine is `ts://me` on the tailnet.
+fn link_fake() -> Fake {
+    let fake = Fake::new();
+    for id in ["r1", "r2"] {
+        let mut r = row_json(id, "pi-rpc", PI, "running", "running");
+        r["host"] = json!("ts://h1");
+        fake.put_row(r);
+    }
+    *fake.this_host.lock().unwrap() = Some("ts://me".into());
+    fake
+}
+
+fn open_link(deck: &Deck, host: &str, id: &str, from: Option<&str>) {
+    deck.act(json!({"name": "open_link", "host": host, "id": id, "from": from}))
+        .unwrap();
+}
+
+/// The data once `host/id` is open.
+fn wait_open(deck: &Deck, host: &str, id: &str) -> Value {
+    deck.wait_data(&format!("{host}/{id} open"), |d| {
+        d["session"]["host"] == host && d["session"]["id"] == id
+    })
+}
+
+/// A link's `local` is the host of the session whose view shows it; from
+/// outside a session's view it is this machine.
+#[test]
+fn a_links_local_host_is_the_host_of_the_session_showing_it() {
+    let fake = link_fake();
+    let deck = Deck::new(&fake);
+    deck.open("ts://h1", "r1");
+    open_link(&deck, "local", "r2", Some("ts://h1"));
+    let d = wait_open(&deck, "ts://h1", "r2");
+    assert_eq!(d["session"]["kind"], "deck");
+    // In the view of a session on this machine, local is this machine.
+    open_link(&deck, "local", "s1", Some("local"));
+    wait_open(&deck, "local", "s1");
+    // From the URL handler as well.
+    open_link(&deck, "local", "s2", None);
+    wait_open(&deck, "local", "s2");
+    // An explicit host is that host, wherever the link is shown.
+    open_link(&deck, "ts://h1", "r1", Some("local"));
+    wait_open(&deck, "ts://h1", "r1");
+    assert_eq!(deck.data()["deck"]["notice"], Value::Null);
+}
+
+/// A link naming this machine's tailnet host opens the local session, also
+/// when babysit tells that host only after the link was opened.
+#[test]
+fn this_machines_tailnet_host_is_local() {
+    let fake = link_fake();
+    let deck = Deck::new(&fake);
+    wait_for("this machine's host", || {
+        deck.h.with(|e| e.list.this_host.is_some())
+    });
+    open_link(&deck, "ts://me", "s1", Some("ts://h1"));
+    wait_open(&deck, "local", "s1");
+
+    let fake = link_fake();
+    *fake.this_host.lock().unwrap() = None;
+    let deck = Deck::new(&fake);
+    // In one go: the wait for a row of `ts://me/s2` would end in time.
+    deck.h.with(|e| {
+        e.open_link(SessionRef::new("ts://me", "s2"), None);
+        assert!(e.open.is_none(), "waits for the row");
+        e.set_this_host("ts://me".into());
+    });
+    wait_open(&deck, "local", "s2");
+}
+
+/// A link opens its session though the filter or a closed host section
+/// hides its row, as a sidebar click on it would.
+#[test]
+fn a_link_opens_a_hidden_session() {
+    let fake = link_fake();
+    let deck = Deck::new(&fake);
+    deck.act(json!({"name": "set_filter", "field": "query", "value": "nothing matches"}))
+        .unwrap();
+    deck.act(json!({"name": "toggle_host", "host": "ts://h1"}))
+        .unwrap();
+    let d = deck.wait_data("hidden", |d| sessions(d).is_empty());
+    assert!(d["sessions"].to_string().contains("ts://h1"));
+    open_link(&deck, "local", "r2", Some("ts://h1"));
+    let d = wait_open(&deck, "ts://h1", "r2");
+    assert_eq!(d["session"]["kind"], "deck");
+}
+
+/// A link to a session its host does not list is not opened: a notice
+/// says it was not found. One whose row arrives while it waits opens.
+#[test]
+fn a_link_to_a_missing_session_says_so() {
+    let fake = link_fake();
+    let deck = Deck::new(&fake);
+    deck.open("ts://h1", "r1");
+    open_link(&deck, "local", "gone", Some("ts://h1"));
+    let d = deck.wait_data("the notice", |d| d["deck"]["notice"] != Value::Null);
+    assert_eq!(d["deck"]["notice"]["text"], "session gone not found on h1");
+    assert_eq!(d["deck"]["notice"]["level"], "error");
+    assert_eq!(d["session"]["id"], "r1", "the open session stays");
+    assert_eq!(deck.fake.log(|l| l.logs.len()), 0, "nothing read");
+
+    open_link(&deck, "local", "gone", None);
+    let d = deck.wait_data("the local notice", |d| {
+        d["deck"]["notice"]["text"] == "session gone not found on This Mac"
+    });
+    assert_eq!(d["session"]["id"], "r1");
+
+    // A row that arrives while the link waits opens it.
+    open_link(&deck, "ts://h1", "late", None);
+    let mut r = row_json("late", "pi-rpc", PI, "running", "running");
+    r["host"] = json!("ts://h1");
+    let late = Arc::new(SessionInfo::from_value(r).unwrap());
+    deck.h.with(move |e| {
+        let mut rows = e.list.sessions.clone();
+        rows.push(late);
+        e.set_sessions(rows, true);
+    });
+    let d = wait_open(&deck, "ts://h1", "late");
+    assert_eq!(d["session"]["kind"], "deck");
 }
 
 /// Load earlier rebuilds the transcript with the earlier lines in front:

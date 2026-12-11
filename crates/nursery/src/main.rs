@@ -326,7 +326,8 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
         cx.spawn(async move |cx| {
             let (handle, view) = opening.await?;
             // Each `babysit://open` link opens its session, like a click
-            // on its row, and brings the window forward.
+            // on its row, and brings the window forward. It comes from
+            // outside any session's view: `local` is this machine.
             {
                 let view = view.clone();
                 cx.spawn(async move |cx| {
@@ -341,7 +342,7 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                         };
                         let view = view.clone();
                         let opened = cx.update_window(handle, move |_, window, cx| {
-                            view.update(cx, |v, cx| v.open_session(session, cx));
+                            view.update(cx, |v, cx| v.open_link(session, false, cx));
                             cx.activate(true);
                             window.activate_window();
                         });

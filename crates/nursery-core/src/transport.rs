@@ -189,6 +189,28 @@ pub fn parse_hosts(json: &[u8]) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Babysit's node names: `babysit-<name>` for the host `ts://<name>`.
+const NODE_PREFIX: &str = "babysit-";
+
+/// Parses `babysit tailnet status --json` into this machine's `ts://<name>`
+/// host. A `host` field (`ts://<name>`) is taken as it is; without one, the
+/// name comes from `node` (`babysit-<name>`) as `babysit hosts` derives it.
+/// `None` without a node (no serve, or not on the tailnet).
+///
+/// babysit 0.24.6 prints `{"node": "babysit-<name>", "auth": ..., "ipv4":
+/// ..., "listening": ...}`.
+pub fn parse_tailnet_self(json: &[u8]) -> Result<Option<String>> {
+    let v: Value = serde_json::from_slice(json).context("tailnet status JSON")?;
+    let field = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    if let Some(host) = field("host").filter(|h| h.starts_with("ts://") && h.len() > 5) {
+        return Ok(Some(host.to_owned()));
+    }
+    Ok(field("node")
+        .and_then(|n| n.strip_prefix(NODE_PREFIX))
+        .filter(|n| !n.is_empty())
+        .map(|n| format!("ts://{n}")))
+}
+
 /// What to start with `run`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunSpec {
@@ -245,6 +267,13 @@ pub trait Transport: Send + Sync + 'static {
     fn list(&self, host: &str) -> impl Future<Output = Result<Vec<SessionInfo>>> + Send;
     /// Remote hosts, as `--host` values (`local` is not included).
     fn hosts(&self) -> impl Future<Output = Result<Vec<String>>> + Send;
+    /// This machine as other machines name it, `ts://<name>` (the form
+    /// [`Self::hosts`] lists), when its `babysit serve` is on the tailnet.
+    /// `None` when it has no tailnet identity (or the transport cannot
+    /// tell).
+    fn self_host(&self) -> impl Future<Output = Result<Option<String>>> + Send {
+        async { Ok(None) }
+    }
     fn run(&self, spec: &RunSpec) -> impl Future<Output = Result<SessionRef>> + Send;
     fn kill(&self, session: &SessionRef) -> impl Future<Output = Result<()>> + Send;
     /// Sets the session's title (`babysit title`), or removes it with
@@ -272,6 +301,7 @@ trait DynTransport: Send + Sync + 'static {
     fn dyn_screenshot<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, Screen>;
     fn dyn_list<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Vec<SessionInfo>>;
     fn dyn_hosts(&self) -> BoxFuture<'_, Vec<String>>;
+    fn dyn_self_host(&self) -> BoxFuture<'_, Option<String>>;
     fn dyn_run<'a>(&'a self, spec: &'a RunSpec) -> BoxFuture<'a, SessionRef>;
     fn dyn_kill<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, ()>;
     fn dyn_set_title<'a>(
@@ -302,6 +332,9 @@ impl<T: Transport> DynTransport for T {
     }
     fn dyn_hosts(&self) -> BoxFuture<'_, Vec<String>> {
         Box::pin(self.hosts())
+    }
+    fn dyn_self_host(&self) -> BoxFuture<'_, Option<String>> {
+        Box::pin(self.self_host())
     }
     fn dyn_run<'a>(&'a self, spec: &'a RunSpec) -> BoxFuture<'a, SessionRef> {
         Box::pin(self.run(spec))
@@ -355,6 +388,9 @@ impl Transport for SharedTransport {
     }
     async fn hosts(&self) -> Result<Vec<String>> {
         self.0.dyn_hosts().await
+    }
+    async fn self_host(&self) -> Result<Option<String>> {
+        self.0.dyn_self_host().await
     }
     async fn run(&self, spec: &RunSpec) -> Result<SessionRef> {
         self.0.dyn_run(spec).await
@@ -629,6 +665,12 @@ impl Transport for CliTransport {
         parse_hosts(&self.output(c).await?)
     }
 
+    async fn self_host(&self) -> Result<Option<String>> {
+        let mut c = async_process::Command::new(&self.program);
+        c.args(["tailnet", "status", "--json"]).kill_on_drop(true);
+        parse_tailnet_self(&self.output(c).await?)
+    }
+
     async fn run(&self, spec: &RunSpec) -> Result<SessionRef> {
         let mut c = self.command(&spec.host);
         c.args([
@@ -780,5 +822,36 @@ mod tests {
             parse_hosts(br#"["ts://a", {"name": "b"}]"#).unwrap(),
             ["ts://a", "ts://b"]
         );
+    }
+
+    #[test]
+    fn parses_the_tailnet_self_host() {
+        // As babysit 0.24.6 prints it.
+        assert_eq!(
+            parse_tailnet_self(
+                br#"{"node":"babysit-yusukes-m5-macbook-pro","version":"0.24.6","auth":"authorized","ipv4":"100.112.2.21","listening":true}"#
+            )
+            .unwrap()
+            .as_deref(),
+            Some("ts://yusukes-m5-macbook-pro")
+        );
+        // A `host` field is taken as it is.
+        assert_eq!(
+            parse_tailnet_self(br#"{"node":"babysit-a","host":"ts://b"}"#)
+                .unwrap()
+                .as_deref(),
+            Some("ts://b")
+        );
+        // No babysit node name: no tailnet host.
+        for json in [
+            &br#"{}"#[..],
+            br#"{"node":""}"#,
+            br#"{"node":"babysit-"}"#,
+            br#"{"node":"laptop"}"#,
+            br#"{"node":null,"host":""}"#,
+        ] {
+            assert_eq!(parse_tailnet_self(json).unwrap(), None, "{json:?}");
+        }
+        assert!(parse_tailnet_self(b"not json").is_err());
     }
 }

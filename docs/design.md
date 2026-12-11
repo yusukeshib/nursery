@@ -160,8 +160,9 @@ Decide details from these.
   composer shows, even before pi reports anything, so updates never move
   the composer. Escape sequences in extension texts are not shown; OSC 8
   hyperlinks are links (accent color) that open on a click (a
-  `babysit://open` link opens its session in the window, other links
-  open with the system). A read-only session shows the line under its note while there
+  `babysit://open` link opens its session in the window, `local` being
+  the host of the session that shows it; other links open with the
+  system). A read-only session shows the line under its note while there
   is something to show.
 
 ## Focus, selection and drops
