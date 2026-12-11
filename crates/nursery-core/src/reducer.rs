@@ -179,6 +179,18 @@ pub struct ToolItem {
     pub result: Option<Value>,
     pub is_error: bool,
     pub duration_ms: Option<u64>,
+    /// The links of the latest result (partial or final) that carried
+    /// `details.links` (see [`result_links`]).
+    pub links: Vec<ToolLink>,
+}
+
+/// A link a tool result carries in `details.links`: `{text, url}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ToolLink {
+    /// What to show (one line).
+    pub text: String,
+    /// What a click opens.
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -425,6 +437,9 @@ impl Transcript {
             let is_error = raw.get("isError").and_then(Value::as_bool).unwrap_or(false);
             self.drop_in_flight_if_role("toolResult");
             let t = self.tool_mut(id, tool_name, None);
+            if let Some(links) = result_links(&result) {
+                t.links = links;
+            }
             if t.result.is_none() {
                 t.result = Some(result);
                 t.is_error = is_error;
@@ -649,6 +664,7 @@ impl Transcript {
                 result: None,
                 is_error: false,
                 duration_ms: None,
+                links: Vec::new(),
             }))),
         };
         // Callers change what they get.
@@ -671,18 +687,26 @@ impl Transcript {
         {
             t.args = a.clone();
         }
-        match phase {
-            ExecPhase::Start => t.phase = ToolPhase::Running,
+        let result = match phase {
+            ExecPhase::Start => {
+                t.phase = ToolPhase::Running;
+                None
+            }
             ExecPhase::Update => {
                 t.phase = ToolPhase::Running;
                 t.partial = x.partial_result.clone();
+                t.partial.as_ref()
             }
             ExecPhase::End => {
                 t.result = x.result.clone();
                 t.is_error = x.is_error.unwrap_or(false);
                 t.duration_ms = x.duration_ms;
                 t.phase = ToolPhase::Done;
+                t.result.as_ref()
             }
+        };
+        if let Some(links) = result.and_then(result_links) {
+            t.links = links;
         }
     }
 
@@ -988,6 +1012,30 @@ fn format_duration(ms: u64) -> String {
     } else {
         format!("{:.1} s", ms as f64 / 1000.)
     }
+}
+
+/// The links a tool result (partial or final) carries: its
+/// `details.links`, an array of `{text, url}`. Entries without a non-empty
+/// string `text` and `url` are left out; texts are made one line. `None`
+/// when the result carries no `details.links` array (it keeps the links
+/// an earlier result gave).
+fn result_links(result: &Value) -> Option<Vec<ToolLink>> {
+    let links = result.get("details")?.get("links")?.as_array()?;
+    Some(
+        links
+            .iter()
+            .filter_map(|l| {
+                let text = l.get("text")?.as_str()?;
+                let text = text.replace(['\r', '\n', '\t'], " ");
+                let text = text.trim();
+                let url = l.get("url")?.as_str()?.trim();
+                (!text.is_empty() && !url.is_empty()).then(|| ToolLink {
+                    text: text.to_owned(),
+                    url: url.to_owned(),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Text of a tool result's `content` blocks.

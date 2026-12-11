@@ -116,13 +116,26 @@ refused.
   is kept per item key, so it survives new output.
 - **Runs and links**: a `spans` node (`{"type": "spans", "value":
   "$.current.footer.spans", "style": "numeric"}`) draws one line from a
-  list of runs `{text, url, tint, quiet}`: a run with a `url` is a link
-  in the accent color that opens on a click (with the system, which
-  hands `babysit://` links to the app registered for them), `tint` colors
-  a run and `quiet` makes it tertiary. It keeps a line's height without
-  runs. `$.current.footer` is the status line (pi's stats, then the
-  extensions' statuses and one-line below-editor widgets, with OSC 8
-  hyperlinks as links and other escape sequences dropped).
+  list of runs `{text, url, tint, quiet}`, cut at the end: a run with a
+  `url` is a link in the accent color that opens on a click (a
+  `babysit://open` link opens its session in this window, as a click on
+  its row does; other links open with the system), `tint` colors a run
+  and `quiet` makes it tertiary. A click on a link does nothing else: in
+  a collapsible's header it does not toggle the block. `separator` is
+  plain text drawn between the runs in the tertiary color (e.g. `" · "`).
+  It keeps a line's height without runs. `$.current.footer` is the
+  status line (pi's stats, then the extensions' statuses and one-line
+  below-editor widgets, with OSC 8 hyperlinks as links and other escape
+  sequences dropped).
+- **Tool links**: a tool result (partial or final) may carry links in
+  `details.links`, an array of `{"text": string, "url": string}`; entries
+  without a non-empty string `text` and `url` are ignored. The latest
+  result that carries `details.links` gives a tool item's `item.links`
+  (`[{text, url}]`, texts made one line; empty when none) and
+  `item.has_links`. A `spans` node draws them as links. The default tool
+  template shows them in the header, collapsed or open, after the
+  summary and before the status, separated by ` · `; the summary is cut
+  first, the links only when the row is still too narrow.
 - **Sheets**: a `sheet` is shown while its `visible` holds. When it is
   shown, its `focus` textarea (default: its first textarea) gets keyboard
   focus, with its text set to its `value` (empty without one) and

@@ -674,6 +674,224 @@ fn described_tool_calls_show_the_description_alone() {
     assert_eq!(tools[6]["has_diff"], true);
 }
 
+/// The `{text, url}` pairs of a tool item's `links`.
+fn link_pairs(tool: &Value) -> Vec<(String, String)> {
+    tool["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            (
+                l["text"].as_str().unwrap().to_owned(),
+                l["url"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn pairs(p: &[(&str, &str)]) -> Vec<(String, String)> {
+    p.iter()
+        .map(|(t, u)| ((*t).to_owned(), (*u).to_owned()))
+        .collect()
+}
+
+#[test]
+fn tool_links_come_from_the_final_result() {
+    let mut t = Transcript::new();
+    for v in [
+        json!({"type": "tool_execution_start", "toolCallId": "c1", "toolName": "job",
+            "args": {"command": "x"}}),
+        json!({"type": "tool_execution_end", "toolCallId": "c1", "toolName": "job",
+            "result": {"content": [{"type": "text", "text": "ok"}],
+            "details": {"links": [{"text": "one", "url": "https://example.com/1"},
+                {"text": "two", "url": "x://open?id=2"}]}}}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(
+        link_pairs(&tool),
+        pairs(&[("one", "https://example.com/1"), ("two", "x://open?id=2")])
+    );
+    assert_eq!(tool["has_links"], true);
+}
+
+#[test]
+fn tool_links_come_from_a_partial_result() {
+    let mut t = Transcript::new();
+    for v in [
+        json!({"type": "tool_execution_start", "toolCallId": "c1", "toolName": "job",
+            "args": {"command": "x"}}),
+        json!({"type": "tool_execution_update", "toolCallId": "c1", "toolName": "job",
+            "partialResult": {"content": [{"type": "text", "text": "started"}],
+            "details": {"links": [{"text": "live", "url": "https://example.com/live"}]}}}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "running");
+    assert_eq!(
+        link_pairs(&tool),
+        pairs(&[("live", "https://example.com/live")])
+    );
+    assert_eq!(tool["has_links"], true);
+    // A final result without `details.links` keeps them.
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "tool_execution_end", "toolCallId": "c1", "toolName": "job",
+            "result": {"content": [{"type": "text", "text": "done"}], "details": {}}}),
+        ),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "done");
+    assert_eq!(
+        link_pairs(&tool),
+        pairs(&[("live", "https://example.com/live")])
+    );
+}
+
+#[test]
+fn tool_links_come_from_a_snapshot_tool_result() {
+    let messages = vec![
+        json!({"role": "user", "content": "x"}),
+        json!({"role": "assistant", "content": [
+            {"type": "toolCall", "id": "c1", "name": "job", "arguments": {"command": "a"}}]}),
+        json!({"role": "toolResult", "toolCallId": "c1", "toolName": "job",
+            "content": [{"type": "text", "text": "ok"}], "isError": false,
+            "details": {"links": [{"text": "one", "url": "https://example.com/1"}]}}),
+    ];
+    let mut t = Transcript::new();
+    t.reset_from_messages(&messages);
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "done");
+    assert_eq!(
+        link_pairs(&tool),
+        pairs(&[("one", "https://example.com/1")])
+    );
+    assert_eq!(tool["has_links"], true);
+}
+
+#[test]
+fn malformed_tool_links_are_ignored() {
+    let mut t = Transcript::new();
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "tool_execution_end", "toolCallId": "c1", "toolName": "job",
+            "result": {"content": [], "details": {"links": [
+                {"text": "ok", "url": "https://example.com/ok"},
+                {"text": "", "url": "https://example.com/empty-text"},
+                {"text": "  ", "url": "https://example.com/blank-text"},
+                {"text": "empty url", "url": ""},
+                {"text": "no url"},
+                {"url": "https://example.com/no-text"},
+                {"text": 3, "url": "https://example.com/number"},
+                {"text": "number url", "url": 3},
+                "https://example.com/string",
+                null,
+                {"text": "two\nlines", "url": "https://example.com/two"}]}}}),
+        ),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(
+        link_pairs(&tool),
+        pairs(&[
+            ("ok", "https://example.com/ok"),
+            ("two lines", "https://example.com/two")
+        ])
+    );
+    // `links` that is not an array carries nothing.
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "tool_execution_end", "toolCallId": "c2", "toolName": "job",
+            "result": {"content": [], "details": {"links": {"text": "a", "url": "b"}}}}),
+        ),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["links"], json!([]));
+    assert_eq!(tool["has_links"], false);
+}
+
+#[test]
+fn no_details_means_no_tool_links() {
+    let mut t = Transcript::new();
+    for v in [
+        json!({"type": "tool_execution_start", "toolCallId": "c1", "toolName": "bash",
+            "args": {"command": "x"}}),
+        json!({"type": "tool_execution_update", "toolCallId": "c1", "toolName": "bash",
+            "partialResult": {"content": [{"type": "text", "text": "partial"}]}}),
+        json!({"type": "tool_execution_end", "toolCallId": "c1", "toolName": "bash",
+            "result": {"content": [{"type": "text", "text": "ok"}]}}),
+    ] {
+        apply(&mut t, &line(v));
+        let tool = tools(&t).pop().unwrap();
+        assert_eq!(tool["links"], json!([]));
+        assert_eq!(tool["has_links"], false);
+    }
+}
+
+#[test]
+fn the_latest_result_with_tool_links_wins() {
+    let mut t = Transcript::new();
+    let update = |links: Value| {
+        line(
+            json!({"type": "tool_execution_update", "toolCallId": "c1", "toolName": "job",
+            "partialResult": {"content": [], "details": {"links": links}}}),
+        )
+    };
+    apply(
+        &mut t,
+        &update(json!([{"text": "a", "url": "https://example.com/a"}])),
+    );
+    apply(
+        &mut t,
+        &update(json!([{"text": "b", "url": "https://example.com/b"},
+            {"text": "c", "url": "https://example.com/c"}])),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(
+        link_pairs(&tool),
+        pairs(&[
+            ("b", "https://example.com/b"),
+            ("c", "https://example.com/c")
+        ])
+    );
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "tool_execution_end", "toolCallId": "c1", "toolName": "job",
+            "result": {"content": [],
+            "details": {"links": [{"text": "d", "url": "https://example.com/d"}]}}}),
+        ),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(link_pairs(&tool), pairs(&[("d", "https://example.com/d")]));
+    // The toolResult message that follows carries the latest links too.
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "message_end", "message": {"role": "toolResult",
+            "toolCallId": "c1", "toolName": "job", "content": [], "isError": false,
+            "details": {"links": [{"text": "e", "url": "https://example.com/e"}]}}}),
+        ),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(link_pairs(&tool), pairs(&[("e", "https://example.com/e")]));
+    // An empty array is the latest links: none.
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "message_end", "message": {"role": "toolResult",
+            "toolCallId": "c1", "toolName": "job", "content": [], "isError": false,
+            "details": {"links": []}}}),
+        ),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["has_links"], false);
+}
+
 #[test]
 fn snapshot_marks_unanswered_history_tools_interrupted() {
     let messages = vec![

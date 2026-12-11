@@ -297,9 +297,11 @@ pub struct TagProps {
 }
 
 /// One line of text made of runs: a list of `{text, url, tint, quiet}`
-/// (e.g. `$.current.footer.spans`). A run with a `url` is a link: a click
-/// opens it (`babysit://` URLs in nursery, others with the system). `tint`
-/// colors a run, `quiet` makes it tertiary.
+/// (e.g. `$.current.footer.spans`, or a tool item's `item.links`). A run
+/// with a `url` is a link in the accent color: a click opens it
+/// (`babysit://open` URLs in this window, others with the system) and does
+/// nothing else (inside a collapsible's header it does not toggle). `tint`
+/// colors a run, `quiet` makes it tertiary. The line is cut at the end.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SpansProps {
@@ -308,6 +310,10 @@ pub struct SpansProps {
     /// Text role of the runs (default `caption`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<TextStyle>,
+    /// Plain text drawn between runs in the tertiary color (e.g. ` · `).
+    /// Not interpolated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub separator: Option<String>,
     /// Fill the remaining width.
     #[serde(default)]
     pub grow: bool,

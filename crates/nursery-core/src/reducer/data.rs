@@ -12,9 +12,9 @@ use serde_json::Value;
 
 use super::preview::tool_preview;
 use super::{
-    Block, ExtensionState, Item, ItemBody, NoticeLevel, Queue, ToolItem, ToolPhase, Transcript,
-    cap_lines, edit_diff, format_duration, one_line, result_content_text, tool_description,
-    tool_kind, tool_summary,
+    Block, ExtensionState, Item, ItemBody, NoticeLevel, Queue, ToolItem, ToolLink, ToolPhase,
+    Transcript, cap_lines, edit_diff, format_duration, one_line, result_content_text,
+    tool_description, tool_kind, tool_summary,
 };
 use crate::ansi;
 use crate::ui::DataUses;
@@ -135,6 +135,12 @@ pub struct ToolItemData<'a> {
     /// tool's), trimmed; empty when none. A described call has no
     /// collapsed preview: collapsed, it is the header alone.
     description: &'a str,
+    /// Links the tool's latest result carrying `details.links` gave
+    /// (`[{text, url}]`, partial or final result; empty: none). Show them
+    /// with a `spans` node: each is a run that opens its `url`.
+    links: &'a [ToolLink],
+    /// There are links.
+    has_links: bool,
     /// streaming, pending, running, done, error, interrupted.
     status: &'static str,
     /// `running…`, `1.2 s`, `error · 85 ms`, `interrupted`, ...
@@ -730,6 +736,8 @@ impl ToolItem {
             args_text: cap_lines(&args_text, 200, 20_000),
             summary: tool_summary(&self.args, &self.args_stream),
             description: tool_description(&self.args).unwrap_or(""),
+            links: &self.links,
+            has_links: !self.links.is_empty(),
             status: self.status(),
             status_text,
             running: !self.phase.is_finished(),
