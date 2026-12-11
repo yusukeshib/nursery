@@ -639,7 +639,8 @@ impl DeckView {
         cx.notify();
     }
 
-    /// Sets and focuses the first textarea of the sheet shown now.
+    /// Sets and focuses the first textarea of the sheet shown now, with its
+    /// text selected so typing replaces it (as renaming in Finder does).
     fn focus_sheet_field(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
         let scope = Scope::new(&self.data);
         if let Some(state) = sheet_textarea(&self.definition.layout, scope)
@@ -648,6 +649,7 @@ impl DeckView {
             state.update(cx, |s, cx| {
                 s.set_value(value, window, cx);
                 s.focus(window, cx);
+                s.select_all(window, cx);
             });
         }
     }
