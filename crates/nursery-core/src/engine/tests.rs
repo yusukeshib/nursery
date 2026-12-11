@@ -1452,7 +1452,7 @@ fn filter_changes_are_persisted() {
             .iter()
             .all(|r| r["id"].as_str().unwrap().contains("worker"))
     );
-    let saved = crate::filter::DeckState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let saved = crate::filter::SavedState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(saved.filter.query, "worker");
     assert!(
         saved
@@ -1471,7 +1471,7 @@ fn filter_changes_are_persisted() {
 
     deck.act(json!({"name": "reset_filter"})).unwrap();
     assert_eq!(deck.data()["filter"]["is_default"], true);
-    let saved = crate::filter::DeckState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let saved = crate::filter::SavedState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(saved.filter, Default::default());
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
@@ -1497,7 +1497,7 @@ fn color_tags_are_toggled_persisted_and_searched() {
     set("purple").unwrap();
     assert!(set("pink").is_err());
     assert_eq!(row(&deck.data(), h, i)["tag"], "purple");
-    let saved = crate::filter::DeckState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let saved = crate::filter::SavedState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(saved.tags.get(h, i), Some(crate::tags::TagColor::Purple));
     // The filter query matches color names.
     deck.act(json!({"name": "set_filter", "field": "query", "value": "purple"}))
@@ -1544,7 +1544,7 @@ fn last_session_is_saved_and_restored() {
     let fake = Fake::new();
     let deck = Deck::with_state(&fake, Some(path.clone()));
     deck.open("local", "s1");
-    let saved = crate::filter::DeckState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let saved = crate::filter::SavedState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(
         saved.last_session,
         Some(crate::filter::SavedSession {
