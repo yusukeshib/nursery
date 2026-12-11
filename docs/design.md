@@ -45,10 +45,10 @@ Decide details from these.
 - **Sidebar**: one collapsible section per host (This Mac, then tailnet
   hosts). A row is one line: the kind icon and the session title (babysit
   `title`, e.g. a pi-babysit description or the first prompt), else its id.
-  Finished
-  sessions are dimmed. A `+` appears when the pointer is over a host header
-  and opens the New Session sheet for that host. A stop icon appears when
-  the pointer is over a running session; stopping a session nursery did not
+  Finished sessions are dimmed. A `+` appears when the pointer is over a
+  host header and opens the New Session sheet for that host. When the
+  pointer is over a session row, a pencil opens the Rename sheet and, for a
+  running session, a stop icon appears; stopping a session nursery did not
   start needs a second click on the row's Confirm Stop. At the bottom, a Filter
   field and a menu that opens upward (kinds, Running Only, hosts, Reset).
 - **Header**: the session title and one line of secondary text (host ·

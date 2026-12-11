@@ -198,6 +198,18 @@ enum Ctx {
 }
 
 impl Checker {
+    /// A prop that is shown as written: `{{ path }}` in it would appear
+    /// literally.
+    fn static_text(&mut self, pointer: &str, text: &str) {
+        if text.contains("{{") {
+            self.error(
+                pointer,
+                "this text is not interpolated; `{{ path }}` would show literally",
+                Some("plain text".into()),
+            );
+        }
+    }
+
     fn error(&mut self, pointer: &str, message: impl Into<String>, expected: Option<String>) {
         self.issues.push(Issue {
             severity: Severity::Error,
@@ -718,6 +730,9 @@ impl Checker {
             }
             "textarea" => {
                 let t: TextareaProps = self.props(p, &ty, &props)?;
+                if let Some(ph) = &t.placeholder {
+                    self.static_text(&format!("{p}/placeholder"), ph);
+                }
                 if let Some(d) = &t.disabled {
                     self.condition(&format!("{p}/disabled"), d, ctx);
                 }
@@ -742,6 +757,9 @@ impl Checker {
                 let t: SelectProps = self.props(p, &ty, &props)?;
                 if ctx == Ctx::Template {
                     self.error(p, "select cannot be used inside a template", None);
+                }
+                if let Some(ph) = &t.placeholder {
+                    self.static_text(&format!("{p}/placeholder"), ph);
                 }
                 self.path(&format!("{p}/options"), &t.options, ctx, true);
                 if let Some(d) = &t.default {
@@ -2054,6 +2072,17 @@ mod tests {
         let c = check("{ not json");
         assert!(!c.ok());
         assert_eq!(c.issues[0].pointer, "");
+    }
+
+    #[test]
+    fn placeholders_are_not_interpolated() {
+        let c = check(
+            r#"{"version": 1, "layout": {"id": "r", "type": "column", "children": [
+            {"id": "t", "type": "textarea", "placeholder": "{{ $.session.id }}"}
+        ]}}"#,
+        );
+        assert!(!c.ok());
+        assert_eq!(c.issues[0].pointer, "/layout/children/0/placeholder");
     }
 
     #[test]

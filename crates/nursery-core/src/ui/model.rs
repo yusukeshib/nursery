@@ -249,6 +249,7 @@ pub struct SelectProps {
     /// (`{{ path }}` interpolation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
+    /// Hint shown while empty. Plain text (not interpolated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<String>,
     #[serde(default)]
@@ -359,6 +360,7 @@ pub enum TextareaVariant {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TextareaProps {
+    /// Hint shown while empty. Plain text (not interpolated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<String>,
     /// Look (default `field`).

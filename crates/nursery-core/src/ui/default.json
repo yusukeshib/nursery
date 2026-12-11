@@ -303,11 +303,11 @@
         "dismiss": "cancel_rename",
         "children": [
           { "id": "rename-heading", "type": "text", "text": "Rename {{ $.deck.rename.label }}", "style": "title" },
-          { "id": "rename-help", "type": "text", "text": "The title is shown instead of the session id. Leave it empty to show the id again.", "style": "secondary" },
+          { "id": "rename-help", "type": "text", "text": "The title is shown instead of the session id ({{ $.deck.rename.id }}). Leave it empty to show the id again.", "style": "secondary" },
           {
             "id": "rename-title",
             "type": "textarea",
-            "placeholder": "{{ $.deck.rename.id }}",
+            "placeholder": "Title",
             "max_rows": 1,
             "submit": { "name": "rename_session", "host": "{{ $.deck.rename.host }}", "session": "{{ $.deck.rename.id }}", "value": "{{ $.input.rename-title }}" }
           },
@@ -398,6 +398,7 @@
           { "id": "session-process", "type": "icon", "symbol": "terminal", "style": "secondary", "visible": "item.process" },
           { "id": "session-label", "type": "text", "text": "{{ item.label }}", "truncate": true, "grow": true },
           { "id": "session-failed", "type": "icon", "symbol": "dot", "tint": "red", "visible": "item.failed" },
+          { "id": "session-rename", "type": "button", "icon": "pencil", "variant": "borderless", "hover_only": true, "tooltip": "Rename", "action": "begin_rename" },
           { "id": "session-stop", "type": "button", "icon": "stop", "variant": "borderless", "hover_only": true, "tooltip": "Stop {{ item.id }}", "visible": "item.can_stop", "action": "stop_session" },
           { "id": "session-stop-confirm", "type": "button", "label": "Confirm Stop", "variant": "destructive", "visible": "item.stop_pending", "action": "stop_session" }
         ]
