@@ -376,8 +376,14 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
             if let Some(bundle) = update::Bundle::running() {
                 let (tx, mut rx) = futures::channel::mpsc::unbounded();
                 let path = bundle.path.clone();
-                update::spawn(bundle, move |staged| {
+                let checker = update::spawn(bundle, move |staged| {
                     let _ = tx.unbounded_send(staged);
+                });
+                // Activating the window checks again after a long gap. A
+                // closed window is noticed below.
+                let _ = cx.update_window(handle, {
+                    let view = view.clone();
+                    move |_, _, cx| view.update(cx, |v, _| v.watch_updates(checker))
                 });
                 let view = view.clone();
                 cx.spawn(async move |cx| {

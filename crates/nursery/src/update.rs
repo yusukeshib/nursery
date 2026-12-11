@@ -3,8 +3,9 @@
 //! Only when nursery runs from an app bundle (`<X>.app/Contents/MacOS/nursery`)
 //! with a numeric `CFBundleVersion` (a release build, see
 //! `scripts/release.sh`); otherwise nothing here runs. A background thread
-//! asks the GitHub API for the latest release shortly after launch and then
-//! every 6 hours. When its build number N (tag `v0.1.<N>`) is greater than
+//! asks the GitHub API for the latest release shortly after launch, then
+//! every 30 minutes, and when the window becomes active after 30 minutes
+//! without a check (see [`Checker`]). When its build number N (tag `v0.1.<N>`) is greater than
 //! the running bundle's `CFBundleVersion`, it downloads the release's
 //! `nursery-0.1.<N>-arm64.dmg` into `~/Library/Caches/nursery/updates`,
 //! copies `nursery.app` out of it and verifies the copy: a valid, strict
@@ -25,14 +26,15 @@
 //!
 //! HTTP goes through `/usr/bin/curl`: nursery has no HTTP client on macOS
 //! (the `reqwest` in `Cargo.lock` is only built for other targets), and a
-//! TLS stack for two requests every 6 hours is not worth its build time and
+//! TLS stack for a request every 30 minutes is not worth its build time and
 //! size, while curl is part of macOS and uses the system's certificates.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use serde::Deserialize;
@@ -48,11 +50,14 @@ const APP_NAME: &str = "nursery.app";
 
 /// The first check, after launch.
 const FIRST_CHECK: Duration = Duration::from_secs(15);
-/// Between checks.
-const INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Between checks. Releases are cut on every merge, so this is short;
+/// unauthenticated GitHub API requests are limited to 60 an hour per IP.
+pub const INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// The first retry after a failed check (offline, rate limited); doubled
 /// up to [`INTERVAL`] while checks keep failing.
-const RETRY: Duration = Duration::from_secs(15 * 60);
+pub const RETRY: Duration = Duration::from_secs(15 * 60);
+/// The least time between checks started by the window becoming active.
+pub const ACTIVATION_THROTTLE: Duration = Duration::from_secs(5 * 60);
 
 const CURL: &str = "/usr/bin/curl";
 const HDIUTIL: &str = "/usr/bin/hdiutil";
@@ -275,13 +280,48 @@ impl Failure {
 
 /// Checks for updates of `bundle` on a background thread for as long as
 /// nursery runs; `ready` gets every verified update newer than the last.
-pub fn spawn(bundle: Bundle, ready: impl Fn(Staged) + Send + 'static) {
+/// The returned [`Checker`] asks for an early check when the app becomes
+/// active.
+pub fn spawn(bundle: Bundle, ready: impl Fn(Staged) + Send + 'static) -> Checker {
+    let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("nursery-update".into())
-        .spawn(move || check_forever(bundle, ready));
+        .spawn(move || check_forever(bundle, rx, ready));
     if let Err(e) = spawned {
         log(format!("could not start the update thread: {e}"));
     }
+    Checker { tx }
+}
+
+/// Tells the update thread about app activation.
+#[derive(Clone)]
+pub struct Checker {
+    tx: mpsc::Sender<()>,
+}
+
+impl Checker {
+    /// The window became active: the update thread checks now when the
+    /// last successful check is [`INTERVAL`] old or older (a Mac that slept
+    /// does not run the periodic timer) and no check started in the last
+    /// [`ACTIVATION_THROTTLE`] (see [`activation_due`]).
+    pub fn activated(&self) {
+        let _ = self.tx.send(());
+    }
+}
+
+/// Whether the window becoming active at `now` starts a check: the last
+/// check that reached GitHub (`checked`) is at least [`INTERVAL`] old (or
+/// none did yet), and the last attempt (`attempted`) at least
+/// [`ACTIVATION_THROTTLE`] old. Wall-clock times, so time asleep counts; a
+/// time in the future (the clock was set back) counts as just now.
+pub fn activation_due(
+    now: SystemTime,
+    checked: Option<SystemTime>,
+    attempted: Option<SystemTime>,
+) -> bool {
+    let age = |t: Option<SystemTime>| t.map(|t| now.duration_since(t).unwrap_or(Duration::ZERO));
+    age(checked).is_none_or(|a| a >= INTERVAL)
+        && age(attempted).is_none_or(|a| a >= ACTIVATION_THROTTLE)
 }
 
 /// `~/Library/Caches/nursery/updates`.
@@ -292,15 +332,24 @@ pub fn cache_dir() -> PathBuf {
     home.join("Library/Caches/nursery/updates")
 }
 
-fn check_forever(bundle: Bundle, ready: impl Fn(Staged)) {
+fn check_forever(bundle: Bundle, activations: mpsc::Receiver<()>, ready: impl Fn(Staged)) {
     let dir = cache_dir();
+    // Activations before the first check are dropped below: it is recent.
     std::thread::sleep(FIRST_CHECK);
     // The newest build offered (or running): only newer ones are offered.
     let mut offered = bundle.build;
     let mut rejected = HashSet::new();
     let mut retry = RETRY;
+    // The last check that reached GitHub, and the last attempt.
+    let mut checked = None;
+    let mut attempted;
     loop {
-        let wait = match check(&dir, offered, &rejected) {
+        attempted = Some(SystemTime::now());
+        let result = check(&dir, offered, &rejected);
+        if !matches!(result, Err(Failure::Retry(_))) {
+            checked = attempted;
+        }
+        let wait = match result {
             Ok(Some(staged)) => {
                 log(format!(
                     "{} is verified and ready ({})",
@@ -334,7 +383,34 @@ fn check_forever(bundle: Bundle, ready: impl Fn(Staged)) {
                 INTERVAL
             }
         };
-        std::thread::sleep(wait);
+        wait_for_next(&activations, wait, checked, attempted);
+    }
+}
+
+/// Waits `wait`, or less when the window becomes active and a check is
+/// due (see [`activation_due`]).
+fn wait_for_next(
+    activations: &mpsc::Receiver<()>,
+    wait: Duration,
+    checked: Option<SystemTime>,
+    attempted: Option<SystemTime>,
+) {
+    let deadline = Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match activations.recv_timeout(left) {
+            Ok(()) if activation_due(SystemTime::now(), checked, attempted) => {
+                log("the app became active, checking now");
+                return;
+            }
+            Ok(()) => {}
+            Err(RecvTimeoutError::Timeout) => return,
+            // The window is gone: only the timer remains.
+            Err(RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(left);
+                return;
+            }
+        }
     }
 }
 

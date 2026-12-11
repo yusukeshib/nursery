@@ -320,3 +320,63 @@ impl Drop for TempDir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+#[test]
+fn checks_stay_within_the_github_rate_limit() {
+    // Unauthenticated: 60 requests an hour per IP. At worst every check
+    // fails (no successful check, so every activation is due): the
+    // periodic retries plus one activation check per throttle period.
+    let hour = Duration::from_secs(60 * 60);
+    let periodic = hour.as_secs() / RETRY.min(INTERVAL).as_secs();
+    let activations = hour.as_secs() / ACTIVATION_THROTTLE.as_secs();
+    assert!(periodic + activations + 1 < 60);
+    // Failed checks back off up to the interval, no further.
+    assert_eq!((RETRY * 2).min(INTERVAL), INTERVAL);
+    assert_eq!(INTERVAL, Duration::from_secs(30 * 60));
+}
+
+#[test]
+fn activation_checks_after_the_interval_and_not_more_often_than_the_throttle() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let ago = |d: Duration| Some(now - d);
+    let min = |m: u64| Duration::from_secs(m * 60);
+    // Nothing checked yet (the first check failed): due once throttled.
+    assert!(activation_due(now, None, None));
+    assert!(activation_due(now, None, ago(min(5))));
+    assert!(!activation_due(now, None, ago(min(4))));
+    // A recent successful check: not due.
+    assert!(!activation_due(now, ago(min(29)), ago(min(29))));
+    // 30 minutes or more since the last successful check.
+    assert!(activation_due(now, ago(min(30)), ago(min(30))));
+    assert!(activation_due(now, ago(min(8 * 60)), ago(min(8 * 60))));
+    // Old success, but a failed attempt within the throttle: not yet.
+    assert!(!activation_due(now, ago(min(45)), ago(min(2))));
+    assert!(activation_due(now, ago(min(45)), ago(min(5))));
+    // The clock was set back: the times count as just now.
+    let later = Some(now + min(60));
+    assert!(!activation_due(now, later, later));
+}
+
+#[test]
+fn wait_for_next_returns_early_only_when_an_activation_is_due() {
+    let now = SystemTime::now();
+    let long = Duration::from_secs(60);
+    // Due: returns at once.
+    let (tx, rx) = mpsc::channel();
+    tx.send(()).unwrap();
+    let start = Instant::now();
+    wait_for_next(&rx, long, None, None);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    // Not due: the activation is dropped and the wait runs out.
+    let short = Duration::from_millis(200);
+    tx.send(()).unwrap();
+    let start = Instant::now();
+    wait_for_next(&rx, short, Some(now), Some(now));
+    assert!(start.elapsed() >= short);
+    assert!(rx.try_recv().is_err());
+    // No window any more: still waits.
+    drop(tx);
+    let start = Instant::now();
+    wait_for_next(&rx, short, None, None);
+    assert!(start.elapsed() >= short);
+}

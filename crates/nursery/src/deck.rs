@@ -181,6 +181,9 @@ pub struct DeckView {
     rename_target: Option<SessionRef>,
     /// A verified update of the app bundle, offered in `$.deck.update`.
     update: Option<UpdateOffer>,
+    /// Told when the window becomes active, to check for updates after a
+    /// long gap (release app bundles only).
+    update_checker: Option<update::Checker>,
     /// The pressable under the pointer.
     hovered: Option<SharedString>,
     /// Widths the user gave `resizable` containers, by node id (clamped to
@@ -244,7 +247,14 @@ impl DeckView {
             style::apply_appearance(v.accent, window, cx);
             cx.notify();
         });
-        let activation = cx.observe_window_activation(window, |_: &mut Self, _, cx| cx.notify());
+        let activation = cx.observe_window_activation(window, |v: &mut Self, window, cx| {
+            if window.is_window_active()
+                && let Some(checker) = &v.update_checker
+            {
+                checker.activated();
+            }
+            cx.notify();
+        });
         let mut view = Self {
             definition: Rc::new(definition),
             ui_errors: Vec::new(),
@@ -268,6 +278,7 @@ impl DeckView {
             new_session_host: None,
             rename_target: None,
             update: None,
+            update_checker: None,
             hovered: None,
             widths: Rc::new(HashMap::new()),
             resizing: None,
@@ -495,6 +506,11 @@ impl DeckView {
             self.reapply_widget_values(window, cx);
         }
         cx.notify();
+    }
+
+    /// Tells `checker` whenever the window becomes active.
+    pub fn watch_updates(&mut self, checker: update::Checker) {
+        self.update_checker = Some(checker);
     }
 
     /// Offers a verified update of `bundle` (`$.deck.update`). Nothing is
