@@ -1,0 +1,121 @@
+name: Release
+
+# Every push to main publishes v0.1.<N> (N = commits on main) as a GitHub
+# Release with a signed, notarized and stapled DMG for Apple silicon.
+# Pull requests that change the release tooling build an unsigned DMG to
+# check that the macOS build and packaging still work.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/release.sh
+      - scripts/bundle.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: macos-15 # arm64
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the version counts every commit on main
+
+      - name: Version
+        id: version
+        run: |
+          n=$(git rev-list --count HEAD)
+          tag="v0.1.$n"
+          {
+            echo "number=$n"
+            echo "version=0.1.$n"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::$tag already exists; nothing to publish"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "will publish $tag"
+          fi
+
+      # Fails here, before the build, when the secrets are not configured:
+      # an unsigned release is never published.
+      - name: Signing secrets
+        if: github.event_name != 'pull_request' && steps.version.outputs.publish == 'true'
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: scripts/release.sh --check
+
+      # rust-toolchain.toml selects the toolchain.
+      - name: Toolchain
+        if: github.event_name == 'pull_request' || steps.version.outputs.publish == 'true'
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Patched dependencies
+        if: github.event_name == 'pull_request' || steps.version.outputs.publish == 'true'
+        run: scripts/patch-deps.sh
+
+      - uses: Swatinem/rust-cache@v2
+        if: github.event_name == 'pull_request' || steps.version.outputs.publish == 'true'
+        with:
+          shared-key: release
+
+      - name: Build unsigned DMG
+        if: github.event_name == 'pull_request'
+        env:
+          NURSERY_VERSION: ${{ steps.version.outputs.version }}
+          NURSERY_BUILD_NUMBER: ${{ steps.version.outputs.number }}
+        run: scripts/release.sh --unsigned
+
+      - name: Build, sign and notarize DMG
+        id: dmg
+        if: github.event_name != 'pull_request' && steps.version.outputs.publish == 'true'
+        env:
+          NURSERY_VERSION: ${{ steps.version.outputs.version }}
+          NURSERY_BUILD_NUMBER: ${{ steps.version.outputs.number }}
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: scripts/release.sh
+
+      - name: Publish release
+        if: github.event_name != 'pull_request' && steps.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DMG: ${{ steps.dmg.outputs.dmg }}
+        run: |
+          gh release create "$TAG" "$DMG" \
+            --target "$GITHUB_SHA" \
+            --title "nursery $VERSION" \
+            --generate-notes
