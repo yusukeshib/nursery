@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 use super::path::{self, Scope};
 use crate::engine::{Action, SessionHeader, View};
 use crate::filter::{FilterField, parse_kind};
-use crate::sessions::SessionKind;
+use crate::sessions::{Direction, SessionKind};
 use crate::tags::TagColor;
 use crate::transport::SessionRef;
 
@@ -188,6 +188,23 @@ pub enum ActionSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<Text>,
     },
+    /// Open the session of the sidebar row before (`previous`) or after
+    /// (`next`) the open session's, among the session rows of
+    /// `$.sessions` (the filter's, without those of closed host sections).
+    /// Nothing past either end; when no row is the open session's, `next`
+    /// opens the first row and `previous` the last.
+    OpenAdjacentSession {
+        /// previous (the row above) or next (the row below).
+        direction: Direction,
+    },
+    /// Show the session shown before the current one in this window, as a
+    /// browser's Back does (`$.view.history.can_go_back`). Sessions no
+    /// longer listed are skipped and dropped from the history.
+    GoBack {},
+    /// Show the session Back left, as a browser's Forward does
+    /// (`$.view.history.can_go_forward`). Showing another session drops
+    /// the sessions ahead.
+    GoForward {},
     /// Start `pi --mode rpc` under babysit on `host` (namespace pi-rpc,
     /// optional `cwd`), then open it. Closes the new-session sheet.
     NewSession {
@@ -842,6 +859,11 @@ pub enum LocalAction {
     ApplyUpdate,
     /// Hide the update toast for the offered version.
     DismissUpdate,
+    /// Show the session shown before the current one (the window's
+    /// history).
+    GoBack,
+    /// Show the session Back left.
+    GoForward,
 }
 
 /// What a resolved action does.
@@ -941,6 +963,11 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
                 id: s.id,
             })
         }
+        ActionSpec::OpenAdjacentSession { direction } => Engine(Action::OpenAdjacentSession {
+            direction: *direction,
+        }),
+        ActionSpec::GoBack {} => Local(LocalAction::GoBack),
+        ActionSpec::GoForward {} => Local(LocalAction::GoForward),
         ActionSpec::NewSession { host, cwd } => Engine(Action::NewSession {
             host: host.text(scope).ok_or("new_session: choose a host")?,
             cwd: text(cwd),
@@ -1093,6 +1120,9 @@ mod tests {
                 "abort",
                 "dequeue",
                 "open_session",
+                "open_adjacent_session",
+                "go_back",
+                "go_forward",
                 "new_session",
                 "begin_new_session",
                 "cancel_new_session",
@@ -1123,6 +1153,20 @@ mod tests {
         };
         assert_eq!(args("abort"), []);
         assert_eq!(args("load_earlier"), []);
+        assert_eq!(args("go_back"), []);
+        assert_eq!(args("go_forward"), []);
+        assert_eq!(
+            args("open_adjacent_session"),
+            [(
+                "direction".into(),
+                true,
+                ArgKind::Choice {
+                    what: "direction".into(),
+                    values: ["previous", "next"].map(String::from).to_vec(),
+                    template: false
+                }
+            )]
+        );
         assert_eq!(
             args("begin_rename"),
             [
@@ -1203,6 +1247,9 @@ mod tests {
             json!({"name": "reset_filter", "field": "query"}),
             json!({"name": "set_filter", "field": "color", "value": "x"}),
             json!({"name": "set_view", "value": "movie"}),
+            json!("open_adjacent_session"),
+            json!({"name": "open_adjacent_session", "direction": "up"}),
+            json!({"name": "go_back", "session": "s1"}),
             json!({"value": "x"}),
             json!(3),
         ] {
@@ -1528,6 +1575,26 @@ mod tests {
             local(json!("dismiss_update"), scope, None),
             LocalAction::DismissUpdate
         );
+        // The history is the window's; going through it needs no open
+        // session.
+        assert_eq!(local(json!("go_back"), scope, None), LocalAction::GoBack);
+        assert_eq!(
+            local(json!("go_forward"), scope, Some(&current)),
+            LocalAction::GoForward
+        );
+    }
+
+    #[test]
+    fn adjacent_sessions_are_the_engines() {
+        let data = json!({});
+        let scope = Scope::new(&data);
+        for (direction, d) in [("previous", Direction::Previous), ("next", Direction::Next)] {
+            let a = json!({"name": "open_adjacent_session", "direction": direction});
+            assert_eq!(
+                engine(resolve(&spec(a), cx(scope, None))),
+                Action::OpenAdjacentSession { direction: d }
+            );
+        }
     }
 
     #[test]

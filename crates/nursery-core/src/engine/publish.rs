@@ -13,7 +13,7 @@ use futures::channel::mpsc;
 use serde_json::{Value, json};
 
 use super::data::RowId;
-use super::{Engine, Event, Op, Reply, patch};
+use super::{Engine, Event, Op, Reply, SessionHeader, patch};
 use crate::filter::Filter;
 use crate::transport::SessionRef;
 use crate::ui::DataUses;
@@ -35,6 +35,8 @@ pub(super) struct Publishing {
     /// What `published` was built from (see [`Engine::changes`]).
     cache: PublishCache,
     rev: u64,
+    /// The header of revision `rev`.
+    pub(super) header: SessionHeader,
     pub(super) subscribers: Vec<mpsc::UnboundedSender<Event>>,
 }
 
@@ -50,6 +52,7 @@ impl Publishing {
             published: Value::Null,
             cache: PublishCache::default(),
             rev: 0,
+            header: SessionHeader::default(),
             subscribers: Vec::new(),
         }
     }
@@ -127,14 +130,20 @@ impl Engine {
             let full = self.data();
             assert_eq!(self.publishing.published, full, "published data model");
             assert_eq!(ops, patch::diff(&before, &full), "patch");
-            assert_eq!(self.header(), header_of(&full), "session header");
+            assert_eq!(
+                self.header(),
+                header_of(&full, &self.list.sessions),
+                "session header"
+            );
         }
-        if ops.is_empty() {
+        // The header can change alone: `listed` is not in `$`.
+        let header = self.header();
+        if ops.is_empty() && header == self.publishing.header {
             return;
         }
-        let header = self.header();
         let p = &mut self.publishing;
         p.rev += 1;
+        p.header = header.clone();
         let event = Event::Patch {
             rev: p.rev,
             ops,
@@ -285,9 +294,13 @@ impl Engine {
     }
 }
 
-/// The header `$` shows (what [`Engine::header`] must equal).
+/// The header `$` shows (what [`Engine::header`] must equal), with the
+/// sessions of the list `rows` (which `$` shows only filtered).
 #[cfg(test)]
-fn header_of(data: &Value) -> super::SessionHeader {
+fn header_of(
+    data: &Value,
+    rows: &[std::sync::Arc<crate::transport::SessionInfo>],
+) -> super::SessionHeader {
     let s = &data["session"];
     let first = &data["current"]["items"][0];
     let notice = &data["deck"]["notice"];
@@ -308,6 +321,11 @@ fn header_of(data: &Value) -> super::SessionHeader {
                 notice["text"].as_str().unwrap_or_default().to_owned(),
             )
         }),
+        listed: std::sync::Arc::new(
+            rows.iter()
+                .map(|s| SessionRef::new(s.host.clone(), s.id.clone()))
+                .collect(),
+        ),
     }
 }
 

@@ -177,6 +177,7 @@ fn symbol_icon(s: Symbol) -> Icon {
         Symbol::Plus => Icon::new(IconName::Plus),
         Symbol::Filter => Icon::default().data(FILTER_SVG),
         Symbol::Search => Icon::new(IconName::Search),
+        Symbol::ChevronLeft => Icon::new(IconName::ChevronLeft),
         Symbol::ChevronRight => Icon::new(IconName::ChevronRight),
         Symbol::ChevronDown => Icon::new(IconName::ChevronDown),
         Symbol::Stop => Icon::default().data(STOP_SVG),

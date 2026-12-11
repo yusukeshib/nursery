@@ -2366,6 +2366,77 @@ mod tests {
         );
     }
 
+    /// The history and adjacent-session actions, and the keys a definition
+    /// may bind although text fields bind them too (⌘ arrows, ⌘[, ⌘]),
+    /// in `shortcuts`, a button's `shortcut` or a textarea's `keys`; the
+    /// selection keys stay the window's.
+    #[test]
+    fn history_actions_and_text_field_keys() {
+        let ok = r#"{"version": 1,
+          "shortcuts": [
+            {"key": "cmd-left", "action": "go_back"},
+            {"key": "cmd-right", "action": "go_forward"},
+            {"key": "cmd-up", "action": {"name": "open_adjacent_session", "direction": "previous"}},
+            {"key": "cmd-down", "action": {"name": "open_adjacent_session", "direction": "next"}}
+          ],
+          "layout": {"id": "root", "type": "column", "children": [
+            {"id": "back", "type": "button", "icon": "chevron_left", "action": "go_back",
+             "shortcut": "cmd-[", "disabled": "!$.view.history.can_go_back"},
+            {"id": "forward", "type": "button", "icon": "chevron_right", "action": "go_forward",
+             "disabled": "!$.view.history.can_go_forward"},
+            {"id": "in", "type": "textarea", "keys": [{"key": "cmd-]", "action": "go_forward"}]}
+          ]}}"#;
+        let c = check(ok);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+
+        let bad = r#"{"version": 1,
+          "shortcuts": [
+            {"key": "cmd-left", "action": "go_back"},
+            {"key": "cmd-left", "action": "go_forward"},
+            {"key": "shift-cmd-left", "action": "go_back"},
+            {"key": "alt-cmd-up", "action": "go_back"},
+            {"key": "cmd-up", "action": "open_adjacent_session"},
+            {"key": "cmd-down", "action": {"name": "open_adjacent_session", "direction": "down"}},
+            {"key": "cmd-[", "action": {"name": "go_back", "session": "s1"}}
+          ],
+          "layout": {"id": "root", "type": "column", "children": [
+            {"id": "t", "type": "text", "text": "{{ $.view.history.can_go_up }}"}
+          ]}}"#;
+        let c = check(bad);
+        let p = pointers(bad);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        for want in [
+            "/shortcuts/1/key",
+            "/shortcuts/2/key",
+            "/shortcuts/3/key",
+            "/shortcuts/4/action",
+            "/shortcuts/5/action/direction",
+            "/shortcuts/6/action/session",
+        ] {
+            assert!(p.contains(&e(want)), "{want} missing in {p:#?}");
+        }
+        assert!(
+            p.contains(&(Severity::Warning, "/layout/children/0/text".to_owned())),
+            "{p:#?}"
+        );
+        let message = |ptr: &str| {
+            c.issues
+                .iter()
+                .find(|i| i.pointer == ptr)
+                .map(|i| i.message.clone())
+                .unwrap()
+        };
+        assert!(message("/shortcuts/1/key").contains("bound twice"));
+        assert!(message("/shortcuts/2/key").contains("keeps for itself"));
+        assert!(message("/shortcuts/5/action/direction").contains("unknown direction `down`"));
+        let expected = c
+            .issues
+            .iter()
+            .find(|i| i.pointer == "/shortcuts/5/action/direction")
+            .and_then(|i| i.expected.clone());
+        assert_eq!(expected.as_deref(), Some("previous, next"));
+    }
+
     /// A virtual list's `on_reach_start` is checked as any action; a
     /// sheet's `focus` names one of its textareas.
     #[test]

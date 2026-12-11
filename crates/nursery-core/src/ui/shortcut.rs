@@ -31,8 +31,8 @@ const NAMED: &[&str] = &[
 /// text fields (GPUI Kit's and the readline keys), the text size, quitting
 /// and the macOS system keys, GPUI Kit's inspector and context menu keys.
 /// A definition cannot bind them. (GPUI Kit's text fields also bind ⌘.,
-/// ⌘F and ⇧⌘F for code editors; the window's textareas do not use
-/// them, so a definition can.)
+/// ⌘F, ⇧⌘F, ⌘[ and ⌘] for code editors; the window's textareas do not
+/// use them, so a definition can. It can bind the [`CARET_KEYS`] too.)
 pub const RESERVED: &[&str] = &[
     // Text size.
     "cmd-=",
@@ -52,10 +52,6 @@ pub const RESERVED: &[&str] = &[
     "cmd-z",
     "shift-cmd-z",
     "cmd-enter",
-    "cmd-left",
-    "cmd-right",
-    "cmd-up",
-    "cmd-down",
     "cmd-backspace",
     "cmd-delete",
     "alt-left",
@@ -71,8 +67,6 @@ pub const RESERVED: &[&str] = &[
     "shift-cmd-down",
     "alt-cmd-up",
     "alt-cmd-down",
-    "cmd-[",
-    "cmd-]",
     "ctrl-backspace",
     "ctrl-shift-a",
     "ctrl-shift-e",
@@ -91,6 +85,25 @@ pub const RESERVED: &[&str] = &[
     "ctrl-u",
     "ctrl-w",
     "ctrl-y",
+];
+
+/// Keys that move the caret in a text field (⌘← and ⌘→ to the line's start
+/// and end, ⌘↑ and ⌘↓ to the text's), which a definition may bind too: the
+/// window runs its binding only while focus is not in a text field or the
+/// focused one is empty, and the caret moves otherwise.
+pub const CARET_KEYS: &[&str] = &["cmd-left", "cmd-right", "cmd-up", "cmd-down"];
+
+/// Keys GPUI Kit's text fields bind that a definition may bind: the
+/// [`CARET_KEYS`], and ⌘[ and ⌘] (indenting in code editors). The
+/// definition's binding comes first in a text field too (for the caret
+/// keys, as [`CARET_KEYS`] says).
+pub const TEXT_FIELD_KEYS: &[&str] = &[
+    "cmd-left",
+    "cmd-right",
+    "cmd-up",
+    "cmd-down",
+    "cmd-[",
+    "cmd-]",
 ];
 
 /// The canonical form of `key` (modifiers in a fixed order), or why it
@@ -193,6 +206,10 @@ mod tests {
             ("shift-f12", "shift-f12"),
             ("cmd-,", "cmd-,"),
             ("cmd-shift--", "shift-cmd--"),
+            ("cmd-left", "cmd-left"),
+            ("cmd-down", "cmd-down"),
+            ("cmd-[", "cmd-["),
+            ("cmd-]", "cmd-]"),
         ] {
             assert_eq!(parse(key).as_deref(), Ok(canonical), "{key}");
         }
@@ -213,6 +230,8 @@ mod tests {
             ("cmd-0", "keeps for itself"),
             ("ctrl-k", "keeps for itself"),
             ("cmd--", "keeps for itself"),
+            ("shift-cmd-left", "keeps for itself"),
+            ("alt-cmd-up", "keeps for itself"),
             ("f13", "unknown key `f13`"),
         ] {
             let err = parse(key).expect_err(key);
@@ -237,6 +256,17 @@ mod tests {
         }
         assert!(parse("escape").is_err());
         assert!(parse("alt-up").is_err());
+    }
+
+    #[test]
+    fn text_field_keys_are_canonical_and_bindable() {
+        for k in TEXT_FIELD_KEYS {
+            assert_eq!(parse(k).as_deref(), Ok(*k));
+            assert_eq!(parse_focused(k).as_deref(), Ok(*k));
+        }
+        for k in CARET_KEYS {
+            assert!(TEXT_FIELD_KEYS.contains(k), "{k}");
+        }
     }
 
     #[test]

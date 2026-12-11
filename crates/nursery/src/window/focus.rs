@@ -53,8 +53,9 @@ impl WindowView {
     /// Gives the composer focus when nothing else should have it: after a
     /// session opened (`focus_pending`), or while focus is on the window
     /// itself (at launch, after a sheet closed, after a click outside text
-    /// fields). A focused text field (the Filter, a sheet's field) keeps
-    /// it.
+    /// fields) or in a text field the data hides now. A focused text field
+    /// that is shown (the Filter, a sheet's field) keeps it. Without a
+    /// composer, the window itself takes it.
     pub(super) fn keep_composer_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pending = std::mem::take(&mut self.focus_pending);
         if self.preview.is_some() || self.context_menu.is_some() {
@@ -74,7 +75,11 @@ impl WindowView {
             }
             return;
         }
-        let idle = self.focus_is_idle(window, cx);
+        // A text field the data hides now (e.g. the composer of a session
+        // shown before a read-only one) holds no focus: keys would reach
+        // nothing.
+        let hidden = self.focus_is_hidden(window, cx);
+        let idle = hidden || self.focus_is_idle(window, cx);
         match self.composer(cx) {
             Some(state) if pending || idle => {
                 if !state.read(cx).focus_handle(cx).is_focused(window) {
@@ -83,9 +88,23 @@ impl WindowView {
             }
             // Something must hold focus for key bindings (⌘N, Esc) to
             // reach the window.
-            _ if window.focused(cx).is_none() => window.focus(&self.focus_handle, cx),
+            _ if hidden || window.focused(cx).is_none() => window.focus(&self.focus_handle, cx),
             _ => {}
         }
+    }
+
+    /// Whether focus is in a textarea that is not shown.
+    fn focus_is_hidden(&self, window: &Window, cx: &App) -> bool {
+        let Some(focused) = self.focused_input(window, cx) else {
+            return false;
+        };
+        let input = self.input_values(cx);
+        let scope = Scope::new(&self.data).with_input(&input);
+        let mut shown = Vec::new();
+        shown_textareas(&self.definition.layout, scope, &mut shown);
+        !shown
+            .iter()
+            .any(|(id, _)| self.inputs.get(id) == Some(&focused))
     }
 
     /// Whether focus is somewhere that takes no typing: nowhere, the window

@@ -459,9 +459,11 @@ impl Engine {
     /// The [`SessionHeader`] of the state now: what `$` shows of it.
     pub(super) fn header(&self) -> SessionHeader {
         let notice = self.notice.as_ref().map(|n| (n.level, n.text.clone()));
+        let listed = self.list.listed.clone();
         let Some(open) = &self.open else {
             return SessionHeader {
                 notice,
+                listed,
                 ..SessionHeader::default()
             };
         };
@@ -474,6 +476,7 @@ impl Engine {
             can_load_earlier: !self.replaying()
                 && replay.is_some_and(|r| r.from.is_some() && r.loading.is_none()),
             notice,
+            listed,
         }
     }
 

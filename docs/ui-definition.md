@@ -93,10 +93,18 @@ refused.
   readline ⌃ keys, selection keys), the text size (⌘+, ⌘-, ⌘0), ⌘Q, ⌘H,
   ⌘M, GPUI Kit's inspector (⌥⌘I) and ⇧F10 (`nursery_core::ui::shortcut`
   lists them). Esc (but in a textarea's `keys`), Return and the arrow keys
-  are the window's too (sheets, menus, the composer). The default
-  definition binds ⌘N (`shortcuts`), ⌘F (the Filter), ⌘. (the Interrupt
-  button, shown only while `$.session.can_abort`), and in the composer
-  Esc (`abort` while `$.session.can_abort`) and ⌥↑ (`dequeue`); File > New
+  are the window's too (sheets, menus, the composer).
+  ⌘←, ⌘→, ⌘↑ and ⌘↓ move the caret in a text field (to the line's start
+  and end, and the text's); a definition may bind them all the same: the
+  window runs its binding while focus is not in a text field or the
+  focused one is empty, and moves the caret while it has text. ⌘[ and ⌘]
+  (indenting in GPUI Kit's code editors) are a definition's always, in a
+  text field too.
+  The default definition binds ⌘N (`shortcuts`), ⌘F (the Filter), ⌘. (the
+  Interrupt button, shown only while `$.session.can_abort`), in the
+  composer Esc (`abort` while `$.session.can_abort`) and ⌥↑ (`dequeue`),
+  and in `shortcuts` ⌘[ / ⌘← (`go_back`), ⌘] / ⌘→ (`go_forward`) and
+  ⌘↑ / ⌘↓ (`open_adjacent_session`, `previous` / `next`); File > New
   Session… runs the key bound to `begin_new_session` and shows it (the
   definition's keys are bound before the menus are set, from launch on).
 - **Selectable text**: `text`, `markdown` and `raw_json` can be selected
@@ -182,6 +190,21 @@ refused.
   ready" with Restart to Update (`apply_update`), "Installing nursery
   0.1.N…" while it installs, and the error after a failed install, with
   Restart to Update to retry; ✕ runs `dismiss_update`.
+- **History**: the window keeps the sessions it showed, as a browser
+  does, in memory: every change of the open session is a visit (a click
+  in the sidebar, `open_adjacent_session`, a `babysit://` link, a new
+  session), but showing the session shown already. `go_back` and
+  `go_forward` move through the visits without adding any; a visit after
+  `go_back` drops the ones ahead. Sessions the hosts no longer list are
+  skipped and dropped. It keeps the last 100 visits.
+  `$.view.history.can_go_back` and `can_go_forward` say whether they would
+  show another session. The default definition's header starts with Back
+  and Forward buttons (chevrons, disabled while those are false).
+  `open_adjacent_session` opens the session of the sidebar row above
+  (`"direction": "previous"`) or below (`next`) the open one's: the
+  session rows of `$.sessions` (the filter's, without those of closed
+  host sections), stopping at either end; when no row is the open
+  session's, `next` opens the first row and `previous` the last.
 - **Images**: clicking an image of an `images` node opens it in the
   window's preview sheet (Esc, a click outside or its close button closes
   it).
@@ -213,10 +236,12 @@ refused.
   template). Items without a template show as
   a collapsed raw-JSON row, so new pi record types stay visible.
 - **Actions** (a name, or an object with `name` and arguments):
-  `send_prompt`, `abort`, `dequeue`, `send_rpc`, `open_session`, `new_session`,
+  `send_prompt`, `abort`, `dequeue`, `send_rpc`, `open_session`,
+  `open_adjacent_session`, `new_session`,
   `stop_session`, `cancel_stop`, `rename_session`, `set_filter`, `toggle_filter`,
   `reset_filter`, `toggle_host`, `set_tag`, `set_view`, `load_earlier`, and
-  the window-only `begin_new_session` / `cancel_new_session` (the New
+  the window-only `go_back` / `go_forward` (the window's history, see
+  History), `begin_new_session` / `cancel_new_session` (the New
   Session sheet) and `begin_rename` / `cancel_rename` (the Rename sheet,
   `title`: the session's title, by default the item's), `apply_update`
   (install the update in `$.view.update` and restart; see the README's
@@ -228,7 +253,8 @@ refused.
   `ActionSpec`, and `x-actions`) lists every action, its description and
   its arguments with their types: text arguments interpolate
   `{{ path }}`; `set_filter` / `toggle_filter` take a literal `field`
-  (query, hosts, kinds, running_only, namespace); `set_view`'s `value` is
+  (query, hosts, kinds, running_only, namespace); `open_adjacent_session`'s
+  `direction` is `previous` or `next`; `set_view`'s `value` is
   a view (transcript, log, screen) or a `{{ path }}` that gives one;
   `send_rpc`'s `rpc` is an object with a string `type`. `ui check`
   reports an unknown action as a warning (the node renders as a
@@ -279,8 +305,9 @@ refused.
   `update` (a verified app update with `version`, `state` (`ready`,
   `installing`, `failed`), the booleans `ready`, `installing` and
   `failed` for conditions, `toast` (not dismissed with `dismiss_update`)
-  and `error`, null while there is none) and `ui` (the definition's load
-  `status` and `errors`). The window sets only `$.input` and `$.view`,
+  and `error`, null while there is none), `ui` (the definition's load
+  `status` and `errors`) and `history` (`can_go_back`, `can_go_forward`,
+  see History). The window sets only `$.input` and `$.view`,
   which the engine never builds; the engine builds the rest. A test
   compares the schema with the `$` the engine builds from the recorded
   sessions (`crates/nursery-core/tests/data_model.rs`).

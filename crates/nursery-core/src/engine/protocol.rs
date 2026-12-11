@@ -11,12 +11,16 @@
 //! Actions are resolved: every binding of a UI definition (`$.input`,
 //! `item`) was evaluated by the client that owns it.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::View;
 use crate::filter::FilterField;
 use crate::pi::reducer::NoticeLevel;
+use crate::sessions::Direction;
 use crate::transport::SessionRef;
 use crate::ui::DataUses;
 
@@ -58,6 +62,14 @@ pub enum Action {
     OpenSession {
         host: String,
         id: String,
+    },
+    /// Open the session of the sidebar row before or after the open
+    /// session's (in `$.sessions`: the rows the filter shows, without those
+    /// of closed host sections). Nothing past either end; when no row is
+    /// the open session's, the first row (`next`) or the last
+    /// (`previous`).
+    OpenAdjacentSession {
+        direction: Direction,
     },
     /// Set a session's title (`babysit title`); `None` removes it.
     RenameSession {
@@ -199,8 +211,8 @@ pub enum Event {
 
 /// What a client needs to know about the open session to act on it,
 /// typed: the client never reads these from `$` by fixed paths, which
-/// belong to its definition. Each is also in `$` (named on each field),
-/// where a definition shows it.
+/// belong to its definition. Each but [`Self::listed`] is also in `$`
+/// (named on each field), where a definition shows it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionHeader {
     /// The open session (`$.session.host` and `$.session.id` while
@@ -217,6 +229,10 @@ pub struct SessionHeader {
     pub can_load_earlier: bool,
     /// The engine's notice (`$.deck.notice`).
     pub notice: Option<(NoticeLevel, String)>,
+    /// Every session the hosts list, whether the filter shows it or not
+    /// (`$.sessions` has only those it shows): a client drops sessions
+    /// that no longer exist, e.g. from its history of sessions shown.
+    pub listed: Arc<BTreeSet<SessionRef>>,
 }
 
 impl SessionHeader {
@@ -399,6 +415,13 @@ mod tests {
                 prepended: 3,
                 can_load_earlier: true,
                 notice: Some((NoticeLevel::Error, "failed".into())),
+                listed: Arc::new(
+                    [
+                        SessionRef::new("local", "s1"),
+                        SessionRef::new("ts://a", "s2"),
+                    ]
+                    .into(),
+                ),
             },
         };
         let json = serde_json::to_value(&patch).unwrap();
@@ -408,7 +431,8 @@ mod tests {
                 {"op": "set", "path": "/session", "value": {"open": true}},
                 {"op": "splice", "path": "/sessions", "start": 1, "delete": 0, "insert": [{"key": "a"}]},
             ], "header": {"session": {"host": "local", "id": "s1"}, "title": "Fix",
-                "prepended": 3, "can_load_earlier": true, "notice": ["error", "failed"]}})
+                "prepended": 3, "can_load_earlier": true, "notice": ["error", "failed"],
+                "listed": [{"host": "local", "id": "s1"}, {"host": "ts://a", "id": "s2"}]}})
         );
         assert_eq!(serde_json::from_value::<Event>(json).unwrap(), patch);
         let snap = Event::Snapshot {
@@ -419,7 +443,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&snap).unwrap(),
             json!({"event": "snapshot", "rev": 0, "data": {}, "header": {"session": null,
-                "title": null, "prepended": 0, "can_load_earlier": false, "notice": null}})
+                "title": null, "prepended": 0, "can_load_earlier": false, "notice": null,
+                "listed": []}})
         );
     }
 }

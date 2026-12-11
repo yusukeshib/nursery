@@ -14,7 +14,7 @@ use super::layout::shown_textareas;
 
 impl WindowView {
     /// The textarea that has focus.
-    fn focused_input(&self, window: &Window, cx: &App) -> Option<Entity<TextareaState>> {
+    pub(super) fn focused_input(&self, window: &Window, cx: &App) -> Option<Entity<TextareaState>> {
         self.inputs
             .values()
             .find(|s| s.read(cx).focus_handle(cx).is_focused(window))

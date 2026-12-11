@@ -1566,7 +1566,22 @@ fn definition_keys(cx: &mut TestAppContext) {
     assert_eq!(super::keys::new_session_key(&def).as_deref(), Some("cmd-n"));
     let mut keys = super::keys::definition_keys(&def);
     keys.sort();
-    assert_eq!(keys, ["alt-up", "cmd-.", "cmd-f", "cmd-n", "escape"]);
+    assert_eq!(
+        keys,
+        [
+            "alt-up",
+            "cmd-.",
+            "cmd-[",
+            "cmd-]",
+            "cmd-down",
+            "cmd-f",
+            "cmd-left",
+            "cmd-n",
+            "cmd-right",
+            "cmd-up",
+            "escape"
+        ]
+    );
     redraw(cx, &view);
     cx.simulate_keystrokes("cmd-n");
     redraw(cx, &view);
@@ -1623,7 +1638,10 @@ fn new_session_menu_item_has_its_key_at_launch(cx: &mut TestAppContext) {
 /// Every key the window binds itself (and GPUI Kit's text fields) is one a
 /// definition cannot bind (`nursery_core::ui::shortcut::RESERVED`), but for
 /// GPUI Kit's code editor keys, which the window's textareas do not handle
-/// (a key they do not handle goes on to the window's binding). macOS only:
+/// (a key they do not handle goes on to the window's binding), and the
+/// text field keys a definition's binding goes before
+/// (`shortcut::TEXT_FIELD_KEYS`: the caret keys only while the field is
+/// empty, see `session_history_and_keys`). macOS only:
 /// GPUI Kit binds other keys elsewhere (ctrl for cmd), and nursery is a Mac
 /// app.
 #[cfg(target_os = "macos")]
@@ -1664,10 +1682,11 @@ fn window_keys_cannot_be_bound_by_a_definition(cx: &mut TestAppContext) {
             .collect()
     });
     assert!(keys.contains(&"cmd-q".to_owned()), "{keys:?}");
+    let text_field = |k: &str| nursery_core::ui::shortcut::TEXT_FIELD_KEYS.contains(&k);
     let bindable: Vec<&String> = keys
         .iter()
         .filter(|k| nursery_core::ui::shortcut::parse(k).is_ok())
-        .filter(|k| !["cmd-.", "cmd-f", "shift-cmd-f"].contains(&k.as_str()))
+        .filter(|k| !["cmd-.", "cmd-f", "shift-cmd-f"].contains(&k.as_str()) && !text_field(k))
         .collect();
     assert!(bindable.is_empty(), "a definition could bind {bindable:?}");
     // A textarea's `keys` may also take Esc: the composer's goes before the
@@ -1676,8 +1695,15 @@ fn window_keys_cannot_be_bound_by_a_definition(cx: &mut TestAppContext) {
     let bindable: Vec<&String> = keys
         .iter()
         .filter(|k| nursery_core::ui::shortcut::parse_focused(k).is_ok())
-        .filter(|k| !["cmd-.", "cmd-f", "shift-cmd-f", "escape"].contains(&k.as_str()))
+        .filter(|k| {
+            !["cmd-.", "cmd-f", "shift-cmd-f", "escape"].contains(&k.as_str()) && !text_field(k)
+        })
         .collect();
+    // GPUI Kit's text fields do bind them (else the window would not need
+    // to go first).
+    for k in nursery_core::ui::shortcut::TEXT_FIELD_KEYS {
+        assert!(keys.iter().any(|b| b == k), "{k} is not a text field key");
+    }
     assert!(
         bindable.is_empty(),
         "a textarea's keys could bind {bindable:?}"
@@ -1771,5 +1797,204 @@ fn reaching_the_start_runs_the_lists_action(cx: &mut TestAppContext) {
             v.reach_start("sessions", window, cx);
             assert!(!v.lists["sessions"].reach_pending);
         })
+    });
+}
+
+/// Opens deck session `id` and makes it live: its composer is enabled.
+fn live(cx: &mut VisualTestContext, view: &Entity<WindowView>, fake: &Fake, id: &str) {
+    let syncs = || {
+        fake.log(|l| {
+            l.writes
+                .iter()
+                .filter(|w| w["type"] == "get_messages")
+                .count()
+        })
+    };
+    let before = syncs();
+    action(
+        cx,
+        view,
+        json!({"name": "open_session", "host": "local", "session": id}),
+        None,
+    );
+    settle(cx, view, "connecting", |_, _| syncs() > before);
+    fake.sync();
+    settle(cx, view, "live", |v, _| {
+        v.data()["session"]["id"] == id && v.data()["session"]["connected"] == true
+    });
+    redraw(cx, view);
+}
+
+/// The open session's id.
+fn shown(cx: &mut VisualTestContext, view: &Entity<WindowView>) -> String {
+    data(cx, view)["session"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// `$.view.history`: (`can_go_back`, `can_go_forward`), what the Back and
+/// Forward buttons' `disabled` read.
+fn can_go(cx: &mut VisualTestContext, view: &Entity<WindowView>) -> (bool, bool) {
+    let h = data(cx, view)["view"]["history"].clone();
+    (h["can_go_back"] == true, h["can_go_forward"] == true)
+}
+
+/// Gives the engine time to act on a key that should do nothing to the
+/// open session.
+fn idle(cx: &mut VisualTestContext) {
+    for _ in 0..10 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cx.run_until_parked();
+}
+
+/// The history of sessions shown and its keys (the default definition):
+/// ⌘← / ⌘[ go back and ⌘→ / ⌘] forward; ⌘↑ / ⌘↓ open the sidebar's row
+/// above or below. In a text field with text the ⌘ arrows move the caret
+/// instead; ⌘[ and ⌘] still go. Sessions no longer listed are skipped.
+#[gpui_kit::test]
+fn session_history_and_keys(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    fake.rows.lock().unwrap().push(
+        SessionInfo::from_value(json!({"id": "s3", "host": "local", "namespace": "pi-rpc",
+            "state": "running", "started_at": "2020-01-01T00:00:00Z",
+            "cmd": ["pi", "--mode", "rpc"]}))
+        .unwrap(),
+    );
+    let (view, cx) = open_window(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    assert_eq!(can_go(cx, &view), (false, false));
+    live(cx, &view, &fake, "s1");
+    assert_eq!(can_go(cx, &view), (false, false));
+    live(cx, &view, &fake, "s2");
+    live(cx, &view, &fake, "s3");
+    assert_eq!(can_go(cx, &view), (true, false));
+
+    // The composer has focus and is empty: ⌘← goes back.
+    assert!(focused(cx, &view, "input"));
+    cx.simulate_keystrokes("cmd-left");
+    settle(cx, &view, "back to s2", |v, _| {
+        v.data()["session"]["id"] == "s2"
+    });
+    assert_eq!(can_go(cx, &view), (true, true));
+    fake.sync();
+    settle(cx, &view, "s2 live", |v, _| {
+        v.data()["session"]["connected"] == true
+    });
+    redraw(cx, &view);
+
+    // With text, the ⌘ arrows move the caret and the session stays.
+    assert!(focused(cx, &view, "input"));
+    set_input(cx, &view, "input", "hello");
+    let cursor = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, cx| v.inputs["input"].read(cx).cursor())
+    };
+    cx.simulate_keystrokes("cmd-left");
+    idle(cx);
+    assert_eq!(cursor(cx), 0);
+    cx.simulate_keystrokes("cmd-right");
+    idle(cx);
+    assert_eq!(cursor(cx), 5);
+    cx.simulate_keystrokes("cmd-up");
+    cx.simulate_keystrokes("cmd-down");
+    idle(cx);
+    assert_eq!(shown(cx, &view), "s2");
+    assert_eq!(can_go(cx, &view), (true, true));
+    assert_eq!(input_text(cx, &view, "input"), "hello");
+
+    // ⌘[ and ⌘] go even so (and indent nothing).
+    cx.simulate_keystrokes("cmd-[");
+    settle(cx, &view, "back to s1", |v, _| {
+        v.data()["session"]["id"] == "s1"
+    });
+    assert_eq!(can_go(cx, &view), (false, true));
+    cx.simulate_keystrokes("cmd-]");
+    settle(cx, &view, "forward to s2", |v, _| {
+        v.data()["session"]["id"] == "s2"
+    });
+    cx.simulate_keystrokes("cmd-]");
+    settle(cx, &view, "forward to s3", |v, _| {
+        v.data()["session"]["id"] == "s3"
+    });
+    assert_eq!(can_go(cx, &view), (true, false));
+    assert_eq!(input_text(cx, &view, "input"), "hello");
+    set_input(cx, &view, "input", "");
+
+    // The buttons' actions do the same.
+    action(cx, &view, json!("go_back"), None);
+    settle(cx, &view, "back to s2", |v, _| {
+        v.data()["session"]["id"] == "s2"
+    });
+    action(cx, &view, json!("go_forward"), None);
+    settle(cx, &view, "forward to s3", |v, _| {
+        v.data()["session"]["id"] == "s3"
+    });
+
+    // ⌘↑ and ⌘↓: the sidebar's rows above and below (each a visit).
+    let rows: Vec<String> = data(cx, &view)["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "session")
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .collect();
+    // Same start time: by id.
+    let at = rows.iter().position(|r| r == "s3").unwrap();
+    assert_eq!(rows[at - 2..=at], ["s1", "s2", "s3"], "{rows:?}");
+    cx.simulate_keystrokes("cmd-up");
+    settle(cx, &view, "the row above", |v, _| {
+        v.data()["session"]["id"] == "s2"
+    });
+    cx.simulate_keystrokes("cmd-down");
+    settle(cx, &view, "s3 again", |v, _| {
+        v.data()["session"]["id"] == "s3"
+    });
+    // History: s1 s2 s3 s2 s3.
+    action(cx, &view, json!("go_back"), None);
+    settle(cx, &view, "back to s2", |v, _| {
+        v.data()["session"]["id"] == "s2"
+    });
+    action(cx, &view, json!("go_forward"), None);
+    settle(cx, &view, "forward to s3", |v, _| {
+        v.data()["session"]["id"] == "s3"
+    });
+
+    // A session no longer listed is skipped (and dropped): without s2,
+    // Back from s3 reaches s1 (s1 s3 s3 merge into s1 s3).
+    fake.rows
+        .lock()
+        .unwrap()
+        .retain(|r| !(r.host == "local" && r.id == "s2"));
+    fake.changed("local");
+    settle(cx, &view, "the shorter list", |v, _| {
+        !v.header.listed.contains(&SessionRef::new("local", "s2"))
+    });
+    action(cx, &view, json!("go_back"), None);
+    settle(cx, &view, "back past the gone ones", |v, _| {
+        v.data()["session"]["id"] == "s1"
+    });
+    assert_eq!(can_go(cx, &view), (false, true));
+
+    // A read-only session has no composer: the hidden one gives up focus,
+    // so the keys still reach the window.
+    redraw(cx, &view);
+    let row = data(cx, &view)["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "session" && r["read_only"] == true)
+        .cloned()
+        .expect("a read-only row");
+    action(cx, &view, json!("open_session"), Some(row.clone()));
+    settle(cx, &view, "the read-only session", |v, _| {
+        v.data()["session"]["id"] == row["id"]
+    });
+    redraw(cx, &view);
+    assert!(!focused(cx, &view, "input"));
+    cx.simulate_keystrokes("cmd-left");
+    settle(cx, &view, "back to s1", |v, _| {
+        v.data()["session"]["id"] == "s1"
     });
 }
