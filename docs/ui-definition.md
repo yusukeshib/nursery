@@ -142,8 +142,24 @@ refused.
   `begin_new_session` / `cancel_new_session` (the New Session sheet) and
   `begin_rename` / `cancel_rename` (the Rename sheet) and `apply_update`
   (install the update in `$.deck.update` and restart; see the README's
-  Updates). The window resolves the
-  bindings in their arguments and sends the result to the engine (see
+  Updates). A name alone works
+  for actions that need no argument (`"stop_session"`); otherwise write
+  `{"name": "set_view", "value": "screen"}`. The schema (`Action` and
+  `ActionSpec`, and `x-actions`) lists every action, its description and
+  its arguments with their types: text arguments interpolate
+  `{{ path }}`; `set_filter` / `toggle_filter` take a literal `field`
+  (query, hosts, kinds, running_only, namespace); `set_view`'s `value` is
+  a view (transcript, log, screen) or a `{{ path }}` that gives one;
+  `send_rpc`'s `rpc` is an object with a string `type`. `ui check`
+  reports an unknown action as a warning (the node renders as a
+  placeholder; a close name is suggested), and as errors an argument the
+  action does not take (with the ones it does), a missing required
+  argument, a value that is not one of the allowed ones (e.g. a filter
+  field, a view, a session kind in a `kinds` value, or a tag color),
+  `host` without `session`, toggling a text filter field, `set_tag`
+  without a `value` outside a menu's `tag` entry, and an `input` or
+  `$.input.<id>` naming no textarea or select. The window resolves the
+  bindings in the arguments and sends the result to the engine (see
   [architecture.md](architecture.md)). `send_prompt`, `abort`, `send_rpc`
   and `set_view` act on the session the window shows open: the window adds
   it, and the engine refuses the action when another session is open by

@@ -9,7 +9,9 @@
 //!
 //! Everything here is pure; the app interprets the checked [`Definition`].
 //!
-//! - [`model`]: the props of each primitive and the action specs.
+//! - [`model`]: the props of each primitive.
+//! - [`action`]: every action ([`ActionSpec`]) and its arguments, and
+//!   resolving actions in the window.
 //! - [`check`](mod@check): validation of a definition file, which yields a
 //!   [`Definition`] and its [`Issue`]s.
 //! - [`data`]: the data model `$` that bindings read, and the shape the
@@ -17,7 +19,7 @@
 //! - [`schema`]: the JSON Schema of definition files (`nursery schema`).
 //! - [`template`]: which template renders a list item.
 //! - [`path`]: the binding language; [`uses`]: which optional fields a
-//!   definition reads; [`action`]: resolving actions in the window.
+//!   definition reads.
 
 pub mod action;
 pub mod check;
@@ -29,6 +31,7 @@ pub mod schema;
 pub mod template;
 pub mod uses;
 
+pub use action::{ActionProp, ActionSpec};
 pub use check::{Checked, Issue, Severity, check, prop_names};
 pub use data::DataModel;
 pub use model::*;

@@ -14,6 +14,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::View;
+use crate::filter::FilterField;
 use crate::ui::DataUses;
 
 /// A request to the engine.
@@ -37,7 +39,9 @@ pub enum Method {
     Uses(DataUses),
 }
 
-/// A resolved action.
+/// A resolved action. A UI definition's actions
+/// ([`crate::ui::action::ActionSpec`]) resolve to these (or to window-only
+/// ones).
 ///
 /// Actions on the open session (`send_prompt`, `abort`, `send_rpc`,
 /// `set_view`, `load_earlier`) name it with `host` and `id`; the engine
@@ -102,12 +106,12 @@ pub enum Action {
     },
     /// Set filter `field` to `value`.
     SetFilter {
-        field: String,
+        field: FilterField,
         value: String,
     },
     /// Toggle filter `field` (or `value` in it).
     ToggleFilter {
-        field: String,
+        field: FilterField,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         value: Option<String>,
     },
@@ -128,7 +132,7 @@ pub enum Action {
     SetView {
         host: String,
         id: String,
-        view: String,
+        view: View,
     },
     /// Load the output before what a read-only transcript shows.
     LoadEarlier {
@@ -252,14 +256,14 @@ mod tests {
             (
                 json!({"name": "set_filter", "field": "query", "value": "a "}),
                 Action::SetFilter {
-                    field: "query".into(),
+                    field: FilterField::Query,
                     value: "a ".into(),
                 },
             ),
             (
                 json!({"name": "toggle_filter", "field": "running_only"}),
                 Action::ToggleFilter {
-                    field: "running_only".into(),
+                    field: FilterField::RunningOnly,
                     value: None,
                 },
             ),
@@ -276,7 +280,7 @@ mod tests {
                 Action::SetView {
                     host: "local".into(),
                     id: "x".into(),
-                    view: "screen".into(),
+                    view: View::Screen,
                 },
             ),
             (
@@ -302,6 +306,9 @@ mod tests {
             json!({"name": "send_prompt", "text": "hi"}),
             json!({"name": "load_earlier"}),
             json!({"name": "fly"}),
+            // Arguments are typed.
+            json!({"name": "set_filter", "field": "color", "value": "x"}),
+            json!({"name": "set_view", "host": "local", "id": "x", "view": "movie"}),
         ] {
             assert!(
                 serde_json::from_value::<Action>(bad.clone()).is_err(),

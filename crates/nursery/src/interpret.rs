@@ -20,9 +20,9 @@ use gpui_kit::*;
 use nursery_core::tags::TagColor;
 use nursery_core::ui::path::{self, Scope};
 use nursery_core::ui::{
-    ActionCall, ActionSpec, Align, ButtonVariant, ContainerProps, Direction, Edge, Justify,
-    MenuButtonProps, MenuEntry, Node, NodeKind, PressStyle, Resizable, SheetProps, Surface, Symbol,
-    Template, TextStyle, TextareaVariant, Tint, markdown, select_template,
+    ActionProp, Align, ButtonVariant, ContainerProps, Direction, Edge, Justify, MenuButtonProps,
+    MenuEntry, Node, NodeKind, PressStyle, Resizable, SheetProps, Surface, Symbol, Template,
+    TextStyle, TextareaVariant, Tint, markdown, select_template,
 };
 use serde_json::Value;
 
@@ -97,7 +97,7 @@ impl Env {
     /// A click handler running `action` with `item`.
     fn handler_for(
         &self,
-        action: &ActionSpec,
+        action: &ActionProp,
         item: Option<Rc<Value>>,
     ) -> Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static> {
         let view = self.view.clone()?;
@@ -111,7 +111,7 @@ impl Env {
     /// A click handler running `action` with this node's `item`.
     fn on_action(
         &self,
-        action: &ActionSpec,
+        action: &ActionProp,
     ) -> Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static> {
         self.handler_for(action, self.item.clone())
     }
@@ -910,7 +910,7 @@ fn fill_menu(mut menu: PopupMenu, entries: &[MenuEntry], env: &Env) -> PopupMenu
 /// `value` (the menu then closes).
 fn tag_dots_row(
     set: Option<TagColor>,
-    action: Option<&ActionSpec>,
+    action: Option<&ActionProp>,
     env: &Env,
     item: Option<Rc<Value>>,
     cx: &App,
@@ -938,7 +938,7 @@ fn tag_dots_row(
             );
         }
         if let Some(a) = action {
-            let a = with_value(a, c.as_str());
+            let a = a.with_value(c.as_str());
             if let Some(h) = env.handler_for(&a, item.clone()) {
                 dot = dot.on_click(h);
             }
@@ -954,25 +954,6 @@ fn tag_dots_row(
         .py(px(2.))
         .children(dots.collect::<Vec<_>>())
         .into_any_element()
-}
-
-/// `a` with its `value` argument set to `value`.
-fn with_value(a: &ActionSpec, value: &str) -> ActionSpec {
-    let mut call = match a {
-        ActionSpec::Name(n) => ActionCall {
-            name: n.clone(),
-            input: None,
-            rpc: None,
-            host: None,
-            session: None,
-            cwd: None,
-            field: None,
-            value: None,
-        },
-        ActionSpec::Full(c) => (**c).clone(),
-    };
-    call.value = Some(value.to_owned());
-    ActionSpec::Full(Box::new(call))
 }
 
 /// A `spans` node: one line of runs, cut at the end; runs with a `url`

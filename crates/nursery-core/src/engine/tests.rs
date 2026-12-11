@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::actions::PendingStop;
 use super::open::Body;
-use super::{Action, Engine, EngineHandle, Event, Method, StateFile, patch};
+use super::{Action, Engine, EngineHandle, Event, Method, StateFile, View, patch};
 use crate::protocol::Line;
 use crate::reducer::NoticeLevel;
 use crate::screen::{Screen, parse_screenshot};
@@ -23,9 +23,9 @@ use crate::transport::{
     Attachment, LogStream, RunSpec, SessionInfo, SessionRef, SessionState, SessionStatus,
     SharedTransport, Transport, parse_list,
 };
-use crate::ui::action::{self as ui_action, Action as UiAction};
+use crate::ui::action::{self as ui_action, Resolved};
 use crate::ui::path::{self, Scope};
-use crate::ui::{ActionSpec, Definition, Node, NodeKind};
+use crate::ui::{ActionProp, Definition, Node, NodeKind};
 
 const LIST_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/babysit-list-all-hosts.json");
 const ALL_KINDS: &[u8] = include_bytes!("../../tests/fixtures/babysit-list-all-kinds.json");
@@ -801,13 +801,21 @@ fn feeding_records_updates_the_data_model() {
 /// runs it.
 fn run_builtin(
     deck: &Deck,
-    spec: &ActionSpec,
+    spec: &ActionProp,
     data: &Value,
     item: &Value,
 ) -> Result<Value, String> {
-    let scope = Scope::new(data).with_item(item);
-    let action = match ui_action::resolve(spec, scope, None).unwrap() {
-        UiAction::SendRpc(rpc) => json!({"name": "send_rpc", "rpc": rpc}),
+    let current = SessionRef::new(
+        data["session"]["host"].as_str().unwrap(),
+        data["session"]["id"].as_str().unwrap(),
+    );
+    let cx = ui_action::Context {
+        scope: Scope::new(data).with_item(item),
+        current: Some(&current),
+        textarea: None,
+    };
+    let action = match ui_action::resolve(spec.spec().unwrap(), cx).unwrap() {
+        Resolved::Engine(a @ Action::SendRpc { .. }) => serde_json::to_value(a).unwrap(),
         other => panic!("unexpected {other:?}"),
     };
     deck.act(action)
@@ -1300,9 +1308,10 @@ fn filter_changes_are_persisted() {
     );
     assert_eq!(saved.collapsed_hosts, ["ts://yusuke-t4"]);
 
-    // Unknown fields are errors (shown as a notice).
+    // Bad values are errors (shown as a notice). (Unknown fields are not a
+    // `FilterField`: the action does not parse.)
     let e = deck
-        .act(json!({"name": "set_filter", "field": "color", "value": "red"}))
+        .act(json!({"name": "set_filter", "field": "kinds", "value": "robot"}))
         .unwrap_err();
     assert_eq!(deck.data()["deck"]["notice"]["text"], e);
 
@@ -1703,7 +1712,8 @@ fn patches_equal_the_full_diff_on_recorded_sessions() {
         });
         step(&deck, &mut rx, &mut client, |e| e.pending_stop = None);
         step(&deck, &mut rx, &mut client, |e| {
-            e.change_filter(|f| f.set("query", "rpc")).unwrap()
+            e.change_filter(|f| f.set(crate::filter::FilterField::Query, "rpc"))
+                .unwrap()
         });
         step(&deck, &mut rx, &mut client, |e| {
             let mut rows = e.list.sessions.clone();
@@ -1766,7 +1776,7 @@ fn patches_equal_the_full_diff_across_kinds_and_actions() {
     });
     assert_eq!(deck.data()["log"]["count"], 2);
     step(&deck, &mut rx, &mut client, |e| {
-        e.set_view("screen").unwrap()
+        e.set_view(View::Screen).unwrap()
     });
     let screenshot = parse_screenshot(
         br#"{"cols":4,"rows":1,"screen_seq":1,"cells":[{"char":"$","col":0,"row":0}]}"#,
@@ -1783,7 +1793,9 @@ fn patches_equal_the_full_diff_across_kinds_and_actions() {
             p.screen_error = Some("screenshot failed".into());
         }
     });
-    step(&deck, &mut rx, &mut client, |e| e.set_view("log").unwrap());
+    step(&deck, &mut rx, &mut client, |e| {
+        e.set_view(View::Log).unwrap()
+    });
     step(&deck, &mut rx, &mut client, |e| {
         e.apply_updates(vec![Update::State(ConnState::Exited(SessionStatus {
             state: SessionState::Stopped("exited".into()),

@@ -15,8 +15,44 @@ use crate::sessions::{SessionKind, classify, command_text, host_label};
 use crate::tags::Tags;
 use crate::transport::SessionInfo;
 
-/// Fields `set_filter` / `toggle_filter` accept.
-pub const FILTER_FIELDS: &[&str] = &["query", "hosts", "kinds", "running_only", "namespace"];
+/// A criterion of the [`Filter`]: the `field` of `set_filter` /
+/// `toggle_filter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterField {
+    /// Text (search terms).
+    Query,
+    /// A comma-separated list of hosts (`all`: every host).
+    Hosts,
+    /// A comma-separated list of session kinds (deck, pi_rpc, process).
+    Kinds,
+    /// true or false.
+    RunningOnly,
+    /// Text (a namespace prefix).
+    Namespace,
+}
+
+impl FilterField {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FilterField::Query => "query",
+            FilterField::Hosts => "hosts",
+            FilterField::Kinds => "kinds",
+            FilterField::RunningOnly => "running_only",
+            FilterField::Namespace => "namespace",
+        }
+    }
+
+    /// A text field, which `toggle_filter` cannot toggle.
+    pub fn is_text(self) -> bool {
+        matches!(self, FilterField::Query | FilterField::Namespace)
+    }
+
+    /// A list field, whose `toggle_filter` needs the `value` to toggle.
+    pub fn is_list(self) -> bool {
+        matches!(self, FilterField::Hosts | FilterField::Kinds)
+    }
+}
 
 /// Host choice meaning "every host" (`hosts` is empty).
 pub const ALL_HOSTS: &str = "all";
@@ -69,7 +105,8 @@ fn parse_list(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn parse_kind(s: &str) -> Result<SessionKind, String> {
+/// A session kind named in a filter value.
+pub fn parse_kind(s: &str) -> Result<SessionKind, String> {
     SessionKind::parse(s)
         .ok_or_else(|| format!("unknown session kind `{s}` (deck, pi_rpc, process)"))
 }
@@ -129,15 +166,15 @@ impl Filter {
     /// `set_filter`: `query` and `namespace` take the text; `running_only`
     /// takes true/false; `hosts` and `kinds` take a comma-separated list
     /// (`hosts`: empty or `all` means every host).
-    pub fn set(&mut self, field: &str, value: &str) -> Result<(), String> {
+    pub fn set(&mut self, field: FilterField, value: &str) -> Result<(), String> {
         match field {
-            "query" => self.query = value.to_owned(),
-            "namespace" => self.namespace = value.trim().to_owned(),
-            "running_only" => {
+            FilterField::Query => self.query = value.to_owned(),
+            FilterField::Namespace => self.namespace = value.trim().to_owned(),
+            FilterField::RunningOnly => {
                 self.running_only = parse_bool(value)
                     .ok_or_else(|| format!("running_only: `{value}` is not true or false"))?
             }
-            "hosts" => {
+            FilterField::Hosts => {
                 let hosts = parse_list(value);
                 self.hosts = if hosts.iter().any(|h| h == ALL_HOSTS) {
                     Vec::new()
@@ -145,7 +182,7 @@ impl Filter {
                     hosts
                 };
             }
-            "kinds" => {
+            FilterField::Kinds => {
                 let mut kinds = parse_list(value)
                     .iter()
                     .map(|k| parse_kind(k))
@@ -154,18 +191,17 @@ impl Filter {
                 kinds.dedup();
                 self.kinds = kinds;
             }
-            other => return Err(unknown_field(other)),
         }
         Ok(())
     }
 
     /// `toggle_filter`: flips `running_only`, or adds / removes `value` in
     /// `kinds` or `hosts`.
-    pub fn toggle(&mut self, field: &str, value: Option<&str>) -> Result<(), String> {
+    pub fn toggle(&mut self, field: FilterField, value: Option<&str>) -> Result<(), String> {
         let value = value.map(str::trim).filter(|v| !v.is_empty());
         match (field, value) {
-            ("running_only", _) => self.running_only = !self.running_only,
-            ("kinds", Some(v)) => {
+            (FilterField::RunningOnly, _) => self.running_only = !self.running_only,
+            (FilterField::Kinds, Some(v)) => {
                 let k = parse_kind(v)?;
                 if let Some(i) = self.kinds.iter().position(|x| *x == k) {
                     self.kinds.remove(i);
@@ -174,20 +210,21 @@ impl Filter {
                     self.kinds.sort();
                 }
             }
-            ("hosts", Some(v)) => {
+            (FilterField::Hosts, Some(v)) => {
                 if let Some(i) = self.hosts.iter().position(|x| x == v) {
                     self.hosts.remove(i);
                 } else {
                     self.hosts.push(v.to_owned());
                 }
             }
-            ("kinds" | "hosts", None) => {
+            (FilterField::Kinds | FilterField::Hosts, None) => {
+                let field = field.as_str();
                 return Err(format!("toggle_filter {field}: needs a `value`"));
             }
-            ("query" | "namespace", _) => {
+            (FilterField::Query | FilterField::Namespace, _) => {
+                let field = field.as_str();
                 return Err(format!("toggle_filter: `{field}` is text; use set_filter"));
             }
-            (other, _) => return Err(unknown_field(other)),
         }
         Ok(())
     }
@@ -299,10 +336,6 @@ pub struct HostItemData {
     label: String,
     /// The filter names this host.
     checked: bool,
-}
-
-fn unknown_field(f: &str) -> String {
-    format!("unknown filter field `{f}` ({})", FILTER_FIELDS.join(", "))
 }
 
 /// What nursery persists between runs (`~/.config/nursery/state.json`).
@@ -492,36 +525,41 @@ mod tests {
 
     #[test]
     fn set_and_toggle() {
+        use FilterField::*;
         let mut f = Filter::default();
-        f.set("query", "abc").unwrap();
-        f.set("namespace", " pi/ ").unwrap();
-        f.set("running_only", "false").unwrap();
-        f.set("hosts", "ts://a, local").unwrap();
-        f.set("kinds", "process,deck,deck").unwrap();
+        f.set(Query, "abc").unwrap();
+        f.set(Namespace, " pi/ ").unwrap();
+        f.set(RunningOnly, "false").unwrap();
+        f.set(Hosts, "ts://a, local").unwrap();
+        f.set(Kinds, "process,deck,deck").unwrap();
         assert_eq!(f.query, "abc");
         assert_eq!(f.namespace, "pi/");
         assert!(!f.running_only);
         assert_eq!(f.hosts, ["ts://a", "local"]);
         assert_eq!(f.kinds, [SessionKind::Deck, SessionKind::Process]);
-        f.set("hosts", "all").unwrap();
+        f.set(Hosts, "all").unwrap();
         assert!(f.hosts.is_empty());
-        assert!(f.set("running_only", "maybe").is_err());
-        assert!(f.set("kinds", "deck,robot").is_err());
-        assert!(f.set("color", "x").is_err());
+        assert!(f.set(RunningOnly, "maybe").is_err());
+        assert!(f.set(Kinds, "deck,robot").is_err());
 
-        f.toggle("running_only", None).unwrap();
+        f.toggle(RunningOnly, None).unwrap();
         assert!(f.running_only);
-        f.toggle("kinds", Some("deck")).unwrap();
+        f.toggle(Kinds, Some("deck")).unwrap();
         assert_eq!(f.kinds, [SessionKind::Process]);
-        f.toggle("kinds", Some("pi_rpc")).unwrap();
+        f.toggle(Kinds, Some("pi_rpc")).unwrap();
         assert_eq!(f.kinds, [SessionKind::PiRpc, SessionKind::Process]);
-        f.toggle("hosts", Some("ts://b")).unwrap();
-        f.toggle("hosts", Some("local")).unwrap();
-        f.toggle("hosts", Some("ts://b")).unwrap();
+        f.toggle(Hosts, Some("ts://b")).unwrap();
+        f.toggle(Hosts, Some("local")).unwrap();
+        f.toggle(Hosts, Some("ts://b")).unwrap();
         assert_eq!(f.hosts, ["local"]);
-        assert!(f.toggle("kinds", None).is_err());
-        assert!(f.toggle("query", Some("x")).is_err());
-        assert!(f.toggle("color", None).is_err());
+        assert!(f.toggle(Kinds, None).is_err());
+        assert!(f.toggle(Query, Some("x")).is_err());
+        // Unknown fields are not a `FilterField`.
+        assert!(serde_json::from_value::<FilterField>(json!("color")).is_err());
+        assert_eq!(
+            serde_json::from_value::<FilterField>(json!("running_only")).unwrap(),
+            RunningOnly
+        );
     }
 
     #[test]

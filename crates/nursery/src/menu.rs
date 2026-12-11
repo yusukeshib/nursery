@@ -13,7 +13,7 @@ use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::*;
 use nursery_core::tags::TagColor;
 use nursery_core::ui::path;
-use nursery_core::ui::{ActionCall, ActionSpec, MenuEntry};
+use nursery_core::ui::{ActionProp, MenuEntry};
 use serde_json::Value;
 
 use crate::deck::DeckView;
@@ -36,13 +36,13 @@ pub struct ContextMenuState {
 pub enum Row {
     Item {
         label: String,
-        action: Option<ActionSpec>,
+        action: Option<ActionProp>,
     },
     Header(String),
     Separator,
     Tags {
         set: Option<TagColor>,
-        action: Option<ActionSpec>,
+        action: Option<ActionProp>,
     },
 }
 
@@ -95,25 +95,6 @@ pub fn selectable(r: &Row) -> bool {
             ..
         }
     )
-}
-
-/// `a` with its `value` argument set to `value`.
-pub fn with_value(a: &ActionSpec, value: &str) -> ActionSpec {
-    let mut call = match a {
-        ActionSpec::Name(n) => ActionCall {
-            name: n.clone(),
-            input: None,
-            rpc: None,
-            host: None,
-            session: None,
-            cwd: None,
-            field: None,
-            value: None,
-        },
-        ActionSpec::Full(c) => (**c).clone(),
-    };
-    call.value = Some(value.to_owned());
-    ActionSpec::Full(Box::new(call))
 }
 
 /// Item height, inner padding and corner radii (macOS menus).
@@ -233,7 +214,7 @@ pub fn render(state: &ContextMenuState, env: &Env, cx: &mut Context<DeckView>) -
                         );
                     }
                     if let Some(a) = &action {
-                        let a = with_value(a, c.as_str());
+                        let a = a.with_value(c.as_str());
                         let item = item.clone();
                         dot = dot.on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
                             v.close_context_menu(cx);
@@ -293,12 +274,12 @@ pub fn step(rows: &[Row], from: Option<usize>, down: bool) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ActionSpec, Row, step, with_value};
+    use super::{ActionProp, Row, step};
 
     fn item(l: &str) -> Row {
         Row::Item {
             label: l.into(),
-            action: Some(ActionSpec::Name("x".into())),
+            action: Some(ActionProp::parse("x".into())),
         }
     }
 
@@ -319,12 +300,5 @@ mod tests {
         assert_eq!(step(&rows, None, false), Some(1));
         assert_eq!(step(&rows, Some(0), false), Some(1));
         assert_eq!(step(&[], None, true), None);
-    }
-
-    #[test]
-    fn with_value_sets_the_color() {
-        let a = with_value(&ActionSpec::Name("set_tag".into()), "red");
-        assert_eq!(a.call().unwrap().value.as_deref(), Some("red"));
-        assert_eq!(a.name(), "set_tag");
     }
 }

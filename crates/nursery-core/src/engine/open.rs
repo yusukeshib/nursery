@@ -16,7 +16,7 @@ use async_io::Timer;
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Engine, Reply};
@@ -42,7 +42,7 @@ const PENDING_OPEN_TIMEOUT: Duration = if cfg!(test) {
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 
 /// The open session's view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum View {
     Transcript,
@@ -762,7 +762,7 @@ impl Engine {
 
     /// Switches the open session's view. Log and Screen exist for processes
     /// only; the Screen view polls screenshots while shown.
-    pub(super) fn set_view(&mut self, view: &str) -> Result<(), String> {
+    pub(super) fn set_view(&mut self, view: View) -> Result<(), String> {
         let Some(open) = self.open.as_mut() else {
             return self.fail("set_view: no session is open");
         };
@@ -770,17 +770,17 @@ impl Engine {
         let session = open.session.clone();
         let kind = open.conn.kind;
         let p = match (&mut open.body, view) {
-            (Body::Deck { .. } | Body::Replay(_), "transcript") => return Ok(()),
-            (Body::Process(p), "log") => {
+            (Body::Deck { .. } | Body::Replay(_), View::Transcript) => return Ok(()),
+            (Body::Process(p), View::Log) => {
                 p.view = ProcessView::Log;
                 p
             }
-            (Body::Process(p), "screen") => {
+            (Body::Process(p), View::Screen) => {
                 p.view = ProcessView::Screen;
                 p
             }
             (_, v) => {
-                let kind = kind.as_str();
+                let (v, kind) = (v.as_str(), kind.as_str());
                 return self.fail(format!("set_view: no `{v}` view for {kind} sessions"));
             }
         };

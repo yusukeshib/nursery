@@ -19,10 +19,10 @@ use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::*;
 use nursery_core::engine::{Action, EngineHandle, Event, Op, patch};
 use nursery_core::transport::SessionRef;
-use nursery_core::ui::action::{self as ui_action, Action as UiAction};
+use nursery_core::ui::action::{self as ui_action, LocalAction, Resolved};
 use nursery_core::ui::path::{self, Scope};
 use nursery_core::ui::{
-    ActionSpec, Definition, Issue, Node, NodeKind, Resizable, SelectProps, TextareaProps,
+    ActionProp, Definition, Issue, Node, NodeKind, Resizable, SelectProps, TextareaProps,
     TextareaVariant,
 };
 use serde_json::{Value, json};
@@ -844,117 +844,77 @@ impl DeckView {
     }
 
     /// Runs an action from the definition: resolves its bindings (`$.input`,
-    /// `item`) here and sends the result to the engine; the sheet is the
-    /// view's own. `item` is the template item the action was triggered
-    /// from, if any.
+    /// `item`) here and sends the result to the engine, or carries out a
+    /// window-only one (the sheets, reading the composer, updating). `item`
+    /// is the template item the action was triggered from, if any.
     pub fn run_action(
         &mut self,
-        spec: &ActionSpec,
+        prop: &ActionProp,
         default_input: Option<&str>,
         item: Option<&Value>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(spec) = prop.spec() else {
+            let name = prop.name().unwrap_or_default();
+            return self.set_local_notice(format!("unknown action `{name}`"), cx);
+        };
         let input = self.input_values(cx);
         let mut scope = Scope::new(&self.data).with_input(&input);
         if let Some(item) = item {
             scope = scope.with_item(item);
         }
         let current = self.current_session();
-        let resolved = ui_action::resolve(spec, scope, current.as_ref());
-        let mut then = Then::Nothing;
+        let resolved = ui_action::resolve(
+            spec,
+            ui_action::Context {
+                scope,
+                current: current.as_ref(),
+                textarea: default_input,
+            },
+        );
         let action = match resolved {
             Err(e) => return self.set_local_notice(e, cx),
-            Ok(UiAction::SendPrompt { input }) => {
-                return self.send_prompt(input.as_deref().or(default_input), cx);
-            }
-            Ok(UiAction::BeginNewSession(host)) => {
-                return self.begin_new_session(host, window, cx);
-            }
-            Ok(UiAction::CancelNewSession) => {
+            Ok(Resolved::Local(local)) => return self.run_local(local, window, cx),
+            Ok(Resolved::Engine(action)) => action,
+        };
+        let then = match &action {
+            // Starting or renaming closes its sheet.
+            Action::NewSession { .. } => {
                 self.new_session_host = None;
                 self.sheet_closed(window, cx);
-                return cx.notify();
+                Then::Nothing
             }
-            Ok(UiAction::BeginRename(session)) => {
-                return self.begin_rename(session, window, cx);
-            }
-            Ok(UiAction::ApplyUpdate) => return self.apply_update(cx),
-            Ok(UiAction::CancelRename) => {
+            Action::RenameSession { .. } => {
                 self.rename_target = None;
                 self.sheet_closed(window, cx);
-                return cx.notify();
+                Then::Nothing
             }
-            Ok(UiAction::RenameSession { session, title }) => {
-                self.rename_target = None;
-                self.sheet_closed(window, cx);
-                Action::RenameSession {
-                    host: session.host,
-                    id: session.id,
-                    title: Some(title).filter(|t| !t.is_empty()),
-                }
-            }
-            // Actions on the open session name the session this window
-            // shows: the engine refuses them when it has opened another one
-            // meanwhile.
-            Ok(UiAction::Abort) => {
-                let Some(s) = self.open_target("abort", cx) else {
-                    return;
-                };
-                Action::Abort {
-                    host: s.host,
-                    id: s.id,
-                }
-            }
-            Ok(UiAction::SendRpc(rpc)) => {
-                let Some(s) = self.open_target("send_rpc", cx) else {
-                    return;
-                };
-                Action::SendRpc {
-                    host: s.host,
-                    id: s.id,
-                    rpc,
-                }
-            }
-            Ok(UiAction::OpenSession(s)) => Action::OpenSession {
-                host: s.host,
-                id: s.id,
-            },
-            Ok(UiAction::NewSession { host, cwd }) => {
-                self.new_session_host = None;
-                self.sheet_closed(window, cx);
-                Action::NewSession { host, cwd }
-            }
-            Ok(UiAction::ToggleHost(host)) => Action::ToggleHost { host },
-            Ok(UiAction::SetTag { session, color }) => Action::SetTag {
-                host: session.host,
-                id: session.id,
-                color,
-            },
-            Ok(UiAction::StopSession(s)) => Action::StopSession {
-                host: s.host,
-                id: s.id,
-            },
-            Ok(UiAction::CancelStop) => Action::CancelStop,
-            Ok(UiAction::SetFilter { field, value }) => Action::SetFilter { field, value },
-            Ok(UiAction::ToggleFilter { field, value }) => Action::ToggleFilter { field, value },
-            Ok(UiAction::ResetFilter) => {
-                // Controls that show the filter take its values again.
-                then = Then::ReapplyWidgets;
-                Action::ResetFilter
-            }
-            Ok(UiAction::SetView(view)) => {
-                let Some(s) = self.open_target("set_view", cx) else {
-                    return;
-                };
-                Action::SetView {
-                    host: s.host,
-                    id: s.id,
-                    view,
-                }
-            }
+            // Controls that show the filter take its values again.
+            Action::ResetFilter => Then::ReapplyWidgets,
+            _ => Then::Nothing,
         };
         self.send_action(action, then, cx);
+    }
+
+    /// Carries out a window-only action.
+    fn run_local(&mut self, action: LocalAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            LocalAction::SendPrompt { input } => self.send_prompt(&input, cx),
+            LocalAction::BeginNewSession { host } => self.begin_new_session(host, window, cx),
+            LocalAction::CancelNewSession => {
+                self.new_session_host = None;
+                self.sheet_closed(window, cx);
+                cx.notify();
+            }
+            LocalAction::BeginRename(session) => self.begin_rename(session, window, cx),
+            LocalAction::CancelRename => {
+                self.rename_target = None;
+                self.sheet_closed(window, cx);
+                cx.notify();
+            }
+            LocalAction::ApplyUpdate => self.apply_update(cx),
+        }
     }
 
     /// The open session, for an action on it (`name`); a notice when none
@@ -994,10 +954,7 @@ impl DeckView {
 
     /// Sends the text of textarea `input` to the open session; it is cleared
     /// once written to the session (it stays when it could not be).
-    fn send_prompt(&mut self, input: Option<&str>, cx: &mut Context<Self>) {
-        let Some(id) = input else {
-            return self.set_local_notice("send_prompt: no input textarea", cx);
-        };
+    fn send_prompt(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(state) = self.inputs.get(id).cloned() else {
             return self.set_local_notice(format!("send_prompt: no textarea `{id}`"), cx);
         };
@@ -1975,7 +1932,7 @@ fn shown_textareas(node: &Node, scope: Scope<'_>, out: &mut Vec<(String, Textare
 }
 
 /// The `dismiss` action of the first `sheet` node shown in `scope`.
-fn sheet_dismiss(node: &Node, scope: Scope<'_>) -> Option<ActionSpec> {
+fn sheet_dismiss(node: &Node, scope: Scope<'_>) -> Option<ActionProp> {
     if !node_shown(node, scope) {
         return None;
     }

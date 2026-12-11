@@ -1,6 +1,7 @@
 //! The JSON Schema of definition files (`nursery schema`): the node
 //! and template types below, with the data model ([`DataModel`]) under
-//! `x-data-model`, the actions under `x-actions` and the path language
+//! `x-data-model`, the action descriptions under `x-actions` (from
+//! [`action::ActionSpec`]) and the path language
 //! under `x-path-language`. The node types exist only for the schema; the
 //! checker ([`super::check()`]) reads the props types of [`super::model`].
 
@@ -8,6 +9,7 @@ use schemars::{JsonSchema, schema_for};
 use serde_json::{Value, json};
 
 use super::DataModel;
+use super::action;
 use super::model::*;
 
 #[allow(dead_code)]
@@ -202,27 +204,13 @@ struct DefinitionSchema {
 pub fn json_schema() -> Value {
     let mut s = serde_json::to_value(schema_for!(DefinitionSchema)).expect("schema");
     s["x-data-model"] = serde_json::to_value(schema_for!(DataModel)).expect("schema");
-    s["x-actions"] = json!({
-        "send_prompt": "Send the input textarea's text as `prompt` (with streamingBehavior `steer` while streaming); clears it.",
-        "abort": "Send `abort`.",
-        "open_session": "Open a session: `session` (and `host`), or the template item's `host`/`id`. Closes the previously open session's connection (the session keeps running). Deck sessions get full control; pi_rpc sessions a read-only transcript; processes read-only Log and Screen views.",
-        "new_session": "Start `pi --mode rpc` under babysit on `host` (namespace pi-rpc, optional `cwd`), then open it. Closes the new-session sheet.",
-        "begin_new_session": "Open the new-session sheet for `host` (default: the open session's host, else local); `$.deck.new_session` is set while it is open.",
-        "cancel_new_session": "Close the new-session sheet.",
-        "begin_rename": "Open the Rename sheet for a session (`session`/`host`, the template item, or the open one); `$.deck.rename` is set while it is open.",
-        "cancel_rename": "Close the Rename sheet.",
-        "apply_update": "Install the verified update in `$.deck.update` (replaces nursery.app) and restart nursery. Only from a click: nursery never restarts on its own.",
-        "rename_session": "Set a session's title (`session`/`host`, the template item, or the open one) to `value` with babysit title; an empty `value` removes it. Closes the Rename sheet.",
-        "toggle_host": "Open or close the sidebar section of host `value` (default: the template item's `host`). Persisted.",
-        "set_tag": "Set a session's color tag (`session`/`host`, the template item, or the open one) to `value` (red, orange, yellow, green, blue, purple, gray), replacing another; its current color clears it. One color per session. A menu's `tag` entry sets `value` to the dot clicked. Kept by nursery in state.json.",
-        "stop_session": "Kill a session (`session`/`host`, the template item, or the open one) with babysit kill. Sessions that are not deck sessions need a second, confirming Stop: the first sets `$.deck.confirm_stop` (the default definition shows a confirmation sheet).",
-        "cancel_stop": "Drop a Stop waiting for its confirmation (`$.deck.confirm_stop`). Any other action drops it too.",
-        "send_rpc": "Send `rpc` (interpolated) as a pi RPC command. Never sent to read-only sessions.",
-        "set_filter": "Set filter `field` (query, hosts, kinds, running_only, namespace) to `value`; lists are comma-separated, hosts `all` means every host. Persisted.",
-        "toggle_filter": "Flip `running_only`, or add/remove `value` in `kinds` or `hosts`. Persisted.",
-        "reset_filter": "Restore the default filter (deck + pi_rpc, running only).",
-        "set_view": "Switch the open session's view to `value`: transcript, log or screen (log and screen are for process sessions).",
-    });
+    // Every action's description, from `ActionSpec`; its arguments are in
+    // the `Action` schema of every action prop.
+    s["x-actions"] = action::catalog()
+        .iter()
+        .map(|a| (a.name.clone(), Value::String(a.description.clone())))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
     s["x-path-language"] = json!(
         "`$` (data model) or `item` (template item), then `.key` / `[index]` segments. Conditions: `path` or `!path`. Strings interpolate `{{ path }}`. `nursery ui check` warns about paths that are not in `x-data-model` (for `item`, in the items of the template's `match.kind`)."
     );
@@ -242,5 +230,29 @@ mod tests {
         }
         assert!(s.contains("x-data-model"));
         assert!(s.contains("follow_tail"));
+    }
+
+    /// Every action is in `x-actions` and in the schema of action props,
+    /// with its typed arguments.
+    #[test]
+    fn schema_has_every_action_and_its_arguments() {
+        let s = json_schema();
+        let actions = s["x-actions"].as_object().unwrap();
+        let mut keys: Vec<&str> = actions.keys().map(String::as_str).collect();
+        let mut names = action::names();
+        keys.sort();
+        names.sort();
+        assert_eq!(keys, names);
+        let text = s.to_string();
+        for a in action::catalog() {
+            assert!(
+                text.contains(&format!("\"const\":\"{}\"", a.name)),
+                "{}",
+                a.name
+            );
+        }
+        // A typed argument lists its values.
+        assert!(text.contains("running_only"));
+        assert!(text.contains("\"screen\""));
     }
 }
