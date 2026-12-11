@@ -30,9 +30,6 @@ use crate::style::{MONO_FONT, Palette, RADIUS, ROW_HEIGHT, TITLEBAR_HEIGHT, text
 /// A list state and the items it was last synced to.
 pub type ListSnapshot = (ListState, Rc<Vec<Value>>);
 
-/// Group name for `hover_only` buttons.
-const HOVER_GROUP: &str = "nursery-hover";
-
 /// Everything a node needs to render. Cheap to clone.
 #[derive(Clone)]
 pub struct Env {
@@ -59,6 +56,11 @@ pub struct Env {
     pub dimmed: bool,
     /// The window is the key window (selection uses the accent color).
     pub window_active: bool,
+    /// Element id of the pressable or `hover_group` container the pointer
+    /// is over (kept by the view).
+    pub hovered: Option<SharedString>,
+    /// Inside the hovered container: `hover_only` buttons are shown.
+    pub in_hover: bool,
 }
 
 impl Env {
@@ -217,9 +219,6 @@ fn container(base: Div, props: &ContainerProps, cx: &App) -> Div {
     if props.mono {
         d = d.font_family(MONO_FONT);
     }
-    if props.hover_group {
-        d = d.group(HOVER_GROUP);
-    }
     if props.drag {
         d = d.on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, _| {
             if e.click_count == 2 {
@@ -230,6 +229,42 @@ fn container(base: Div, props: &ContainerProps, cx: &App) -> Div {
         });
     }
     d
+}
+
+/// Makes `d` (a pressable or `hover_group` container) report the pointer
+/// entering and leaving it to the view, and returns the environment for its
+/// children, where `hover_only` buttons are shown while it is hovered. The
+/// view re-renders on a change, so a button is laid out and painted in the
+/// same frame (a hover style that changed layout made GPUI paint an element
+/// it had not prepainted).
+fn track_hover(d: impl IntoStateful, node: &Node, env: &Env) -> (Stateful<Div>, Env) {
+    let id = env.element_id(&node.id);
+    let mut inner = env.clone();
+    inner.in_hover = env.hovered.as_ref() == Some(&id);
+    let mut d = d.into_stateful(id.clone());
+    if let Some(view) = env.view.clone() {
+        d = d.on_hover(move |hovered: &bool, _window: &mut Window, cx: &mut App| {
+            let _ = view.update(cx, |v, cx| v.set_hovered(id.clone(), *hovered, cx));
+        });
+    }
+    (d, inner)
+}
+
+/// A div that may already have an element id.
+trait IntoStateful {
+    fn into_stateful(self, id: SharedString) -> Stateful<Div>;
+}
+
+impl IntoStateful for Div {
+    fn into_stateful(self, id: SharedString) -> Stateful<Div> {
+        self.id(id)
+    }
+}
+
+impl IntoStateful for Stateful<Div> {
+    fn into_stateful(self, _id: SharedString) -> Stateful<Div> {
+        self
+    }
 }
 
 /// Whether `node` is shown (its `visible` condition holds, if any).
@@ -685,6 +720,14 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
     }
     let pal = Palette::global(cx);
     match &node.kind {
+        NodeKind::Row(p) if p.hover_group => {
+            let (d, inner) = track_hover(container(div().flex().flex_row(), p, cx), node, env);
+            d.children(children(node, &inner, cx)).into_any_element()
+        }
+        NodeKind::Column(p) if p.hover_group => {
+            let (d, inner) = track_hover(container(div().flex().flex_col(), p, cx), node, env);
+            d.children(children(node, &inner, cx)).into_any_element()
+        }
         NodeKind::Row(p) => container(div().flex().flex_row(), p, cx)
             .children(children(node, env, cx))
             .into_any_element(),
@@ -706,7 +749,6 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 Some(Direction::Row) | None => div().flex().flex_row().items_center(),
             }
             .id(env.element_id(&node.id))
-            .group(HOVER_GROUP)
             .gap(px(p.gap.unwrap_or(6.)))
             .px(px(p.padding_x.unwrap_or(8.)))
             .pl(px(p.padding_x.unwrap_or(8.) + p.indent.unwrap_or(0.)))
@@ -727,7 +769,7 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             if style == PressStyle::Row || p.direction != Some(Direction::Column) {
                 d = d.h(px(ROW_HEIGHT));
             }
-            let mut inner = env.clone();
+            let (mut d, mut inner) = track_hover(d, node, env);
             inner.dimmed = dimmed;
             if style == PressStyle::Row && selected {
                 if env.window_active {
@@ -869,13 +911,10 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 cx,
             )
             .test_support();
-            if p.hover_only {
-                div()
-                    .flex_none()
-                    .opacity(0.)
-                    .group_hover(HOVER_GROUP, |s| s.opacity(1.))
-                    .child(b)
-                    .into_any_element()
+            if p.hover_only && !env.in_hover {
+                // Takes no room until the pointer is over its row, so the
+                // row's text is not cut short for buttons nobody sees.
+                div().into_any_element()
             } else {
                 b.into_any_element()
             }
