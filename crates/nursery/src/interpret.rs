@@ -22,7 +22,7 @@ use nursery_core::ui::path::{self, Scope};
 use nursery_core::ui::{
     ActionProp, Align, ButtonVariant, ContainerProps, Direction, Edge, Justify, MenuButtonProps,
     MenuEntry, Node, NodeKind, PressStyle, Resizable, SheetProps, Surface, Symbol, Template,
-    TextStyle, TextareaVariant, Tint, markdown, select_template,
+    TextStyle, TextareaVariant, Tint, ToastProps, markdown, select_template,
 };
 use serde_json::Value;
 
@@ -159,6 +159,12 @@ const DOT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 const PENCIL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>"#;
 /// Lucide `workflow`: a parent node linked down to a child node.
 const SUBAGENT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="8" x="3" y="3" rx="2"/><path d="M7 11v4a2 2 0 0 0 2 2h4"/><rect width="8" height="8" x="13" y="13" rx="2"/></svg>"#;
+/// A filled circle with a checkmark cut out of it.
+const CHECK_CIRCLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><mask id="m"><rect width="24" height="24" fill="white"/><path d="m7.5 12.3 3 3 6-6.3" fill="none" stroke="black" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></mask></defs><circle cx="12" cy="12" r="11" fill="white" mask="url(#m)"/></svg>"#;
+/// A filled circle with a downward arrow cut out of it.
+const DOWNLOAD_CIRCLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><mask id="m"><rect width="24" height="24" fill="white"/><path d="M12 6.5v10M7.5 12.5l4.5 4.5 4.5-4.5" fill="none" stroke="black" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></mask></defs><circle cx="12" cy="12" r="11" fill="white" mask="url(#m)"/></svg>"#;
+/// Lucide `x`: the close mark of a toast.
+const CLOSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#;
 const STOP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>"#;
 
 fn symbol_icon(s: Symbol) -> Icon {
@@ -178,6 +184,8 @@ fn symbol_icon(s: Symbol) -> Icon {
         Symbol::Ellipsis => Icon::new(IconName::Ellipsis),
         Symbol::Dot => Icon::default().data(DOT_SVG),
         Symbol::Pencil => Icon::default().data(PENCIL_SVG),
+        Symbol::CheckCircle => Icon::default().data(CHECK_CIRCLE_SVG),
+        Symbol::DownloadCircle => Icon::default().data(DOWNLOAD_CIRCLE_SVG),
     }
 }
 
@@ -1083,6 +1091,73 @@ fn sheet(node: &Node, p: &SheetProps, env: &Env, cx: &App) -> AnyElement {
     keep_mouse_down(backdrop.child(card)).into_any_element()
 }
 
+/// How far below the top of its parent a toast floats: under the title
+/// bar, over the content.
+const TOAST_TOP: f32 = TITLEBAR_HEIGHT + 10.;
+
+/// A `toast`: a pill on the toast material floating at the top center of
+/// its parent (absolutely placed, so it takes no room), its children in a
+/// row, then a round close button running `dismiss`.
+fn toast(node: &Node, p: &ToastProps, env: &Env, cx: &App) -> AnyElement {
+    let pal = *Palette::global(cx);
+    let mut pill = div()
+        .id(env.element_id(&node.id))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(p.gap.unwrap_or(10.)))
+        .min_w_0()
+        .max_w(px(p.max_width.unwrap_or(560.)))
+        .min_h(px(36.))
+        .pl(px(10.))
+        .pr(px(if p.dismiss.is_some() { 8. } else { 16. }))
+        .py(px(6.))
+        .rounded_full()
+        .bg(pal.toast)
+        .border_1()
+        .border_color(pal.toast_border)
+        .shadow_lg()
+        // The content under it gets neither clicks nor hover.
+        .occlude()
+        .children(children(node, env, cx));
+    if let Some(a) = &p.dismiss {
+        let mut close = div()
+            .id(env.element_id(&format!("{}-dismiss", node.id)))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(20.))
+            .rounded_full()
+            .bg(pal.quaternary)
+            .hover(move |s| s.bg(pal.tertiary))
+            .child(
+                Icon::default()
+                    .data(CLOSE_SVG)
+                    .with_size(px(9.))
+                    .text_color(pal.label),
+            )
+            .tooltip(|window, cx| Tooltip::new("Close").build(window, cx));
+        if let Some(h) = env.on_action(a) {
+            close = close.cursor_pointer().on_click(h);
+        }
+        // Observed, so in-process drivers and tests can find it by id.
+        pill = pill.child(close.test_support());
+    }
+    // A full-width strip that centers the pill; only the pill takes clicks.
+    div()
+        .absolute()
+        .top(px(TOAST_TOP))
+        .left_0()
+        .right_0()
+        .flex()
+        .flex_row()
+        .justify_center()
+        .px(px(16.))
+        .child(keep_mouse_down(pill).test_support())
+        .into_any_element()
+}
+
 pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
     if !shown(node, env) {
         return div().into_any_element();
@@ -1102,6 +1177,7 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             .children(children(node, env, cx))
             .into_any_element(),
         NodeKind::Sheet(p) => sheet(node, p, env, cx),
+        NodeKind::Toast(p) => toast(node, p, env, cx),
         NodeKind::Pressable(p) => {
             let style = p.style.unwrap_or(PressStyle::Row);
             let selected = env.condition(&p.selected);

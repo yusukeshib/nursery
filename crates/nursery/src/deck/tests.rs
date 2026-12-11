@@ -666,7 +666,8 @@ fn update_notice(cx: &mut TestAppContext) {
     let u = data(cx, &view)["deck"]["update"].clone();
     assert_eq!(
         u,
-        json!({"version": "0.1.99", "state": "ready", "installing": false, "error": null})
+        json!({"version": "0.1.99", "state": "ready", "ready": true, "installing": false,
+            "failed": false, "toast": true, "error": null})
     );
     // The install fails (no staged app, no bundle): the notice says why and
     // offers it again; nothing quits.
@@ -676,7 +677,93 @@ fn update_notice(cx: &mut TestAppContext) {
     });
     let u = data(cx, &view)["deck"]["update"].clone();
     assert_eq!(u["installing"], false);
+    assert_eq!(u["failed"], true);
     assert!(u["error"].as_str().is_some_and(|e| !e.is_empty()), "{u}");
+}
+
+/// The update toast floats at the top center over the content; its
+/// Restart to Update runs `apply_update` (shown failing in the toast), its
+/// close button hides it for that build while the sidebar notice stays,
+/// and a newer build shows it again.
+#[gpui_kit::test]
+fn update_toast(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    let bounds = |cx: &mut VisualTestContext, id: &str| {
+        cx.update(|window, _| find(window, &[], &id.to_owned().into()).map(|e| e.bounds()))
+    };
+    let click = |cx: &mut VisualTestContext, id: &str| {
+        let b = bounds(cx, id).unwrap_or_else(|| panic!("{id} is drawn"));
+        cx.simulate_click(b.center(), gpui_kit::Modifiers::none());
+        redraw(cx, &view);
+    };
+    redraw(cx, &view);
+    assert!(
+        bounds(cx, "update-toast").is_none(),
+        "no toast without an update"
+    );
+    // Dismissing with nothing offered only says so.
+    action(cx, &view, json!("dismiss_update"), None);
+    assert_eq!(data(cx, &view)["deck"]["notice"]["error"], true);
+
+    let dir = std::env::temp_dir().join(format!("nursery-deck-toast-{}", std::process::id()));
+    let offer = |cx: &mut VisualTestContext, build: u64| {
+        let staged = crate::update::Staged {
+            build,
+            version: format!("0.1.{build}"),
+            app: dir.join("missing/nursery.app"),
+        };
+        let bundle = dir.join("missing/bundle/nursery.app");
+        view.update(cx, |v, cx| v.offer_update(bundle, staged, cx));
+        redraw(cx, &view);
+    };
+    offer(cx, 99);
+    let toast = bounds(cx, "update-toast").expect("the toast is drawn");
+    let window = cx.update(|window, _| window.bounds());
+    // Under the title bar, centered in the window.
+    assert!(
+        f32::from(toast.top()) >= crate::style::TITLEBAR_HEIGHT,
+        "{toast:?}"
+    );
+    let center = f32::from(toast.center().x);
+    let middle = f32::from(window.size.width) / 2.;
+    assert!((center - middle).abs() < 1., "{center} vs {middle}");
+    for id in ["update-toast-restart", "update-toast-dismiss"] {
+        let b = bounds(cx, id).unwrap_or_else(|| panic!("{id} is drawn"));
+        assert!(toast.contains(&b.center()), "{id} inside the toast");
+    }
+    // The sidebar notice is drawn as well.
+    assert!(bounds(cx, "sidebar-update-restart").is_some());
+
+    // Restart to Update runs apply_update: the install fails (nothing is
+    // staged) and the toast says so, still offering it.
+    click(cx, "update-toast-restart");
+    settle(cx, &view, "the failed install", |v, _| {
+        v.data()["deck"]["update"]["failed"] == true
+    });
+    redraw(cx, &view);
+    let failed = bounds(cx, "update-toast").expect("the toast stays");
+    // A second line: the error under the title.
+    assert!(failed.size.height > toast.size.height, "{failed:?}");
+    assert!(
+        bounds(cx, "update-toast-restart").is_some(),
+        "retrying is offered"
+    );
+
+    // The close button hides the toast; the update stays offered in the
+    // sidebar.
+    click(cx, "update-toast-dismiss");
+    assert_eq!(data(cx, &view)["deck"]["update"]["toast"], false);
+    assert!(bounds(cx, "update-toast").is_none(), "dismissed");
+    assert_eq!(data(cx, &view)["deck"]["update"]["version"], "0.1.99");
+    assert!(bounds(cx, "sidebar-update-restart").is_some());
+    // The same build offered again stays dismissed; a newer one shows.
+    offer(cx, 99);
+    assert!(bounds(cx, "update-toast").is_none(), "still dismissed");
+    offer(cx, 100);
+    assert!(bounds(cx, "update-toast").is_some(), "a newer build shows");
+    assert_eq!(data(cx, &view)["deck"]["update"]["toast"], true);
 }
 
 #[gpui_kit::test]

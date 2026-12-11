@@ -401,6 +401,30 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                 })
                 .detach();
             }
+            // Scripted checks of the update toast (`--features driver`
+            // only): `NURSERY_DRIVER_UPDATE=<N>` offers a fake 0.1.<N> whose
+            // staged app and bundle do not exist, so Restart to Update fails
+            // without installing or restarting anything.
+            #[cfg(feature = "driver")]
+            if let Some(build) = std::env::var("NURSERY_DRIVER_UPDATE")
+                .ok()
+                .and_then(|b| b.parse::<u64>().ok())
+            {
+                let dir = std::env::temp_dir()
+                    .join(format!("nursery-driver-update-{}", std::process::id()))
+                    .join("missing");
+                let staged = update::Staged {
+                    build,
+                    version: format!("0.1.{build}"),
+                    app: dir.join("staged/nursery.app"),
+                };
+                let view = view.clone();
+                let _ = cx.update_window(handle, move |_, _, cx| {
+                    view.update(cx, |v, cx| {
+                        v.offer_update(dir.join("nursery.app"), staged, cx)
+                    })
+                });
+            }
             // Hot reload of the definition file.
             let mut store = store;
             loop {

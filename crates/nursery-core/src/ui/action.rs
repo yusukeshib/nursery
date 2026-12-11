@@ -312,6 +312,10 @@ pub enum ActionSpec {
     /// nursery.app) and restart nursery. Only from a click: nursery never
     /// restarts on its own.
     ApplyUpdate {},
+    /// Hide the update toast for the version in `$.deck.update` (its
+    /// `toast` turns false) until a newer version is offered or nursery
+    /// restarts. The update stays offered (`$.deck.update`).
+    DismissUpdate {},
 }
 
 /// An action prop as written in a definition: a known action with valid
@@ -778,6 +782,8 @@ pub enum LocalAction {
     CancelRename,
     /// Install the verified update and restart.
     ApplyUpdate,
+    /// Hide the update toast for the offered version.
+    DismissUpdate,
 }
 
 /// What a resolved action does.
@@ -896,6 +902,7 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
         )),
         ActionSpec::CancelRename {} => Local(LocalAction::CancelRename),
         ActionSpec::ApplyUpdate {} => Local(LocalAction::ApplyUpdate),
+        ActionSpec::DismissUpdate {} => Local(LocalAction::DismissUpdate),
         ActionSpec::RenameSession {
             host,
             session,
@@ -1008,6 +1015,7 @@ mod tests {
                 "set_tag",
                 "set_view",
                 "apply_update",
+                "dismiss_update",
             ]
         );
         let args = |name: &str| -> Vec<(String, bool, ArgKind)> {
@@ -1309,6 +1317,10 @@ mod tests {
         assert_eq!(
             local(json!("apply_update"), scope, None),
             LocalAction::ApplyUpdate
+        );
+        assert_eq!(
+            local(json!("dismiss_update"), scope, None),
+            LocalAction::DismissUpdate
         );
     }
 

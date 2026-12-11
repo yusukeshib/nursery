@@ -145,6 +145,10 @@ pub enum Symbol {
     Dot,
     /// Rename / edit.
     Pencil,
+    /// A filled circle with a checkmark (done, ready).
+    CheckCircle,
+    /// A filled circle with a downward arrow (downloading, installing).
+    DownloadCircle,
 }
 
 /// Layout props shared by `row`, `column`, `scroll` and `sheet`.
@@ -573,6 +577,27 @@ pub struct SheetProps {
     pub gap: Option<Px>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<Px>,
+}
+
+/// A notice floating at the top center of its parent, over the content
+/// (it takes no room in the layout), shown while `visible` holds: a
+/// pill-shaped bar on the toast material (translucent, light or dark with
+/// the appearance) with its children in a row, then a small round close
+/// button when it has a `dismiss` action. Put it in the root to center it
+/// in the window; toasts shown at once overlap, so show one at a time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ToastProps {
+    /// Action run by the close button (✕); without one there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismiss: Option<ActionProp>,
+    /// Space between children (default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<Px>,
+    /// Widest width in logical pixels (default 560); longer text should
+    /// `truncate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<Px>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

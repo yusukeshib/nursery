@@ -65,6 +65,16 @@ enum NodeSchema {
         #[serde(default)]
         children: Vec<NodeSchema>,
     },
+    /// A pill-shaped notice floating at the top center of its parent over
+    /// the content, with a close button for `dismiss` (only in `layout`).
+    Toast {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: ToastProps,
+        #[serde(default)]
+        children: Vec<NodeSchema>,
+    },
     /// Text in a design-system role.
     Text {
         #[serde(flatten)]

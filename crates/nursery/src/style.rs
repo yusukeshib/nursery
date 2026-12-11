@@ -162,6 +162,10 @@ pub struct Palette {
     pub control: Hsla,
     pub control_border: Hsla,
     pub backdrop: Hsla,
+    /// Toast material (a floating notice: translucent, dark in dark mode
+    /// and light in light mode) and its hairline border.
+    pub toast: Hsla,
+    pub toast_border: Hsla,
 }
 
 impl Global for Palette {}
@@ -207,6 +211,8 @@ impl Palette {
                 control: gray(1., 0.14),
                 control_border: gray(0., 0.),
                 backdrop: gray(0., 0.25),
+                toast: gray(0.2, 0.92),
+                toast_border: gray(1., 0.12),
             }
         } else {
             Self {
@@ -238,6 +244,8 @@ impl Palette {
                 control: gray(1., 1.),
                 control_border: gray(0., 0.14),
                 backdrop: gray(0., 0.12),
+                toast: gray(0.99, 0.92),
+                toast_border: gray(0., 0.12),
             }
         }
     }
