@@ -889,6 +889,9 @@ impl Checker {
             "text" => {
                 let t: TextProps = self.props(p, &ty, &props)?;
                 self.template_string(&format!("{p}/text"), &t.text, ctx);
+                if let Some(u) = &t.url {
+                    self.template_string(&format!("{p}/url"), u, ctx);
+                }
                 NodeKind::Text(t)
             }
             "icon" => NodeKind::Icon(self.props(p, &ty, &props)?),

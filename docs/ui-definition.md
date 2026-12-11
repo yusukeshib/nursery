@@ -135,15 +135,28 @@ refused.
   status line (pi's stats, then the extensions' statuses and one-line
   below-editor widgets, with OSC 8 hyperlinks as links and other escape
   sequences dropped).
+- **Linked text**: a `text` node with a `url` (`{{ path }}`
+  interpolation, e.g. `"url": "{{ item.summary_url }}"`) is a link while
+  the URL is not empty: in the accent color with the pointer cursor and
+  the URL as its tooltip, opening as a `spans` link does on a click, which
+  does nothing else (in a collapsible's header it does not toggle). It
+  still truncates like plain text; with `grow` it takes the remaining
+  room, but only the text is the link, so a click beside it reaches what
+  is under it (the header toggles). An empty `url` leaves it plain text.
 - **Tool links**: a tool result (partial or final) may carry links in
   `details.links`, an array of `{"text": string, "url": string}`; entries
   without a non-empty string `text` and `url` are ignored. The latest
   result that carries `details.links` gives a tool item's `item.links`
   (`[{text, url}]`, texts made one line; empty when none) and
-  `item.has_links`. A `spans` node draws them as links. The default tool
-  template shows them in the header, collapsed or open, after the
-  summary and before the status, separated by ` · `; the summary is cut
-  first, the links only when the row is still too narrow.
+  `item.has_links`. With exactly one link, `item.summary_url` is its
+  `url` and `item.links_shown` is empty; otherwise `item.summary_url` is
+  empty and `item.links_shown` is `item.links`. The default tool template
+  makes its summary a linked `text` (`url` `item.summary_url`), so one
+  link (e.g. the babysit session a `babysit_run` call started) is the
+  summary itself, and draws `item.links_shown` with a `spans` node in the
+  header, collapsed or open, after the summary and before the status,
+  separated by ` · `; the summary is cut first, the links only when the
+  row is still too narrow.
 - **Sheets**: a `sheet` is shown while its `visible` holds. When it is
   shown, its `focus` textarea (default: its first textarea) gets keyboard
   focus, with its text set to its `value` (empty without one) and

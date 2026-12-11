@@ -364,6 +364,15 @@ pub struct TextProps {
     /// Take the remaining space of the parent along its main axis.
     #[serde(default)]
     pub grow: bool,
+    /// A URL with `{{ path }}` interpolation (e.g. `{{ item.summary_url
+    /// }}`). When it is not empty, the text is a link: in the accent
+    /// color, with the URL as its tooltip; a click opens it as a `spans`
+    /// link does (`babysit://open` URLs in this window, others with the
+    /// system) and does nothing else (inside a collapsible's header it does
+    /// not toggle). Only the text is the link: the room `grow` adds is not.
+    /// Empty: plain text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

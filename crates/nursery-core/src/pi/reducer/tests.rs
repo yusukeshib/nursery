@@ -893,6 +893,71 @@ fn the_latest_result_with_tool_links_wins() {
     assert_eq!(tool["has_links"], false);
 }
 
+/// One link is the summary's (`summary_url`, none shown apart); two or
+/// more are shown apart (`links_shown`, no `summary_url`); none is
+/// neither. `links` stays all of them.
+#[test]
+fn one_tool_link_is_the_summary_and_more_are_shown_apart() {
+    let mut t = Transcript::new();
+    let end = |id: &str, links: Value| {
+        line(
+            json!({"type": "tool_execution_end", "toolCallId": id, "toolName": "job",
+            "result": {"content": [], "details": {"links": links}}}),
+        )
+    };
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "tool_execution_end", "toolCallId": "c0", "toolName": "job",
+            "result": {"content": []}}),
+        ),
+    );
+    apply(
+        &mut t,
+        &end("c1", json!([{"text": "a", "url": "https://example.com/a"}])),
+    );
+    apply(
+        &mut t,
+        &end(
+            "c2",
+            json!([{"text": "b", "url": "https://example.com/b"},
+                {"text": "c", "url": "https://example.com/c"}]),
+        ),
+    );
+    let all = tools(&t);
+    let [none, one, two] = all.as_slice() else {
+        panic!("three tools: {all:?}");
+    };
+
+    assert_eq!(none["summary_url"], "");
+    assert_eq!(none["links_shown"], json!([]));
+    assert_eq!(none["links"], json!([]));
+
+    assert_eq!(one["summary_url"], "https://example.com/a");
+    assert_eq!(one["links_shown"], json!([]));
+    assert_eq!(link_pairs(one), pairs(&[("a", "https://example.com/a")]));
+    assert_eq!(one["has_links"], true);
+
+    assert_eq!(two["summary_url"], "");
+    assert_eq!(two["links_shown"], two["links"]);
+    assert_eq!(
+        link_pairs(two),
+        pairs(&[
+            ("b", "https://example.com/b"),
+            ("c", "https://example.com/c")
+        ])
+    );
+
+    // The latest links decide: one link after two makes it the summary's.
+    apply(
+        &mut t,
+        &end("c2", json!([{"text": "d", "url": "https://example.com/d"}])),
+    );
+    let two = tools(&t).pop().unwrap();
+    assert_eq!(two["summary_url"], "https://example.com/d");
+    assert_eq!(two["links_shown"], json!([]));
+}
+
 #[test]
 fn snapshot_marks_unanswered_history_tools_interrupted() {
     let messages = vec![
