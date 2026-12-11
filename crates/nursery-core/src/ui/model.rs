@@ -612,6 +612,7 @@ pub struct TemplateMatch {
     /// notice (transcript items), session (`$.sessions` rows), or `*`.
     pub kind: String,
     /// For `raw` items: the record `type`. For `message` items: the role.
+    /// For `tool` items: the tool name (e.g. `babysit_run`).
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub record_type: Option<String>,
     /// Extra condition (`path` or `!path`, usually on `item`).
