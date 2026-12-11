@@ -685,8 +685,18 @@ impl Checker {
             }
             "images" => {
                 let t: ImagesProps = self.props(p, &ty, &props)?;
-                // The images are read from the blocks below it.
-                self.path(&format!("{p}/value"), &t.value, ctx, true);
+                let ptr = format!("{p}/value");
+                match Path::parse(&t.value) {
+                    Ok(path) => {
+                        // Checked like any path; what it reads is noted
+                        // as an `images` node's.
+                        let uses = self.uses;
+                        self.check_path(&ptr, &path, ctx, true);
+                        self.uses = uses;
+                        self.uses.note_images(&path);
+                    }
+                    Err(_) => self.path(&ptr, &t.value, ctx, true),
+                }
                 NodeKind::Images(t)
             }
             "collapsible" => {
@@ -1741,7 +1751,7 @@ mod tests {
         assert_eq!(
             uses(DEFAULT_DEFINITION),
             DataUses {
-                result: true,
+                result_images: true,
                 ..DataUses::NONE
             }
         );
@@ -1762,6 +1772,7 @@ mod tests {
             uses(&def("{{ item.result.content }}", "")),
             DataUses {
                 result: true,
+                result_images: true,
                 ..DataUses::NONE
             }
         );

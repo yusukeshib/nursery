@@ -25,6 +25,10 @@ pub struct DataUses {
     pub partial: bool,
     /// Tool items: `result` (the result record).
     pub result: bool,
+    /// Tool items, without [`Self::result`]: `result` holding only the
+    /// image blocks of its `content` (`{"content": [...]}`, absent without
+    /// images), all that an `images` node on `item.result.content` shows.
+    pub result_images: bool,
     /// Assistant items: `blocks` (the content blocks).
     pub blocks: bool,
     /// Session rows (`$.sessions`): `raw` (the babysit row).
@@ -44,6 +48,7 @@ impl DataUses {
         args: true,
         partial: true,
         result: true,
+        result_images: true,
         blocks: true,
         session_raw: true,
     };
@@ -52,6 +57,7 @@ impl DataUses {
         args: false,
         partial: false,
         result: false,
+        result_images: false,
         blocks: false,
         session_raw: false,
     };
@@ -60,7 +66,29 @@ impl DataUses {
         self.args = true;
         self.partial = true;
         self.result = true;
+        self.result_images = true;
         self.blocks = true;
+    }
+
+    /// Notes the source of an `images` node, which shows only the image
+    /// blocks of the list at `path`: on a tool result's `content`, only
+    /// those blocks are needed ([`Self::result_images`]); anything else is
+    /// read whole.
+    pub(crate) fn note_images(&mut self, path: &Path) {
+        use Segment::{Index, Key};
+        let key = |s: &Segment, k: &str| matches!(s, Key(x) if x == k);
+        let result_content = match (&path.root, path.segments.as_slice()) {
+            (Root::Item, [r, c]) => key(r, "result") && key(c, "content"),
+            (Root::Data, [cur, items, Index(_), r, c]) => {
+                key(cur, "current") && key(items, "items") && key(r, "result") && key(c, "content")
+            }
+            _ => false,
+        };
+        if result_content {
+            self.result_images = true;
+        } else {
+            self.note(path, true);
+        }
     }
 
     /// An item field named `name` is read.
@@ -68,7 +96,10 @@ impl DataUses {
         match name {
             "args" if transcript => self.args = true,
             "partial" if transcript => self.partial = true,
-            "result" if transcript => self.result = true,
+            "result" if transcript => {
+                self.result = true;
+                self.result_images = true;
+            }
             "blocks" if transcript => self.blocks = true,
             "raw" if sessions => self.session_raw = true,
             _ => {}
@@ -127,6 +158,7 @@ impl DataUses {
             self.args = true;
             self.partial = true;
             self.result = true;
+            self.result_images = true;
         }
         if !covers("assistant") {
             self.blocks = true;
@@ -159,9 +191,31 @@ mod tests {
             uses(&[("item.result.content", true)]),
             DataUses {
                 result: true,
+                result_images: true,
                 ..DataUses::NONE
             }
         );
+        // An `images` node on a result's content needs only its images;
+        // on anything else it reads the value whole.
+        let images = |p: &str| {
+            let mut u = DataUses::NONE;
+            u.note_images(&Path::parse(p).unwrap());
+            u
+        };
+        let only_images = DataUses {
+            result_images: true,
+            ..DataUses::NONE
+        };
+        assert_eq!(images("item.result.content"), only_images);
+        assert_eq!(images("$.current.items[0].result.content"), only_images);
+        assert_eq!(
+            images("item.partial.content"),
+            DataUses {
+                partial: true,
+                ..DataUses::NONE
+            }
+        );
+        assert_eq!(images("item.result"), uses(&[("item.result", true)]));
         // A condition on a field reads it too.
         assert_eq!(
             uses(&[("item.blocks", false)]),
@@ -195,7 +249,7 @@ mod tests {
         assert_eq!(uses(&[("item", true)]), DataUses::ALL);
         assert_eq!(uses(&[("$", true)]), DataUses::ALL);
         let t = uses(&[("$.current.items", true)]);
-        assert!(t.args && t.partial && t.result && t.blocks && !t.session_raw);
+        assert!(t.args && t.partial && t.result && t.result_images && t.blocks && !t.session_raw);
         assert_eq!(uses(&[("$.current", true)]), t);
         assert_eq!(uses(&[("$.current.items[0]", true)]), t);
         assert_eq!(uses(&[("$.current.queue", true)]), DataUses::NONE);

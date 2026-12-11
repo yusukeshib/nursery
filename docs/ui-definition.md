@@ -80,8 +80,10 @@ and the session have loaded: what the app would show now.
   condition or list source on the field, a binding that shows a whole item
   or list holding it (`{{ item }}`, `raw_json` of `$.current`), or items of
   a kind without a template (shown as raw JSON), or an `images` node on
-  it. The built-in definition reads only `result` (its `images` node on
-  `item.result.content`). `ui check` accepts such definitions; with them,
-  the fields are there.
+  it. An `images` node on `item.result.content` needs only the image
+  blocks: unless `result` is read otherwise, `result` is then
+  `{"content": [<image blocks>]}`, and absent when there are none. The
+  built-in definition reads no optional field but those images. `ui check`
+  accepts such definitions; with them, the fields are there.
 - An unknown node or action is a warning: it renders as a placeholder and
   the rest of the UI keeps working.

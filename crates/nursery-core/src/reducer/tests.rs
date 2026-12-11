@@ -576,6 +576,24 @@ fn tool_results_flag_images() {
     let tools = tools(&t);
     assert_eq!(tools[0]["has_images"], true);
     assert_eq!(tools[1]["has_images"], false);
+    // With only the images in use: the image blocks, and nothing for a
+    // result without images.
+    let images = DataUses {
+        result_images: true,
+        ..DataUses::NONE
+    };
+    let items: Vec<Value> = t
+        .items
+        .iter()
+        .filter(|i| matches!(i.body, ItemBody::Tool(_)))
+        .map(|i| i.to_value_with(images))
+        .collect();
+    assert_eq!(
+        items[0]["result"],
+        json!({"content": [{"type": "image", "data": "AAAA", "mimeType": "image/png"}]})
+    );
+    assert_eq!(items[0]["has_images"], true);
+    assert!(items[1].get("result").is_none());
 }
 
 #[test]

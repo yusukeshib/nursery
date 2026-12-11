@@ -1370,7 +1370,9 @@ fn patches_equal_the_full_diff_on_recorded_sessions() {
         assert_eq!(items[0]["kind"], "earlier", "{name}");
         assert!(items.iter().all(|i| i.get("result").is_none()));
         assert!(sessions(&d).iter().all(|r| r.get("raw").is_none()));
-        // Every field again: every row is built again.
+        // The builtin definition's fields, then every field again: every
+        // row is built again.
+        step(&deck, &mut rx, &mut client, |e| e.uses = builtin().uses);
         step(&deck, &mut rx, &mut client, |e| e.uses = DataUses::ALL);
         let d = deck.data();
         assert!(sessions(&d).iter().all(|r| r.get("raw").is_some()));

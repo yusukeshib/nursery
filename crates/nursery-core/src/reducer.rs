@@ -1082,8 +1082,18 @@ impl ToolItem {
         if uses.partial {
             put("partial", self.partial.clone().unwrap_or(Value::Null));
         }
+        let images: Vec<&Value> = self
+            .result
+            .as_ref()
+            .and_then(|r| r.get("content"))
+            .and_then(Value::as_array)
+            .map(|c| c.iter().filter(|b| b["type"] == "image").collect())
+            .unwrap_or_default();
         if uses.result {
             put("result", self.result.clone().unwrap_or(Value::Null));
+        } else if uses.result_images && !images.is_empty() {
+            // Only what an `images` node on `result.content` shows.
+            put("result", json!({ "content": images }));
         }
         put("result_text", json!(cap_lines(&result_text, 200, 20_000)));
         put("result_preview", json!(one_line(&result_text, 120)));
@@ -1098,13 +1108,7 @@ impl ToolItem {
         let diff = edit_diff(&self.args);
         put("has_diff", json!(!diff.is_empty()));
         put("diff_text", json!(cap_lines(&diff, 200, 20_000)));
-        let has_images = self
-            .result
-            .as_ref()
-            .and_then(|r| r.get("content"))
-            .and_then(Value::as_array)
-            .is_some_and(|c| c.iter().any(|b| b["type"] == "image"));
-        put("has_images", json!(has_images));
+        put("has_images", json!(!images.is_empty()));
     }
 }
 
