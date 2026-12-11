@@ -707,11 +707,6 @@ impl Engine {
         let reply = Reply { id: request.id, tx };
         match request.method {
             Method::State => reply.send(Ok(self.data())),
-            Method::Subscribe => reply.send(Err(
-                "subscribe is served by the control socket; in-process clients use EngineHandle::subscribe"
-                    .into(),
-            )),
-            Method::Screenshot(_) => reply.send(Err("screenshot is not available yet".into())),
             Method::Uses(uses) => {
                 self.uses = uses;
                 self.done(reply, Ok(json!({})));

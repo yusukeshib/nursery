@@ -67,6 +67,14 @@ refused.
 - **Bindings**: paths start at `$` (the data model) or `item` (inside a
   template), then `.key` / `[index]`. Conditions are `path` or `!path`;
   strings interpolate `{{ path }}`. There is no expression language.
+  `ui check` resolves every path (bindings, conditions, interpolations,
+  action arguments, list sources and template `when`) against the data
+  model in `x-data-model`. An `item` path resolves against the items of the
+  template's `match.kind` (any kind for `*`), or the entries of a menu
+  entry's `for_each` list. A path that does not resolve evaluates to `null`
+  (an empty text, a false condition), so it is a warning naming the nearest
+  key (`$.session.can_stopp`: did you mean `can_stop`?). So is a template
+  whose `kind` no list has.
 - **Templates** render `virtual_list` items: the first whose `match` fits
   (`kind`, optional `type` and `when`) wins. `type` is the record type of a
   `raw` item, the role of a `message` and the tool name of a `tool` (e.g.
@@ -89,14 +97,19 @@ refused.
   written. ⌘. runs `abort` only while `$.session.can_abort`. A confirming
   `stop_session` less than 500 ms after the first is ignored (the second
   click of a double-click); the Stop stays pending.
-- **Data model**: `$.sessions` (filtered list rows), `$.session` (the open
-  session and its state; a deck session that no longer runs is replayed
-  read-only: `$.session.connected` is false, so its composer is disabled),
-  `$.current` (its transcript; item keys stay the same when earlier output
-  is loaded, and `$.current.prepended` is how far the items moved), `$.log` and
+- **Data model**: `$.sessions` (the sidebar: a `host` item per host, then
+  its filtered `session` rows), `$.session` (the open session and its
+  state; a deck session that no longer runs is replayed read-only:
+  `$.session.connected` is false, so its composer is disabled),
+  `$.current` (its transcript items, by `kind`; item keys stay the same
+  when earlier output is loaded, and `$.current.prepended` is how far the
+  items moved), `$.log` and
   `$.screen` (process views), `$.filter`, `$.hosts`, `$.deck` (list errors,
-  busy, notices, pending Stop), `$.input.<id>` (controls) and `$.ui`
-  (definition status).
+  busy, notices, pending Stop, and the open New Session and Rename sheets),
+  `$.input.<id>` (controls) and `$.ui` (definition status). The window sets
+  `$.input`, `$.ui`, `$.deck.new_session` and `$.deck.rename`; the engine
+  builds the rest. A test compares the schema with the `$` the engine builds
+  from the recorded sessions (`crates/nursery-core/tests/data_model.rs`).
 - **Large raw fields only when read**: a tool item's `args`, `partial` and
   `result`, an assistant item's `blocks` and a session row's `raw` are big
   copies of raw records. The engine leaves them out (they evaluate to

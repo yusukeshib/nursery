@@ -6,7 +6,7 @@
 //! often with a whole system prompt). Building, diffing and copying them on
 //! every change cost more than the rest of the transcript together, so the
 //! engine leaves them out unless the definition in use references them
-//! ([`DataUses`], collected by [`super::check`] from every binding,
+//! ([`DataUses`], collected by [`super::check()`] from every binding,
 //! condition and template).
 
 use serde::{Deserialize, Serialize};

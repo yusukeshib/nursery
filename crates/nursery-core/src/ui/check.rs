@@ -1,0 +1,1667 @@
+//! Validation of a definition file: [`check`] turns its text into a
+//! [`Definition`] and [`Issue`]s, each with a JSON pointer into the file.
+//!
+//! Errors reject the definition; warnings let it load (an unknown primitive
+//! or action renders as a placeholder). Every `$.` and `item.` path in
+//! bindings, conditions, interpolations, action arguments and template
+//! matches is resolved against the data model ([`super::data`]); a path
+//! that does not resolve is a warning naming the nearest valid key, since
+//! it evaluates to `null` rather than failing.
+
+use std::collections::HashSet;
+
+use schemars::{JsonSchema, schema_for};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+use super::data::{self, Miss, MissReason, Shape};
+use super::model::*;
+use super::path::{self, Path, Root, Segment};
+use super::{DATA_ROOTS, DataUses, Definition, Node, NodeKind, PRIMITIVES, Template};
+
+/// Primitives that take `children`.
+const CONTAINERS: &[&str] = &[
+    "row",
+    "column",
+    "scroll",
+    "sheet",
+    "pressable",
+    "collapsible",
+];
+
+/// Which action takes which arguments (besides `name`).
+const ACTION_ARGS: &[(&str, &[&str])] = &[
+    ("send_prompt", &["input"]),
+    ("abort", &[]),
+    ("send_rpc", &["rpc"]),
+    ("open_session", &["host", "session"]),
+    ("stop_session", &["host", "session"]),
+    ("new_session", &["host", "cwd"]),
+    ("begin_new_session", &["host"]),
+    ("cancel_new_session", &[]),
+    ("begin_rename", &["host", "session"]),
+    ("cancel_rename", &[]),
+    ("rename_session", &["host", "session", "value"]),
+    ("toggle_host", &["value"]),
+    ("set_filter", &["field", "value"]),
+    ("toggle_filter", &["field", "value"]),
+    ("reset_filter", &[]),
+    ("set_view", &["value"]),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// The definition is rejected.
+    Error,
+    /// The definition loads; the node renders as a placeholder.
+    Warning,
+}
+
+/// One validation finding.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct Issue {
+    pub severity: Severity,
+    /// JSON pointer (RFC 6901) into the definition file.
+    pub pointer: String,
+    pub message: String,
+    /// What would have been valid here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+}
+
+/// Result of [`check`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checked {
+    /// Present when there are no errors (warnings allowed).
+    pub definition: Option<Definition>,
+    pub issues: Vec<Issue>,
+}
+
+impl Checked {
+    pub fn ok(&self) -> bool {
+        self.definition.is_some()
+    }
+    pub fn errors(&self) -> impl Iterator<Item = &Issue> {
+        self.issues.iter().filter(|i| i.severity == Severity::Error)
+    }
+    /// Machine-readable report (`nursery ui check --json`).
+    pub fn to_json(&self) -> Value {
+        json!({
+            "ok": self.ok(),
+            "errors": self.issues.iter().filter(|i| i.severity == Severity::Error).collect::<Vec<_>>(),
+            "warnings": self.issues.iter().filter(|i| i.severity == Severity::Warning).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn escape(token: &str) -> String {
+    token.replace('~', "~0").replace('/', "~1")
+}
+
+struct Checker {
+    issues: Vec<Issue>,
+    uses: DataUses,
+}
+
+/// Where a node tree lives: the main layout (no `item`) or a template (or
+/// a menu entry's `for_each`), whose `item` has one of the given shapes.
+#[derive(Clone, Copy)]
+enum Ctx<'a> {
+    Layout,
+    Template(Item<'a>),
+}
+
+/// What `item` is in a template: one of `shapes` (unchecked when empty),
+/// `what` names it in messages.
+#[derive(Clone, Copy)]
+struct Item<'a> {
+    shapes: &'a [&'a Shape],
+    what: &'a str,
+}
+
+impl Ctx<'_> {
+    fn in_template(self) -> bool {
+        matches!(self, Ctx::Template(_))
+    }
+}
+
+/// The shape of an entry of the list at path `list` (a menu's `for_each`),
+/// if it resolves.
+fn list_entry<'a>(list: &str, ctx: Ctx<'a>) -> Option<&'a Shape> {
+    let p = Path::parse(list).ok()?;
+    let list = match (&p.root, ctx) {
+        (Root::Data, _) => data::at(&[data::shape()], &p.segments),
+        (Root::Item, Ctx::Template(item)) => data::at(item.shapes, &p.segments),
+        (Root::Item, Ctx::Layout) => None,
+    }?;
+    Some(list.items())
+}
+
+/// The shapes of list items of kind `kind` (`*`: any).
+fn item_kinds(kind: &str) -> Vec<&'static Shape> {
+    data::list_items()
+        .iter()
+        .flat_map(|items| items.variants(kind))
+        .collect()
+}
+
+/// Every kind of list item.
+fn known_kinds() -> Vec<&'static str> {
+    let mut kinds: Vec<&str> = item_kinds("*")
+        .into_iter()
+        .filter_map(|s| match s {
+            Shape::Object { kind: Some(k), .. } => Some(k.as_str()),
+            _ => None,
+        })
+        .collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    kinds
+}
+
+/// `root` and `segments` as path text.
+fn path_text(root: &Root, segments: &[Segment]) -> String {
+    let mut s = match root {
+        Root::Data => "$".to_owned(),
+        Root::Item => "item".to_owned(),
+    };
+    for seg in segments {
+        match seg {
+            Segment::Key(k) => {
+                s.push('.');
+                s.push_str(k);
+            }
+            Segment::Index(i) => s.push_str(&format!("[{i}]")),
+        }
+    }
+    s
+}
+
+impl Checker {
+    /// A prop that is shown as written: `{{ path }}` in it would appear
+    /// literally.
+    fn static_text(&mut self, pointer: &str, text: &str) {
+        if text.contains("{{") {
+            self.error(
+                pointer,
+                "this text is not interpolated; `{{ path }}` would show literally",
+                Some("plain text".into()),
+            );
+        }
+    }
+
+    fn error(&mut self, pointer: &str, message: impl Into<String>, expected: Option<String>) {
+        self.issues.push(Issue {
+            severity: Severity::Error,
+            pointer: pointer.to_owned(),
+            message: message.into(),
+            expected,
+        });
+    }
+    fn warning(&mut self, pointer: &str, message: impl Into<String>, expected: Option<String>) {
+        self.issues.push(Issue {
+            severity: Severity::Warning,
+            pointer: pointer.to_owned(),
+            message: message.into(),
+            expected,
+        });
+    }
+
+    /// Checks a path; `whole`: its value is shown or copied as a whole (see
+    /// [`DataUses`]).
+    fn check_path(&mut self, ptr: &str, p: &Path, ctx: Ctx<'_>, whole: bool) {
+        self.uses.note(p, whole);
+        match p.root {
+            Root::Item if !ctx.in_template() => self.error(
+                ptr,
+                "`item` is only available inside templates",
+                Some(format!(
+                    "a path starting with `$.` ({})",
+                    DATA_ROOTS.join(", ")
+                )),
+            ),
+            Root::Data => match p.first_key() {
+                Some(k) if DATA_ROOTS.contains(&k) => {}
+                other => self.error(
+                    ptr,
+                    format!("unknown data root `{}`", other.unwrap_or("")),
+                    Some(
+                        DATA_ROOTS
+                            .iter()
+                            .map(|r| format!("$.{r}"))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ),
+                ),
+            },
+            _ => {}
+        }
+        self.resolve(ptr, p, ctx);
+    }
+
+    /// Warns when `p` does not resolve in the data model (or, for `item.`,
+    /// in the shapes of the template's items). Such a path evaluates to
+    /// `null`: a typo shows as an empty text or a false condition.
+    fn resolve(&mut self, ptr: &str, p: &Path, ctx: Ctx<'_>) {
+        let root = [data::shape()];
+        let (shapes, what): (&[&Shape], String) = match (&p.root, ctx) {
+            (Root::Data, _) if p.first_key().is_some_and(|k| DATA_ROOTS.contains(&k)) => {
+                (&root, String::new())
+            }
+            (Root::Item, Ctx::Template(item)) if !item.shapes.is_empty() => {
+                (item.shapes, format!(" ({})", item.what))
+            }
+            _ => return,
+        };
+        let Err(Miss { resolved, reason }) = data::resolve_any(shapes, &p.segments) else {
+            return;
+        };
+        let full = path_text(&p.root, &p.segments);
+        let parent = path_text(&p.root, &p.segments[..resolved]);
+        let (message, expected) = match reason {
+            MissReason::UnknownKey { key, keys } => {
+                let hint = data::nearest(&key, &keys)
+                    .map(|k| format!("; did you mean `{k}`?"))
+                    .unwrap_or_default();
+                (
+                    format!("`{full}`: `{parent}`{what} has no key `{key}`{hint}"),
+                    format!("a key of `{parent}`: {}", keys.join(", ")),
+                )
+            }
+            MissReason::WrongSegment { expected } => (
+                format!("`{full}`: `{parent}`{what} needs {expected} here"),
+                expected.to_owned(),
+            ),
+            MissReason::Scalar => (
+                format!("`{full}`: `{parent}`{what} is a single value without fields"),
+                format!("`{parent}` itself"),
+            ),
+        };
+        self.warning(
+            ptr,
+            format!("{message} (it evaluates to null)"),
+            Some(expected),
+        );
+    }
+
+    fn path(&mut self, ptr: &str, s: &str, ctx: Ctx<'_>, whole: bool) {
+        match Path::parse(s) {
+            Ok(p) => self.check_path(ptr, &p, ctx, whole),
+            Err(e) => self.error(
+                ptr,
+                e,
+                Some("a path like `$.current.items` or `item.text`".into()),
+            ),
+        }
+    }
+
+    fn condition(&mut self, ptr: &str, s: &str, ctx: Ctx<'_>) {
+        match path::parse_condition(s) {
+            Ok((_, p)) => self.check_path(ptr, &p, ctx, false),
+            Err(e) => self.error(ptr, e, Some("`path` or `!path`".into())),
+        }
+    }
+
+    fn template_string(&mut self, ptr: &str, s: &str, ctx: Ctx<'_>) {
+        match path::parse_template(s) {
+            Ok(pieces) => {
+                for p in pieces {
+                    if let path::Piece::Path(p) = p {
+                        self.check_path(ptr, &p, ctx, true);
+                    }
+                }
+            }
+            Err(e) => self.error(ptr, e, Some("text with `{{ path }}` placeholders".into())),
+        }
+    }
+
+    /// Notes what a `{{ path }}` text whose syntax is not validated reads
+    /// (see [`DataUses`]), and resolves its paths.
+    fn note_template(&mut self, ptr: &str, s: &str, ctx: Ctx<'_>) {
+        for piece in path::parse_template(s).unwrap_or_default() {
+            if let path::Piece::Path(p) = piece {
+                self.uses.note(&p, true);
+                self.resolve(ptr, &p, ctx);
+            }
+        }
+    }
+
+    /// Returns false when the action is unknown (the node becomes a placeholder).
+    fn action(&mut self, ptr: &str, a: &ActionSpec, ctx: Ctx<'_>) -> bool {
+        let name = a.name();
+        if !ACTIONS.contains(&name) {
+            self.warning(
+                &format!(
+                    "{ptr}{}",
+                    if matches!(a, ActionSpec::Full(_)) {
+                        "/name"
+                    } else {
+                        ""
+                    }
+                ),
+                format!("unknown action `{name}`; the node renders as unsupported"),
+                Some(ACTIONS.join(", ")),
+            );
+            return false;
+        }
+        if let Some(call) = a.call() {
+            let allowed = ACTION_ARGS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, args)| *args)
+                .unwrap_or_default();
+            let given = [
+                ("input", call.input.is_some()),
+                ("rpc", call.rpc.is_some()),
+                ("host", call.host.is_some()),
+                ("session", call.session.is_some()),
+                ("cwd", call.cwd.is_some()),
+                ("field", call.field.is_some()),
+                ("value", call.value.is_some()),
+            ];
+            for (arg, present) in given {
+                if present && !allowed.contains(&arg) {
+                    self.error(
+                        &format!("{ptr}/{arg}"),
+                        format!("`{name}` takes no `{arg}`"),
+                        Some(if allowed.is_empty() {
+                            "no arguments".to_owned()
+                        } else {
+                            allowed.join(", ")
+                        }),
+                    );
+                }
+            }
+            for (arg, value) in [
+                ("host", &call.host),
+                ("session", &call.session),
+                ("cwd", &call.cwd),
+                ("value", &call.value),
+            ] {
+                if let Some(v) = value {
+                    self.template_string(&format!("{ptr}/{arg}"), v, ctx);
+                }
+            }
+            if name == "new_session" && call.host.is_none() {
+                self.error(
+                    ptr,
+                    "new_session needs a `host`",
+                    Some("\"host\": \"{{ $.input.<select id> }}\" or a host name".into()),
+                );
+            }
+            if call.host.is_some()
+                && call.session.is_none()
+                && !matches!(name, "new_session" | "begin_new_session")
+            {
+                self.error(
+                    &format!("{ptr}/host"),
+                    format!("`host` without `session` has no effect on `{name}`"),
+                    Some("`session` with `host`, or neither (use the item)".into()),
+                );
+            }
+        } else if name == "new_session" {
+            self.error(
+                ptr,
+                "new_session needs a `host`",
+                Some(r#"{"name": "new_session", "host": "...", "cwd": "..."}"#.into()),
+            );
+        }
+        self.filter_and_view_args(ptr, name, a.call());
+        if name == "send_rpc" {
+            match a.rpc() {
+                Some(Value::Object(o)) if o.get("type").is_some_and(Value::is_string) => {
+                    self.rpc_strings(&format!("{ptr}/rpc"), &Value::Object(o.clone()), ctx);
+                }
+                _ => self.error(
+                    &format!("{ptr}/rpc"),
+                    "send_rpc needs an `rpc` object with a string `type`",
+                    Some(r#"{"type": "<pi command>", ...}"#.into()),
+                ),
+            }
+        }
+        true
+    }
+
+    /// `set_filter` / `toggle_filter` need a known literal `field` (and a
+    /// `value` where it matters); `set_view` needs a view.
+    fn filter_and_view_args(&mut self, ptr: &str, name: &str, call: Option<&ActionCall>) {
+        let field = call.and_then(|c| c.field.as_deref());
+        let value = call.and_then(|c| c.value.as_deref());
+        match name {
+            "set_filter" | "toggle_filter" => {
+                let fields = crate::filter::FILTER_FIELDS;
+                let Some(field) = field else {
+                    self.error(
+                        ptr,
+                        format!("{name} needs a `field`"),
+                        Some(fields.join(", ")),
+                    );
+                    return;
+                };
+                if !fields.contains(&field) {
+                    self.error(
+                        &format!("{ptr}/field"),
+                        format!("unknown filter field `{field}`"),
+                        Some(fields.join(", ")),
+                    );
+                    return;
+                }
+                let needs_value = match name {
+                    "set_filter" => true,
+                    _ => matches!(field, "kinds" | "hosts"),
+                };
+                if needs_value && value.is_none() {
+                    self.error(
+                        ptr,
+                        format!("{name} `{field}` needs a `value`"),
+                        Some("\"value\": \"...\" ({{ path }} interpolation)".into()),
+                    );
+                }
+                if name == "toggle_filter" && matches!(field, "query" | "namespace") {
+                    self.error(
+                        &format!("{ptr}/field"),
+                        format!("`{field}` is text and cannot be toggled"),
+                        Some("running_only, kinds, hosts (or set_filter)".into()),
+                    );
+                }
+            }
+            "set_view" => match value {
+                None => self.error(ptr, "set_view needs a `value`", Some(VIEWS.join(", "))),
+                Some(v) if !v.contains("{{") && !VIEWS.contains(&v) => self.error(
+                    &format!("{ptr}/value"),
+                    format!("unknown view `{v}`"),
+                    Some(VIEWS.join(", ")),
+                ),
+                Some(_) => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn rpc_strings(&mut self, ptr: &str, v: &Value, ctx: Ctx<'_>) {
+        match v {
+            Value::String(s) => self.template_string(ptr, s, ctx),
+            Value::Array(a) => {
+                for (i, x) in a.iter().enumerate() {
+                    self.rpc_strings(&format!("{ptr}/{i}"), x, ctx);
+                }
+            }
+            Value::Object(o) => {
+                for (k, x) in o {
+                    self.rpc_strings(&format!("{ptr}/{}", escape(k)), x, ctx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Checks the `resizable` prop of the container `ty` at `ptr`.
+    fn resizable(&mut self, ptr: &str, ty: &str, width: Option<Px>, r: &Resizable, ctx: Ctx<'_>) {
+        let at = format!("{ptr}/resizable");
+        if ty == "scroll" {
+            self.error(
+                &at,
+                "`resizable` is only for `row` and `column`",
+                Some("a `row` or `column` with a fixed `width`".into()),
+            );
+        }
+        if ctx.in_template() {
+            self.error(
+                &at,
+                "`resizable` cannot be used inside a template",
+                Some("a container in `layout`".into()),
+            );
+        }
+        if !(r.min.is_finite() && r.max.is_finite() && r.min > 0. && r.min <= r.max) {
+            self.error(
+                &at,
+                format!("invalid limits: min {} and max {}", r.min, r.max),
+                Some("0 < min <= max".into()),
+            );
+        }
+        match width {
+            None => self.error(
+                &at,
+                "`resizable` needs a fixed `width`",
+                Some(format!("`width` between {} and {}", r.min, r.max)),
+            ),
+            Some(w) if !(r.min <= w && w <= r.max) => self.error(
+                &format!("{ptr}/width"),
+                format!("width {w} is outside `resizable` ({} to {})", r.min, r.max),
+                Some(format!("min <= width <= max ({} to {})", r.min, r.max)),
+            ),
+            Some(_) => {}
+        }
+    }
+
+    fn props<T: serde::de::DeserializeOwned + JsonSchema>(
+        &mut self,
+        ptr: &str,
+        ty: &str,
+        props: &Map<String, Value>,
+    ) -> Option<T> {
+        match serde_json::from_value::<T>(Value::Object(props.clone())) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                let msg = e.to_string();
+                let allowed = prop_names::<T>();
+                let field = msg
+                    .split('`')
+                    .nth(1)
+                    .filter(|f| msg.starts_with("unknown field") || props.contains_key(*f));
+                let pointer = match field {
+                    Some(f) if props.contains_key(f) => format!("{ptr}/{}", escape(f)),
+                    _ => ptr.to_owned(),
+                };
+                self.error(
+                    &pointer,
+                    format!("invalid props for `{ty}`: {msg}"),
+                    Some(format!(
+                        "props of `{ty}`: {} (plus id, type, visible{})",
+                        allowed.join(", "),
+                        if CONTAINERS.contains(&ty) {
+                            ", children"
+                        } else {
+                            ""
+                        }
+                    )),
+                );
+                None
+            }
+        }
+    }
+
+    fn node(
+        &mut self,
+        ptr: &str,
+        v: &Value,
+        ctx: Ctx<'_>,
+        ids: &mut HashSet<String>,
+    ) -> Option<Node> {
+        let Some(obj) = v.as_object() else {
+            self.error(
+                ptr,
+                "a node must be an object",
+                Some("{\"id\": ..., \"type\": ...}".into()),
+            );
+            return None;
+        };
+        let id = match obj.get("id") {
+            Some(Value::String(s)) if !s.is_empty() => {
+                if !ids.insert(s.clone()) {
+                    self.error(
+                        &format!("{ptr}/id"),
+                        format!("duplicate id `{s}`"),
+                        Some("an id unique in this layout or template".into()),
+                    );
+                }
+                Some(s.clone())
+            }
+            Some(_) => {
+                self.error(
+                    &format!("{ptr}/id"),
+                    "id must be a non-empty string",
+                    Some("a stable string id".into()),
+                );
+                None
+            }
+            None => {
+                self.error(
+                    ptr,
+                    "missing required `id`",
+                    Some("a stable string id".into()),
+                );
+                None
+            }
+        };
+        let ty = match obj.get("type") {
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => {
+                self.error(
+                    &format!("{ptr}/type"),
+                    "missing or non-string `type`",
+                    Some(PRIMITIVES.join(", ")),
+                );
+                None
+            }
+        };
+        let visible = match obj.get("visible") {
+            None => None,
+            Some(Value::String(s)) => {
+                self.condition(&format!("{ptr}/visible"), s, ctx);
+                Some(s.clone())
+            }
+            Some(_) => {
+                self.error(
+                    &format!("{ptr}/visible"),
+                    "visible must be a string condition",
+                    Some("`path` or `!path`".into()),
+                );
+                None
+            }
+        };
+        let ty = ty?;
+        let mut props: Map<String, Value> = obj.clone();
+        for k in ["id", "type", "visible", "children"] {
+            props.remove(k);
+        }
+        let mut children = Vec::new();
+        if let Some(c) = obj.get("children") {
+            if !CONTAINERS.contains(&ty.as_str()) && PRIMITIVES.contains(&ty.as_str()) {
+                self.error(
+                    &format!("{ptr}/children"),
+                    format!("`{ty}` has no children"),
+                    Some(format!("children only on {}", CONTAINERS.join(", "))),
+                );
+            } else if let Some(arr) = c.as_array() {
+                for (i, child) in arr.iter().enumerate() {
+                    if let Some(n) = self.node(&format!("{ptr}/children/{i}"), child, ctx, ids) {
+                        children.push(n);
+                    }
+                }
+            } else {
+                self.error(
+                    &format!("{ptr}/children"),
+                    "children must be an array",
+                    Some("an array of nodes".into()),
+                );
+            }
+        }
+        let p = ptr;
+        let kind = match ty.as_str() {
+            "row" | "column" | "scroll" => {
+                let c: ContainerProps = self.props(p, &ty, &props)?;
+                if let Some(r) = &c.resizable {
+                    self.resizable(p, &ty, c.width, r, ctx);
+                }
+                match ty.as_str() {
+                    "row" => NodeKind::Row(c),
+                    "column" => NodeKind::Column(c),
+                    _ => NodeKind::Scroll(c),
+                }
+            }
+            "sheet" => {
+                let t: SheetProps = self.props(p, &ty, &props)?;
+                if ctx.in_template() {
+                    self.error(p, "sheet cannot be used inside a template", None);
+                }
+                match &t.dismiss {
+                    Some(a) if !self.action(&format!("{p}/dismiss"), a, ctx) => {
+                        NodeKind::Unsupported {
+                            type_name: ty.clone(),
+                            reason: format!("unknown action `{}`", a.name()),
+                        }
+                    }
+                    _ => NodeKind::Sheet(t),
+                }
+            }
+            "text" => {
+                let t: TextProps = self.props(p, &ty, &props)?;
+                self.template_string(&format!("{p}/text"), &t.text, ctx);
+                NodeKind::Text(t)
+            }
+            "icon" => NodeKind::Icon(self.props(p, &ty, &props)?),
+            "menu_button" => {
+                let t: MenuButtonProps = self.props(p, &ty, &props)?;
+                if let Some(a) = &t.active {
+                    self.condition(&format!("{p}/active"), a, ctx);
+                }
+                if let Some(s) = &t.tooltip {
+                    self.note_template(&format!("{p}/tooltip"), s, ctx);
+                }
+                let mut ok = true;
+                for (i, e) in t.items.iter().enumerate() {
+                    let ep = format!("{p}/items/{i}");
+                    let kinds = [e.label.is_some(), e.header.is_some(), e.separator]
+                        .iter()
+                        .filter(|x| **x)
+                        .count();
+                    if kinds != 1 {
+                        self.error(
+                            &ep,
+                            "a menu entry is one of: `label` (an item), `header` or `separator`",
+                            None,
+                        );
+                    }
+                    if let Some(f) = &e.for_each {
+                        self.path(&format!("{ep}/for_each"), f, ctx, false);
+                    }
+                    // In a `for_each` entry, `item` is an entry of its list.
+                    let entry = e.for_each.as_deref().and_then(|f| list_entry(f, ctx));
+                    let entries = entry.as_slice();
+                    let what = format!("an entry of `{}`", e.for_each.as_deref().unwrap_or(""));
+                    let ectx = if e.for_each.is_some() {
+                        Ctx::Template(Item {
+                            shapes: entries,
+                            what: &what,
+                        })
+                    } else {
+                        ctx
+                    };
+                    for (k, s) in [("label", &e.label), ("header", &e.header)] {
+                        if let Some(s) = s {
+                            self.template_string(&format!("{ep}/{k}"), s, ectx);
+                        }
+                    }
+                    if let Some(c) = &e.checked {
+                        self.condition(&format!("{ep}/checked"), c, ectx);
+                    }
+                    if let Some(a) = &e.action {
+                        ok &= self.action(&format!("{ep}/action"), a, ectx);
+                    }
+                }
+                if ok {
+                    NodeKind::MenuButton(t)
+                } else {
+                    NodeKind::Unsupported {
+                        type_name: ty.clone(),
+                        reason: "unknown action in a menu entry".into(),
+                    }
+                }
+            }
+            "markdown" => {
+                let t: MarkdownProps = self.props(p, &ty, &props)?;
+                self.template_string(&format!("{p}/text"), &t.text, ctx);
+                NodeKind::Markdown(t)
+            }
+            "virtual_list" => {
+                let t: VirtualListProps = self.props(p, &ty, &props)?;
+                if ctx.in_template() {
+                    self.error(p, "virtual_list cannot be used inside a template", None);
+                }
+                self.path(&format!("{p}/items"), &t.items, ctx, false);
+                NodeKind::VirtualList(t)
+            }
+            "raw_json" => {
+                let t: RawJsonProps = self.props(p, &ty, &props)?;
+                self.path(&format!("{p}/value"), &t.value, ctx, true);
+                NodeKind::RawJson(t)
+            }
+            "images" => {
+                let t: ImagesProps = self.props(p, &ty, &props)?;
+                let ptr = format!("{p}/value");
+                match Path::parse(&t.value) {
+                    Ok(path) => {
+                        // Checked like any path; what it reads is noted
+                        // as an `images` node's.
+                        let uses = self.uses;
+                        self.check_path(&ptr, &path, ctx, true);
+                        self.uses = uses;
+                        self.uses.note_images(&path);
+                    }
+                    Err(_) => self.path(&ptr, &t.value, ctx, true),
+                }
+                NodeKind::Images(t)
+            }
+            "collapsible" => {
+                let t: CollapsibleProps = self.props(p, &ty, &props)?;
+                if let Some(o) = &t.open {
+                    self.condition(&format!("{p}/open"), o, ctx);
+                }
+                if !obj
+                    .get("children")
+                    .is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty()))
+                {
+                    self.error(
+                        p,
+                        "collapsible needs children: the header first, then the body",
+                        Some("\"children\": [<header>, <body>...]".into()),
+                    );
+                }
+                NodeKind::Collapsible(t)
+            }
+            "textarea" => {
+                let t: TextareaProps = self.props(p, &ty, &props)?;
+                if let Some(ph) = &t.placeholder {
+                    self.static_text(&format!("{p}/placeholder"), ph);
+                }
+                if let Some(d) = &t.disabled {
+                    self.condition(&format!("{p}/disabled"), d, ctx);
+                }
+                if let Some(v) = &t.value {
+                    self.template_string(&format!("{p}/value"), v, ctx);
+                }
+                let unknown = [("submit", &t.submit), ("change", &t.change)]
+                    .into_iter()
+                    .filter_map(|(k, a)| Some((k, a.as_ref()?)))
+                    .filter(|(k, a)| !self.action(&format!("{p}/{k}"), a, ctx))
+                    .map(|(_, a)| a.name().to_owned())
+                    .collect::<Vec<_>>();
+                match unknown.first() {
+                    Some(name) => NodeKind::Unsupported {
+                        type_name: ty.clone(),
+                        reason: format!("unknown action `{name}`"),
+                    },
+                    None => NodeKind::Textarea(t),
+                }
+            }
+            "select" => {
+                let t: SelectProps = self.props(p, &ty, &props)?;
+                if ctx.in_template() {
+                    self.error(p, "select cannot be used inside a template", None);
+                }
+                if let Some(ph) = &t.placeholder {
+                    self.static_text(&format!("{p}/placeholder"), ph);
+                }
+                self.path(&format!("{p}/options"), &t.options, ctx, true);
+                if let Some(d) = &t.default {
+                    self.template_string(&format!("{p}/default"), d, ctx);
+                }
+                match &t.change {
+                    Some(a) if !self.action(&format!("{p}/change"), a, ctx) => {
+                        NodeKind::Unsupported {
+                            type_name: ty.clone(),
+                            reason: format!("unknown action `{}`", a.name()),
+                        }
+                    }
+                    _ => NodeKind::Select(t),
+                }
+            }
+            "pressable" => {
+                let t: PressableProps = self.props(p, &ty, &props)?;
+                for (k, c) in [("selected", &t.selected), ("dimmed", &t.dimmed)] {
+                    if let Some(c) = c {
+                        self.condition(&format!("{p}/{k}"), c, ctx);
+                    }
+                }
+                if self.action(&format!("{p}/action"), &t.action, ctx) {
+                    NodeKind::Pressable(t)
+                } else {
+                    NodeKind::Unsupported {
+                        type_name: ty.clone(),
+                        reason: format!("unknown action `{}`", t.action.name()),
+                    }
+                }
+            }
+            "button" => {
+                let t: ButtonProps = self.props(p, &ty, &props)?;
+                if t.label.is_none() && t.icon.is_none() {
+                    self.error(p, "a button needs a `label` or an `icon`", None);
+                }
+                for (k, s) in [("label", &t.label), ("tooltip", &t.tooltip)] {
+                    if let Some(s) = s {
+                        self.template_string(&format!("{p}/{k}"), s, ctx);
+                    }
+                }
+                if let Some(d) = &t.disabled {
+                    self.condition(&format!("{p}/disabled"), d, ctx);
+                }
+                if self.action(&format!("{p}/action"), &t.action, ctx) {
+                    NodeKind::Button(t)
+                } else {
+                    NodeKind::Unsupported {
+                        type_name: ty.clone(),
+                        reason: format!("unknown action `{}`", t.action.name()),
+                    }
+                }
+            }
+            other => {
+                self.warning(
+                    &format!("{p}/type"),
+                    format!("unknown primitive `{other}`; it renders as unsupported"),
+                    Some(PRIMITIVES.join(", ")),
+                );
+                NodeKind::Unsupported {
+                    type_name: other.to_owned(),
+                    reason: "unknown primitive".into(),
+                }
+            }
+        };
+        Some(Node {
+            id: id?,
+            pointer: ptr.to_owned(),
+            visible,
+            kind,
+            children,
+        })
+    }
+}
+
+/// Property names of a props type, from its schema.
+pub fn prop_names<T: JsonSchema>() -> Vec<String> {
+    let schema = serde_json::to_value(schema_for!(T)).unwrap_or(Value::Null);
+    schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Validates a definition file's text.
+pub fn check(text: &str) -> Checked {
+    let mut c = Checker {
+        issues: Vec::new(),
+        uses: DataUses::NONE,
+    };
+    let root: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => {
+            c.error(
+                "",
+                format!(
+                    "invalid JSON at line {} column {}: {e}",
+                    e.line(),
+                    e.column()
+                ),
+                Some("a JSON object".into()),
+            );
+            return Checked {
+                definition: None,
+                issues: c.issues,
+            };
+        }
+    };
+    let Some(obj) = root.as_object() else {
+        c.error(
+            "",
+            "the definition must be a JSON object",
+            Some("{\"version\": 1, \"layout\": ..., \"templates\": [...]}".into()),
+        );
+        return Checked {
+            definition: None,
+            issues: c.issues,
+        };
+    };
+    for k in obj.keys() {
+        if !["$schema", "version", "layout", "templates"].contains(&k.as_str()) {
+            c.error(
+                &format!("/{}", escape(k)),
+                format!("unknown top-level key `{k}`"),
+                Some("$schema, version, layout, templates".into()),
+            );
+        }
+    }
+    match obj.get("version") {
+        Some(v) if v == 1 => {}
+        Some(_) => c.error("/version", "unsupported version", Some("1".into())),
+        None => c.error("", "missing `version`", Some("\"version\": 1".into())),
+    }
+    let layout = match obj.get("layout") {
+        Some(v) => c.node("/layout", v, Ctx::Layout, &mut HashSet::new()),
+        None => {
+            c.error("", "missing `layout`", Some("a root node".into()));
+            None
+        }
+    };
+    let mut templates = Vec::new();
+    match obj.get("templates") {
+        None => {}
+        Some(Value::Array(arr)) => {
+            for (i, t) in arr.iter().enumerate() {
+                let p = format!("/templates/{i}");
+                let Some(o) = t.as_object() else {
+                    c.error(
+                        &p,
+                        "a template must be an object",
+                        Some("{\"name\", \"match\", \"layout\"}".into()),
+                    );
+                    continue;
+                };
+                for k in o.keys() {
+                    if !["name", "match", "layout"].contains(&k.as_str()) {
+                        c.error(
+                            &format!("{p}/{}", escape(k)),
+                            format!("unknown template key `{k}`"),
+                            Some("name, match, layout".into()),
+                        );
+                    }
+                }
+                let name = o
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if name.is_empty() {
+                    c.error(
+                        &format!("{p}/name"),
+                        "template needs a non-empty `name`",
+                        None,
+                    );
+                }
+                let matcher = match o.get("match") {
+                    Some(m) => match serde_json::from_value::<TemplateMatch>(m.clone()) {
+                        Ok(m) => Some(m),
+                        Err(e) => {
+                            c.error(
+                                &format!("{p}/match"),
+                                format!("invalid match: {e}"),
+                                Some(format!("{{{}}}", prop_names::<TemplateMatch>().join(", "))),
+                            );
+                            None
+                        }
+                    },
+                    None => {
+                        c.error(&p, "template needs `match`", Some("{\"kind\": ...}".into()));
+                        None
+                    }
+                };
+                // `item` is a list item of the kind the template matches.
+                let kind = matcher.as_ref().map(|m| m.kind.as_str());
+                let shapes = kind.map(item_kinds).unwrap_or_default();
+                if let Some(kind) = kind
+                    && shapes.is_empty()
+                {
+                    c.warning(
+                        &format!("{p}/match/kind"),
+                        format!(
+                            "no list in `$` has items of kind `{kind}`; the template is never used"
+                        ),
+                        Some(format!("*, {}", known_kinds().join(", "))),
+                    );
+                }
+                let what = match kind {
+                    Some("*") => "a list item of any kind".to_owned(),
+                    k => format!("an item of kind `{}`", k.unwrap_or_default()),
+                };
+                let ctx = Ctx::Template(Item {
+                    shapes: &shapes,
+                    what: &what,
+                });
+                if let Some(w) = matcher.as_ref().and_then(|m| m.when.as_ref()) {
+                    c.condition(&format!("{p}/match/when"), w, ctx);
+                }
+                let layout = match o.get("layout") {
+                    Some(v) => c.node(&format!("{p}/layout"), v, ctx, &mut HashSet::new()),
+                    None => {
+                        c.error(&p, "template needs `layout`", Some("a node".into()));
+                        None
+                    }
+                };
+                if let (Some(matcher), Some(layout)) = (matcher, layout) {
+                    templates.push(Template {
+                        name,
+                        matcher,
+                        layout,
+                    });
+                }
+            }
+        }
+        Some(_) => c.error(
+            "/templates",
+            "templates must be an array",
+            Some("an array of templates".into()),
+        ),
+    }
+    if let Some(l) = &layout {
+        let mut inputs = Inputs::default();
+        collect_inputs(l, &mut inputs);
+        check_inputs(&mut c, l, &inputs);
+        for t in &templates {
+            check_inputs(&mut c, &t.layout, &inputs);
+        }
+    }
+    let has_errors = c.issues.iter().any(|i| i.severity == Severity::Error);
+    c.uses.untemplated(&templates);
+    let uses = c.uses;
+    Checked {
+        definition: match (has_errors, layout) {
+            (false, Some(layout)) => Some(Definition {
+                layout,
+                templates,
+                uses,
+            }),
+            _ => None,
+        },
+        issues: c.issues,
+    }
+}
+
+/// Ids of the main layout's input nodes (their values are `$.input.<id>`).
+#[derive(Default)]
+struct Inputs {
+    textareas: Vec<String>,
+    selects: Vec<String>,
+}
+
+impl Inputs {
+    fn all(&self) -> Vec<String> {
+        self.textareas
+            .iter()
+            .chain(&self.selects)
+            .cloned()
+            .collect()
+    }
+}
+
+fn collect_inputs(n: &Node, out: &mut Inputs) {
+    match n.kind {
+        NodeKind::Textarea(_) => out.textareas.push(n.id.clone()),
+        NodeKind::Select(_) => out.selects.push(n.id.clone()),
+        _ => {}
+    }
+    for c in &n.children {
+        collect_inputs(c, out);
+    }
+}
+
+/// `$.input.<id>` keys an interpolated string refers to.
+fn input_refs(template: &str) -> Vec<String> {
+    let Ok(pieces) = path::parse_template(template) else {
+        return Vec::new();
+    };
+    pieces
+        .into_iter()
+        .filter_map(|p| match p {
+            path::Piece::Path(p) if p.root == Root::Data && p.first_key() == Some("input") => {
+                match p.segments.get(1) {
+                    Some(path::Segment::Key(k)) => Some(k.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn check_action_inputs(c: &mut Checker, ptr: &str, a: &ActionSpec, inputs: &Inputs) {
+    if let Some(input) = a.input()
+        && !inputs.textareas.iter().any(|t| t == input)
+    {
+        c.error(
+            &format!("{ptr}/input"),
+            format!("no textarea with id `{input}`"),
+            Some(format!("one of: {}", inputs.textareas.join(", "))),
+        );
+    }
+    let Some(call) = a.call() else { return };
+    for (arg, value) in [
+        ("host", &call.host),
+        ("session", &call.session),
+        ("cwd", &call.cwd),
+        ("value", &call.value),
+    ] {
+        for key in value.as_deref().map(input_refs).unwrap_or_default() {
+            if !inputs.all().contains(&key) {
+                c.error(
+                    &format!("{ptr}/{arg}"),
+                    format!("no textarea or select with id `{key}`"),
+                    Some(format!("one of: {}", inputs.all().join(", "))),
+                );
+            }
+        }
+    }
+}
+
+fn check_inputs(c: &mut Checker, n: &Node, inputs: &Inputs) {
+    let ptr = &n.pointer;
+    match &n.kind {
+        NodeKind::Button(b) => check_action_inputs(c, &format!("{ptr}/action"), &b.action, inputs),
+        NodeKind::Pressable(b) => {
+            check_action_inputs(c, &format!("{ptr}/action"), &b.action, inputs)
+        }
+        NodeKind::Textarea(t) => {
+            if let Some(a) = &t.submit {
+                check_action_inputs(c, &format!("{ptr}/submit"), a, inputs);
+            }
+            if let Some(a) = &t.change {
+                check_action_inputs(c, &format!("{ptr}/change"), a, inputs);
+            }
+        }
+        NodeKind::Select(s) => {
+            if let Some(a) = &s.change {
+                check_action_inputs(c, &format!("{ptr}/change"), a, inputs);
+            }
+        }
+        _ => {}
+    }
+    for ch in &n.children {
+        check_inputs(c, ch, inputs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::DEFAULT_DEFINITION;
+
+    #[test]
+    fn default_definition_is_valid() {
+        let c = check(DEFAULT_DEFINITION);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+        assert!(c.ok());
+    }
+
+    /// The optional fields a definition reads; definitions that read them
+    /// are valid and get them.
+    #[test]
+    fn definitions_name_the_optional_fields_they_read() {
+        let uses = |text: &str| check(text).definition.expect("valid").uses;
+        // The default reads tool results only for their images.
+        assert_eq!(
+            uses(DEFAULT_DEFINITION),
+            DataUses {
+                result_images: true,
+                ..DataUses::NONE
+            }
+        );
+        let def = |tool: &str, menu: &str| {
+            format!(
+                r#"{{"version": 1, "layout": {{"id": "root", "type": "column", "children": [
+                    {{"id": "l", "type": "virtual_list", "items": "$.current.items"}},
+                    {{"id": "m", "type": "menu_button", "icon": "filter", "tooltip": "{menu}", "items": [{{"label": "x"}}]}}
+                ]}}, "templates": [
+                    {{"name": "t", "match": {{"kind": "tool"}}, "layout": {{"id": "t", "type": "text", "text": "{tool}"}}}},
+                    {{"name": "a", "match": {{"kind": "assistant"}}, "layout": {{"id": "a", "type": "text", "text": "{{{{ item.text }}}}"}}}},
+                    {{"name": "s", "match": {{"kind": "session"}}, "layout": {{"id": "s", "type": "text", "text": "{{{{ item.id }}}}"}}}}
+                ]}}"#
+            )
+        };
+        assert_eq!(uses(&def("{{ item.summary }}", "")), DataUses::NONE);
+        assert_eq!(
+            uses(&def("{{ item.result.content }}", "")),
+            DataUses {
+                result: true,
+                result_images: true,
+                ..DataUses::NONE
+            }
+        );
+        // Menu tooltips are interpolated too.
+        assert_eq!(
+            uses(&def("", "{{ $.sessions[0].raw.cmd }}")),
+            DataUses {
+                session_raw: true,
+                ..DataUses::NONE
+            }
+        );
+        // Items without a template are shown whole.
+        let untemplated = r#"{"version": 1, "layout": {"id": "l", "type": "virtual_list", "items": "$.current.items"}}"#;
+        assert_eq!(uses(untemplated), DataUses::ALL);
+    }
+
+    fn pointers(text: &str) -> Vec<(Severity, String)> {
+        check(text)
+            .issues
+            .into_iter()
+            .map(|i| (i.severity, i.pointer))
+            .collect()
+    }
+
+    #[test]
+    fn errors_have_pointers() {
+        let text = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "a", "type": "text", "text": "{{ $.nope }}"},
+            {"id": "a", "type": "text", "txt": "x"},
+            {"type": "icon", "symbol": "plus"},
+            {"id": "b", "type": "button", "label": "go", "action": {"name": "send_prompt", "input": "missing"}},
+            {"id": "c", "type": "text", "text": "{{ item.text }}"},
+            {"id": "d", "type": "text", "text": "{{ $.current"}
+        ]}}"#;
+        let c = check(text);
+        assert!(!c.ok());
+        let p = pointers(text);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        assert!(p.contains(&e("/layout/children/0/text")), "{p:?}");
+        assert!(p.contains(&e("/layout/children/1/id")), "{p:?}");
+        assert!(p.contains(&e("/layout/children/1/txt")), "{p:?}");
+        assert!(p.contains(&e("/layout/children/2")), "{p:?}");
+        assert!(p.contains(&e("/layout/children/3/action/input")), "{p:?}");
+        assert!(p.contains(&e("/layout/children/4/text")), "{p:?}");
+        assert!(p.contains(&e("/layout/children/5/text")), "{p:?}");
+        assert!(
+            c.issues.iter().all(|i| i.expected.is_some()),
+            "{:#?}",
+            c.issues
+        );
+    }
+
+    #[test]
+    fn resizable_needs_a_width_within_its_limits() {
+        let def = |nodes: &str| {
+            format!(
+                r#"{{"version": 1, "layout": {{"id": "root", "type": "row", "children": [{nodes}]}},
+                "templates": [{{"name": "t", "match": {{"kind": "user"}}, "layout":
+                    {{"id": "t", "type": "column", "width": 100, "resizable": {{"min": 50, "max": 200}}}}}}]}}"#
+            )
+        };
+        let ok = def(
+            r#"{"id": "a", "type": "column", "width": 260, "resizable": {"min": 200, "max": 480}},
+            {"id": "b", "type": "row", "width": 200, "resizable": {"min": 200, "max": 200}}"#,
+        );
+        let p = pointers(&ok);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        // Only the template's container is wrong.
+        assert_eq!(p, vec![e("/templates/0/layout/resizable")]);
+
+        let bad = def(
+            r#"{"id": "a", "type": "column", "resizable": {"min": 200, "max": 480}},
+            {"id": "b", "type": "column", "width": 100, "resizable": {"min": 200, "max": 480}},
+            {"id": "c", "type": "column", "width": 300, "resizable": {"min": 400, "max": 200}},
+            {"id": "d", "type": "scroll", "width": 300, "resizable": {"min": 200, "max": 400}},
+            {"id": "f", "type": "column", "width": 300, "resizable": {"min": 200}},
+            {"id": "g", "type": "column", "width": 300, "resizable": {"min": 0, "max": 400}}"#,
+        );
+        let c = check(&bad);
+        assert!(!c.ok());
+        let p = pointers(&bad);
+        for ptr in [
+            "/layout/children/0/resizable",
+            "/layout/children/1/width",
+            "/layout/children/2/resizable",
+            "/layout/children/3/resizable",
+            "/layout/children/4",
+            "/layout/children/5/resizable",
+        ] {
+            assert!(p.contains(&e(ptr)), "{ptr}: {p:?}");
+        }
+        assert!(
+            c.issues.iter().all(|i| i.expected.is_some()),
+            "{:#?}",
+            c.issues
+        );
+    }
+
+    #[test]
+    fn resizable_clamps_to_its_limits() {
+        let r = Resizable {
+            min: 200.,
+            max: 480.,
+        };
+        assert_eq!(r.clamp(100.), 200.);
+        assert_eq!(r.clamp(300.), 300.);
+        assert_eq!(r.clamp(900.), 480.);
+    }
+
+    #[test]
+    fn unknown_primitive_and_action_are_warnings() {
+        let text = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "x", "type": "hologram", "beam": 3},
+            {"id": "y", "type": "button", "label": "fly", "action": "teleport"}
+        ]}}"#;
+        let c = check(text);
+        assert!(c.ok(), "{:#?}", c.issues);
+        let def = c.definition.unwrap();
+        assert!(matches!(
+            def.layout.children[0].kind,
+            NodeKind::Unsupported { .. }
+        ));
+        assert!(matches!(
+            def.layout.children[1].kind,
+            NodeKind::Unsupported { .. }
+        ));
+        assert_eq!(c.issues.len(), 2);
+        assert_eq!(c.issues[0].pointer, "/layout/children/0/type");
+        assert_eq!(c.issues[1].pointer, "/layout/children/1/action");
+    }
+
+    #[test]
+    fn filter_controls_and_views() {
+        let ok = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "q", "type": "textarea", "value": "{{ $.filter.query }}",
+             "change": {"name": "set_filter", "field": "query", "value": "{{ $.input.q }}"}},
+            {"id": "h", "type": "select", "options": "$.filter.host_choices", "default": "{{ $.filter.host_choice }}",
+             "change": {"name": "set_filter", "field": "hosts", "value": "{{ $.input.h }}"}},
+            {"id": "k", "type": "pressable", "selected": "$.filter.kind_deck",
+             "action": {"name": "toggle_filter", "field": "kinds", "value": "deck"}},
+            {"id": "r", "type": "button", "label": "x", "action": {"name": "toggle_filter", "field": "running_only"}},
+            {"id": "z", "type": "button", "label": "x", "action": "reset_filter"},
+            {"id": "v", "type": "button", "label": "x", "action": {"name": "set_view", "value": "screen"}},
+            {"id": "l", "type": "virtual_list", "items": "$.log.lines"},
+            {"id": "s", "type": "text", "text": "{{ $.screen.text }}"}
+        ]}}"#;
+        let c = check(ok);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+
+        let bad = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "a", "type": "button", "label": "x", "action": {"name": "set_filter", "value": "x"}},
+            {"id": "b", "type": "button", "label": "x", "action": {"name": "set_filter", "field": "color", "value": "x"}},
+            {"id": "c", "type": "button", "label": "x", "action": {"name": "set_filter", "field": "query"}},
+            {"id": "d", "type": "button", "label": "x", "action": {"name": "toggle_filter", "field": "kinds"}},
+            {"id": "e", "type": "button", "label": "x", "action": {"name": "toggle_filter", "field": "query", "value": "x"}},
+            {"id": "f", "type": "button", "label": "x", "action": {"name": "set_view", "value": "movie"}},
+            {"id": "g", "type": "button", "label": "x", "action": "set_view"},
+            {"id": "h", "type": "button", "label": "x", "action": {"name": "reset_filter", "field": "query"}},
+            {"id": "i", "type": "textarea", "change": {"name": "set_filter", "field": "query", "value": "{{ $.input.nope }}"}},
+            {"id": "j", "type": "textarea", "value": "{{ $.filter"}
+        ]}}"#;
+        let c = check(bad);
+        assert!(!c.ok());
+        let p = pointers(bad);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        for ptr in [
+            "/layout/children/0/action",
+            "/layout/children/1/action/field",
+            "/layout/children/2/action",
+            "/layout/children/3/action",
+            "/layout/children/4/action/field",
+            "/layout/children/5/action/value",
+            "/layout/children/6/action",
+            "/layout/children/7/action/field",
+            "/layout/children/8/change/value",
+            "/layout/children/9/value",
+        ] {
+            assert!(p.contains(&e(ptr)), "{ptr}: {p:?}");
+        }
+        // An unknown action in `change` makes a placeholder.
+        let unknown = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "q", "type": "textarea", "change": "teleport"}
+        ]}}"#;
+        let c = check(unknown);
+        assert!(c.ok());
+        assert!(matches!(
+            c.definition.unwrap().layout.children[0].kind,
+            NodeKind::Unsupported { .. }
+        ));
+    }
+
+    #[test]
+    fn session_primitives_and_action_arguments() {
+        let ok = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "host", "type": "select", "options": "$.hosts", "default": "local"},
+            {"id": "cwd", "type": "textarea", "submit": {"name": "new_session", "host": "{{ $.input.host }}", "cwd": "{{ $.input.cwd }}"}},
+            {"id": "stop", "type": "button", "label": "Stop", "action": "stop_session"},
+            {"id": "list", "type": "virtual_list", "items": "$.sessions", "follow_tail": false}
+        ]}, "templates": [
+            {"name": "row", "match": {"kind": "session"}, "layout": {"id": "r", "type": "pressable",
+             "action": "open_session", "selected": "item.selected", "direction": "row",
+             "children": [{"id": "t", "type": "text", "text": "{{ item.id }}"}]}}
+        ]}"#;
+        let c = check(ok);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+        let def = c.definition.unwrap();
+        assert!(matches!(def.layout.children[0].kind, NodeKind::Select(_)));
+        assert!(matches!(
+            def.templates[0].layout.kind,
+            NodeKind::Pressable(_)
+        ));
+        assert_eq!(def.templates[0].layout.children.len(), 1);
+
+        let bad = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "a", "type": "button", "label": "x", "action": "new_session"},
+            {"id": "b", "type": "button", "label": "x", "action": {"name": "new_session", "host": "{{ $.input.nope }}"}},
+            {"id": "c", "type": "button", "label": "x", "action": {"name": "abort", "cwd": "/"}},
+            {"id": "d", "type": "button", "label": "x", "action": {"name": "open_session", "host": "local"}},
+            {"id": "e", "type": "select", "options": "hosts"},
+            {"id": "f", "type": "pressable", "action": "open_session", "selected": "$.nope"},
+            {"id": "g", "type": "button", "label": "x", "action": {"name": "send_prompt", "input": "e"}}
+        ]}, "templates": [
+            {"name": "t", "match": {"kind": "*"}, "layout": {"id": "s", "type": "select", "options": "item.x"}}
+        ]}"#;
+        let c = check(bad);
+        assert!(!c.ok());
+        let p = pointers(bad);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        for want in [
+            "/layout/children/0/action",
+            "/layout/children/1/action/host",
+            "/layout/children/2/action/cwd",
+            "/layout/children/3/action/host",
+            "/layout/children/4/options",
+            "/layout/children/5/selected",
+            "/layout/children/6/action/input",
+            "/templates/0/layout",
+        ] {
+            assert!(p.contains(&e(want)), "{want} missing in {p:?}");
+        }
+        assert!(
+            c.issues
+                .iter()
+                .all(|i| i.expected.is_some() || i.message.contains("inside a template")),
+            "{:#?}",
+            c.issues
+        );
+    }
+
+    #[test]
+    fn collapsible_markdown_breaks_and_disabled_textarea() {
+        let ok = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "in", "type": "textarea", "disabled": "!$.session.connected"}
+        ]}, "templates": [
+            {"name": "t", "match": {"kind": "tool"}, "layout": {"id": "c", "type": "collapsible",
+             "open": "item.running", "surface": "card", "children": [
+                {"id": "h", "type": "text", "text": "{{ item.tool_name }}"},
+                {"id": "b", "type": "markdown", "text": "{{ item.result_text }}", "breaks": true}
+             ]}}
+        ]}"#;
+        let c = check(ok);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+        let def = c.definition.unwrap();
+        assert!(matches!(
+            def.templates[0].layout.kind,
+            NodeKind::Collapsible(CollapsibleProps {
+                surface: Some(Surface::Card),
+                ..
+            })
+        ));
+        assert_eq!(def.templates[0].layout.children.len(), 2);
+        assert!(matches!(
+            &def.templates[0].layout.children[1].kind,
+            NodeKind::Markdown(MarkdownProps { breaks: true, .. })
+        ));
+
+        let bad = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "in", "type": "textarea", "disabled": "$.nope"},
+            {"id": "c1", "type": "collapsible"},
+            {"id": "c2", "type": "collapsible", "open": "item.x", "children": [{"id": "h", "type": "text", "text": "h"}]}
+        ]}}"#;
+        let p = pointers(bad);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        for want in [
+            "/layout/children/0/disabled",
+            "/layout/children/1",
+            "/layout/children/2/open",
+        ] {
+            assert!(p.contains(&e(want)), "{want} missing in {p:?}");
+        }
+    }
+
+    #[test]
+    fn design_system_primitives() {
+        let ok = r#"{"version": 1, "layout": {"id": "root", "type": "row", "children": [
+            {"id": "bar", "type": "row", "surface": "bar", "separator": ["top"], "drag": true, "children": [
+                {"id": "i", "type": "icon", "symbol": "globe", "style": "tertiary"},
+                {"id": "t", "type": "text", "text": "x", "style": "headline", "truncate": true},
+                {"id": "plus", "type": "button", "icon": "plus", "variant": "borderless", "hover_only": true,
+                 "action": {"name": "begin_new_session", "host": "local"}},
+                {"id": "m", "type": "menu_button", "icon": "filter", "upward": true, "active": "!$.filter.is_default", "items": [
+                    {"header": "Hosts"},
+                    {"label": "{{ item.label }}", "for_each": "$.filter.host_items", "checked": "item.checked",
+                     "action": {"name": "toggle_filter", "field": "hosts", "value": "{{ item.host }}"}},
+                    {"separator": true},
+                    {"label": "Running Only", "checked": "$.filter.running_only", "action": {"name": "toggle_filter", "field": "running_only"}}
+                ]}
+            ]},
+            {"id": "sheet", "type": "sheet", "visible": "$.deck.new_session", "dismiss": "cancel_new_session", "children": [
+                {"id": "cwd", "type": "textarea", "submit": {"name": "new_session", "host": "{{ $.deck.new_session.host }}", "cwd": "{{ $.input.cwd }}"}}
+            ]}
+        ]}}"#;
+        let c = check(ok);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+
+        let bad = r#"{"version": 1, "layout": {"id": "root", "type": "row", "children": [
+            {"id": "a", "type": "text", "text": "x", "color": "red"},
+            {"id": "b", "type": "button", "action": "abort"},
+            {"id": "c", "type": "menu_button", "icon": "filter", "items": [{"label": "x", "separator": true}]},
+            {"id": "d", "type": "icon", "symbol": "rocket"}
+        ]}}"#;
+        let p = pointers(bad);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        for want in [
+            "/layout/children/0/color",
+            "/layout/children/1",
+            "/layout/children/2/items/0",
+            "/layout/children/3",
+        ] {
+            assert!(p.contains(&e(want)), "{want} missing in {p:?}");
+        }
+    }
+
+    /// Paths that do not resolve in the data model are warnings with the
+    /// nearest key; `item.` resolves through the template's kind, or a
+    /// menu entry's `for_each` list.
+    #[test]
+    fn unknown_paths_are_warnings_with_the_nearest_key() {
+        let text = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "a", "type": "button", "label": "Stop", "disabled": "!$.session.can_stopp", "action": "stop_session"},
+            {"id": "b", "type": "text", "text": "{{ $.current.items[0].tool_name }} {{ $.deck.notice.txt }}"},
+            {"id": "c", "type": "menu_button", "icon": "filter", "tooltip": "{{ $.filter.host_choise }}", "items": [
+                {"label": "{{ item.lable }}", "for_each": "$.filter.host_items", "checked": "item.checked",
+                 "action": {"name": "toggle_filter", "field": "hosts", "value": "{{ item.host }}"}}
+            ]},
+            {"id": "d", "type": "button", "label": "x", "action": {"name": "send_rpc", "rpc": {"type": "x", "id": "{{ $.session.idd }}"}}},
+            {"id": "e", "type": "text", "text": "{{ $.session.id.x }} {{ $.hosts.first }}"},
+            {"id": "l", "type": "virtual_list", "items": "$.current.itemz"}
+        ]}, "templates": [
+            {"name": "tool", "match": {"kind": "tool", "when": "item.runing"}, "layout": {"id": "t", "type": "text", "text": "{{ item.tool_nam }} {{ item.result.content }}"}},
+            {"name": "user", "match": {"kind": "user"}, "layout": {"id": "u", "type": "text", "text": "{{ item.tool_name }}"}},
+            {"name": "host", "match": {"kind": "host"}, "layout": {"id": "h", "type": "text", "text": "{{ item.label }} {{ item.count }}"}},
+            {"name": "any", "match": {"kind": "*"}, "layout": {"id": "z", "type": "text", "text": "{{ item.thinking }} {{ item.nope }}"}},
+            {"name": "odd", "match": {"kind": "hologram"}, "layout": {"id": "o", "type": "text", "text": "{{ item.anything }}"}}
+        ]}"#;
+        let c = check(text);
+        assert!(c.ok(), "warnings only: {:#?}", c.issues);
+        let found: Vec<(&str, &str)> = c
+            .issues
+            .iter()
+            .map(|i| {
+                assert_eq!(i.severity, Severity::Warning, "{i:?}");
+                assert!(i.expected.is_some(), "{i:?}");
+                (i.pointer.as_str(), i.message.as_str())
+            })
+            .collect();
+        let has = |ptr: &str, text: &str| {
+            assert!(
+                found.iter().any(|(p, m)| *p == ptr && m.contains(text)),
+                "{ptr}: {text} not in {found:#?}"
+            );
+        };
+        has("/layout/children/0/disabled", "did you mean `can_stop`?");
+        has("/layout/children/1/text", "did you mean `text`?");
+        has("/layout/children/2/tooltip", "did you mean `host_choice`?");
+        has("/layout/children/2/items/0/label", "did you mean `label`?");
+        has("/layout/children/3/action/rpc/id", "did you mean `id`?");
+        has(
+            "/layout/children/4/text",
+            "`$.session.id` is a single value",
+        );
+        has("/layout/children/4/text", "`$.hosts` needs an index");
+        has("/layout/children/5/items", "did you mean `items`?");
+        has("/templates/0/match/when", "did you mean `running`?");
+        has("/templates/0/layout/text", "did you mean `tool_name`?");
+        has("/templates/1/layout/text", "an item of kind `user`");
+        has("/templates/3/layout/text", "`item.nope`");
+        has(
+            "/templates/4/match/kind",
+            "no list in `$` has items of kind `hologram`",
+        );
+        assert_eq!(found.len(), 13, "{found:#?}");
+    }
+
+    #[test]
+    fn placeholders_are_not_interpolated() {
+        let c = check(
+            r#"{"version": 1, "layout": {"id": "r", "type": "column", "children": [
+            {"id": "t", "type": "textarea", "placeholder": "{{ $.session.id }}"}
+        ]}}"#,
+        );
+        assert!(!c.ok());
+        assert_eq!(c.issues[0].pointer, "/layout/children/0/placeholder");
+    }
+
+    #[test]
+    fn invalid_json_is_reported() {
+        let c = check("{ not json");
+        assert!(!c.ok());
+        assert_eq!(c.issues[0].pointer, "");
+    }
+}
