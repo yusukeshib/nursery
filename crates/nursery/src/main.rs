@@ -26,7 +26,7 @@ use nursery_core::ui;
 
 use deck::DeckView;
 use definition::DefinitionStore;
-use nursery_core::engine::{self, Connection, Engine};
+use nursery_core::engine::{self, Connection, Engine, StateFile};
 
 actions!(nursery, [Quit]);
 
@@ -261,7 +261,7 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                 move |window, cx| {
                     cx.new(|cx| {
                         let state = definition::config_dir().join("state.json");
-                        let engine = Engine::spawn(transport, Some(state));
+                        let engine = Engine::spawn(transport, Some(StateFile::read_write(state)));
                         let mut v = DeckView::new(first, Some(engine), window, cx);
                         if !first_errors.is_empty() {
                             v.set_ui_errors(first_errors, cx);
@@ -367,7 +367,12 @@ fn live_data(session: Option<&str>, wait: Duration) -> Result<serde_json::Value>
         .transpose()?;
     let cli = CliTransport::new();
     let state = definition::config_dir().join("state.json");
-    let engine = Engine::spawn(SharedTransport::new(cli.clone()), Some(state));
+    // Read-only: rendering must not change the app's saved state (e.g. the
+    // last session when `--session` is given).
+    let engine = Engine::spawn(
+        SharedTransport::new(cli.clone()),
+        Some(StateFile::read_only(state)),
+    );
     let result = (|| {
         let block = |m: Method| futures::executor::block_on(engine.call(m));
         if let Some(s) = &session {

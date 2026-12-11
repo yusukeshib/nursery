@@ -348,10 +348,10 @@ pub struct Engine {
     notice: Option<(&'static str, String)>,
     refresh: Option<mpsc::UnboundedSender<()>>,
     pollers: Vec<Task<()>>,
-    /// Session list filter, persisted to `state_path`.
+    /// Session list filter, persisted to `state_file`.
     filter: Filter,
     /// `~/.config/nursery/state.json`; `None`: not persisted.
-    state_path: Option<PathBuf>,
+    state_file: Option<StateFile>,
     /// Hosts whose sidebar section is closed (persisted).
     collapsed_hosts: Vec<String>,
     /// A Stop of a read-only session waiting for its confirming call.
@@ -390,14 +390,41 @@ pub struct Engine {
     subscribers: Vec<mpsc::UnboundedSender<Event>>,
 }
 
+/// Where the engine persists its state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateFile {
+    pub path: PathBuf,
+    /// Load only: a headless render must not change the app's saved state.
+    pub read_only: bool,
+}
+
+impl StateFile {
+    /// Loaded at start and saved on every change (the app).
+    pub fn read_write(path: PathBuf) -> Self {
+        Self {
+            path,
+            read_only: false,
+        }
+    }
+
+    /// Loaded at start, never written (`ui render --live`).
+    pub fn read_only(path: PathBuf) -> Self {
+        Self {
+            path,
+            read_only: true,
+        }
+    }
+}
+
 impl Engine {
-    /// Starts an engine on its own thread. With `state_path`, the filter
-    /// is loaded from and saved to it.
-    pub fn spawn(transport: SharedTransport, state_path: Option<PathBuf>) -> EngineHandle {
+    /// Starts an engine on its own thread. With `state`, the persisted
+    /// state (filter, collapsed hosts, last session) is loaded from it, and
+    /// saved to it unless it is read-only.
+    pub fn spawn(transport: SharedTransport, state: Option<StateFile>) -> EngineHandle {
         let (tx, rx) = mpsc::unbounded();
         std::thread::Builder::new()
             .name("nursery-engine".into())
-            .spawn(move || run_thread(transport, state_path, rx))
+            .spawn(move || run_thread(transport, state, rx))
             .expect("spawning the engine thread");
         EngineHandle {
             tx,
@@ -405,10 +432,10 @@ impl Engine {
         }
     }
 
-    fn new(transport: Option<SharedTransport>, state_path: Option<PathBuf>) -> Rc<RefCell<Self>> {
-        let (state, state_error) = match &state_path {
+    fn new(transport: Option<SharedTransport>, state_file: Option<StateFile>) -> Rc<RefCell<Self>> {
+        let (state, state_error) = match &state_file {
             None => (DeckState::default(), None),
-            Some(p) => match std::fs::read_to_string(p) {
+            Some(StateFile { path: p, .. }) => match std::fs::read_to_string(p) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (DeckState::default(), None),
                 Err(e) => (
                     DeckState::default(),
@@ -445,7 +472,7 @@ impl Engine {
                 refresh: None,
                 pollers: Vec::new(),
                 filter: state.filter,
-                state_path,
+                state_file,
                 collapsed_hosts: state.collapsed_hosts,
                 pending_stop: None,
                 pending_open: None,
@@ -1137,7 +1164,11 @@ impl Engine {
     }
 
     fn save_state(&mut self) {
-        let Some(path) = &self.state_path else {
+        let Some(StateFile {
+            path,
+            read_only: false,
+        }) = &self.state_file
+        else {
             return;
         };
         let state = DeckState {
@@ -1404,10 +1435,10 @@ impl Engine {
 /// The engine thread: serves requests until every handle is dropped.
 fn run_thread(
     transport: SharedTransport,
-    state_path: Option<PathBuf>,
+    state_file: Option<StateFile>,
     mut rx: mpsc::UnboundedReceiver<Msg>,
 ) {
-    let engine = Engine::new(Some(transport), state_path);
+    let engine = Engine::new(Some(transport), state_file);
     let ex = engine.borrow().ex.clone();
     engine.borrow_mut().start();
     let serve = {

@@ -10,7 +10,7 @@ use anyhow::Result;
 use futures::io::{AsyncRead, AsyncWrite};
 use serde_json::{Value, json};
 
-use super::{Action, Engine, EngineHandle, Event, Method, patch};
+use super::{Action, Engine, EngineHandle, Event, Method, StateFile, patch};
 use crate::protocol::Line;
 use crate::reducer::NoticeLevel;
 use crate::screen::{Screen, parse_screenshot};
@@ -224,7 +224,10 @@ impl Deck {
         Self::with_state(fake, None)
     }
     fn with_state(fake: &Fake, state: Option<std::path::PathBuf>) -> Self {
-        let h = Engine::spawn(SharedTransport::new(fake.clone()), state);
+        let h = Engine::spawn(
+            SharedTransport::new(fake.clone()),
+            state.map(StateFile::read_write),
+        );
         let d = Self {
             fake: fake.clone(),
             h,
@@ -1114,6 +1117,31 @@ fn last_session_is_saved_and_restored() {
     assert_eq!(d["session"]["open"], true);
     assert_eq!(d["session"]["id"], "s1");
     drop(deck);
+
+    // A read-only state file (`ui render --live`) is loaded, never written.
+    let before = std::fs::read_to_string(&path).unwrap();
+    let h = Engine::spawn(
+        SharedTransport::new(fake.clone()),
+        Some(StateFile::read_only(path.clone())),
+    );
+    futures::executor::block_on(h.call(Method::Action(Action::OpenSession {
+        host: "local".into(),
+        id: "s2".into(),
+    })))
+    .unwrap();
+    // Wait until it has opened (after the first list), when the app would
+    // save it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let d = futures::executor::block_on(h.call(Method::State)).unwrap();
+        if d["session"]["id"] == "s2" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "s2 did not open");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drop(h);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
     // A session that is gone is not opened.
     std::fs::write(
