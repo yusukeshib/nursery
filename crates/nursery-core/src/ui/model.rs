@@ -461,6 +461,11 @@ pub enum TextareaVariant {
     Search,
 }
 
+/// A text field. Its text is `$.input.<id>`. Inside a template, each list
+/// item has its own field (its `value` sees the `item`), and `$.input.<id>`
+/// in the item's actions (its buttons', its `submit`) is that item's text;
+/// such a textarea takes no `autofocus`, `keys`, `change` or `shortcut`,
+/// and none goes inside a `for_each`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TextareaProps {
@@ -604,6 +609,22 @@ pub struct MenuButtonProps {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
     pub items: Vec<MenuEntry>,
+}
+
+/// Repeats its children once per element of a list, in place: they become
+/// children of the `for_each`'s parent container (e.g. a `row` with a
+/// `for_each` of buttons and a Cancel button after it). Inside, `item` is
+/// the element (as in a menu entry's `for_each`), so elements carry what
+/// their actions need (e.g. `item.choices` of a select dialog: its
+/// options, each with the dialog's `request_id`). Element ids get the
+/// element's index, so they stay unique. No textareas, selects or lists
+/// inside.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ForEachProps {
+    /// Path to an array (e.g. `item.choices`); nothing is shown for an
+    /// empty or missing one.
+    pub items: String,
 }
 
 /// A modal sheet over the window (shown while `visible` holds).

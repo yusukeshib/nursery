@@ -124,7 +124,8 @@ enum NodeSchema {
         #[serde(flatten)]
         props: VirtualListProps,
     },
-    /// Multi-line text input. Its text is `$.input.<id>`.
+    /// Multi-line text input. Its text is `$.input.<id>` (inside a
+    /// template: one per item, read by that item's actions).
     Textarea {
         #[serde(flatten)]
         common: Common,
@@ -176,6 +177,15 @@ enum NodeSchema {
         common: Common,
         #[serde(flatten)]
         props: CollapsibleProps,
+        children: Vec<NodeSchema>,
+    },
+    /// Its children once per element of `items`, in place in its parent;
+    /// inside, `item` is the element.
+    ForEach {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: ForEachProps,
         children: Vec<NodeSchema>,
     },
 }

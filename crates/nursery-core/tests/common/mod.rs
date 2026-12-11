@@ -27,7 +27,7 @@ const SESSIONS: [&[u8]; 2] = [
 ];
 /// Records of the item kinds the recorded sessions lack: a dialog, a title
 /// (a notice), unknown records (raw) and a line that is not JSON (text).
-const EXTRA: &str = r#"{"type":"extension_ui_request","id":"d1","method":"select","title":"Pick","options":["a","b"],"timeout":1000}
+const EXTRA: &str = r#"{"type":"extension_ui_request","id":"d1","method":"select","title":"Pick","options":["a","b"],"timeout":600000}
 {"type":"extension_ui_request","id":"d2","method":"setTitle","title":"Recorded"}
 {"type":"mystery_record","n":1}
 {"type":"mystery_record","n":2}

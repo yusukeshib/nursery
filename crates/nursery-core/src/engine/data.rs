@@ -20,7 +20,7 @@ use crate::pi::sync::{ConnState, exit_text};
 use crate::screen::Screen;
 use crate::sessions::{self, SessionKind};
 use crate::tail::LogData;
-use crate::transport::{SessionInfo, SessionState};
+use crate::transport::{SessionInfo, SessionRef, SessionState};
 use crate::ui::DataUses;
 use crate::ui::data::const_str;
 
@@ -92,6 +92,9 @@ pub struct SessionData {
     exited: bool,
     /// Connected and pi is streaming (Abort makes sense).
     can_abort: bool,
+    /// Connected and an extension dialog waits for the user's answer
+    /// (its session row's `needs_attention`).
+    needs_attention: bool,
     /// deck, pi_rpc or process (empty when none is open).
     kind: &'static str,
     /// A deck session (the kind nursery controls) that has not ended:
@@ -161,6 +164,7 @@ impl SessionData {
             reconnecting: false,
             exited: false,
             can_abort: false,
+            needs_attention: false,
             kind: "",
             writable: false,
             read_only: false,
@@ -244,6 +248,7 @@ impl Connection {
             reconnecting: status == Status::Reconnecting,
             exited,
             can_abort: connected && streaming,
+            needs_attention: false,
             kind: self.kind.as_str(),
             writable,
             read_only: self.kind.is_read_only(),
@@ -518,7 +523,27 @@ impl Engine {
             .tags
             .get(&open.session.host, &open.session.id)
             .map(|c| c.as_str());
+        session.needs_attention = self.attention().is_some();
         session
+    }
+
+    /// The sessions whose rows `needs_attention`: the open one (see
+    /// [`Self::attention`]) and those left while a dialog waited
+    /// ([`Engine::waiting`](super::Engine)), sorted.
+    pub(super) fn attention_rows(&self) -> Vec<SessionRef> {
+        let mut out: Vec<SessionRef> = self.waiting.keys().cloned().collect();
+        out.extend(self.attention().cloned());
+        out.sort_by(|a, b| (&a.host, &a.id).cmp(&(&b.host, &b.id)));
+        out.dedup();
+        out
+    }
+
+    /// The open session while it is connected and an extension dialog in
+    /// it waits for the user's answer (`$.session.needs_attention`).
+    pub(super) fn attention(&self) -> Option<&SessionRef> {
+        let open = self.open.as_ref()?;
+        (open.conn.control && open.conn.is_live() && open.transcript.has_pending_dialog())
+            .then_some(&open.session)
     }
 
     /// `$.current` with no `items` (see [`Self::row_ids`]).
@@ -588,8 +613,11 @@ impl Engine {
             shown,
             &hosts,
             &self.list.collapsed_hosts,
-            self.current_ref().as_ref(),
-            stop_pending,
+            sessions::RowMarks {
+                selected: self.current_ref().as_ref(),
+                stop_pending,
+                attention: &self.attention_rows(),
+            },
             &self.list.tags,
             self.uses.session_raw,
         );

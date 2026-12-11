@@ -30,6 +30,7 @@ const CONTAINERS: &[&str] = &[
     "toast",
     "pressable",
     "collapsible",
+    "for_each",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -101,16 +102,23 @@ enum Ctx<'a> {
 }
 
 /// What `item` is in a template: one of `shapes` (unchecked when empty),
-/// `what` names it in messages.
+/// `what` names it in messages. `each`: an element of a `for_each` (or a
+/// menu entry's), not a list item.
 #[derive(Clone, Copy)]
 struct Item<'a> {
     shapes: &'a [&'a Shape],
     what: &'a str,
+    each: bool,
 }
 
 impl Ctx<'_> {
     fn in_template(self) -> bool {
         matches!(self, Ctx::Template(_))
+    }
+
+    /// Inside a `for_each`.
+    fn in_each(self) -> bool {
+        matches!(self, Ctx::Template(Item { each: true, .. }))
     }
 }
 
@@ -200,6 +208,7 @@ impl Checker {
                 Ctx::Template(Item {
                     shapes: entries,
                     what: &what,
+                    each: true,
                 })
             } else {
                 ctx
@@ -788,6 +797,21 @@ impl Checker {
         for k in ["id", "type", "visible", "children"] {
             props.remove(k);
         }
+        // Inside a `for_each`, `item` is an element of its list.
+        let each_list = (ty == "for_each")
+            .then(|| obj.get("items").and_then(Value::as_str))
+            .flatten();
+        let each_entry = each_list.and_then(|l| list_entry(l, ctx));
+        let each_what = format!("an element of `{}`", each_list.unwrap_or(""));
+        let child_ctx = if ty == "for_each" {
+            Ctx::Template(Item {
+                shapes: each_entry.as_slice(),
+                what: &each_what,
+                each: true,
+            })
+        } else {
+            ctx
+        };
         let mut children = Vec::new();
         if let Some(c) = obj.get("children") {
             if !CONTAINERS.contains(&ty.as_str()) && PRIMITIVES.contains(&ty.as_str()) {
@@ -798,7 +822,8 @@ impl Checker {
                 );
             } else if let Some(arr) = c.as_array() {
                 for (i, child) in arr.iter().enumerate() {
-                    if let Some(n) = self.node(&format!("{ptr}/children/{i}"), child, ctx, ids) {
+                    let at = format!("{ptr}/children/{i}");
+                    if let Some(n) = self.node(&at, child, child_ctx, ids) {
                         children.push(n);
                     }
                 }
@@ -930,7 +955,7 @@ impl Checker {
             }
             "virtual_list" => {
                 let t: VirtualListProps = self.props(p, &ty, &props)?;
-                if ctx.in_template() {
+                if ctx.in_template() || ctx.in_each() {
                     self.error(p, "virtual_list cannot be used inside a template", None);
                 }
                 self.path(&format!("{p}/items"), &t.items, ctx, false);
@@ -984,6 +1009,31 @@ impl Checker {
             }
             "textarea" => {
                 let mut t: TextareaProps = self.props(p, &ty, &props)?;
+                if ctx.in_each() {
+                    self.error(
+                        p,
+                        "textarea cannot be used inside a `for_each` (one field per element)",
+                        Some("a textarea in `layout` or in a template".into()),
+                    );
+                } else if ctx.in_template() {
+                    // One field per list item: what acts on one field of
+                    // the window does not apply.
+                    let window_only = [
+                        ("autofocus", t.autofocus),
+                        ("keys", !t.keys.is_empty()),
+                        ("change", t.change.is_some()),
+                    ];
+                    for (k, _) in window_only.into_iter().filter(|(_, set)| *set) {
+                        self.error(
+                            &format!("{p}/{k}"),
+                            format!("a textarea inside a template takes no `{k}`"),
+                            Some(
+                                "placeholder, variant, submit, max_rows, grow, disabled, value"
+                                    .into(),
+                            ),
+                        );
+                    }
+                }
                 self.textarea_keys(p, &mut t.keys, ctx);
                 if let Some(ph) = &t.placeholder {
                     self.static_text(&format!("{p}/placeholder"), ph);
@@ -1010,6 +1060,21 @@ impl Checker {
                     },
                     None => NodeKind::Textarea(t),
                 }
+            }
+            "for_each" => {
+                let t: ForEachProps = self.props(p, &ty, &props)?;
+                self.path(&format!("{p}/items"), &t.items, ctx, false);
+                if !obj
+                    .get("children")
+                    .is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty()))
+                {
+                    self.error(
+                        p,
+                        "for_each needs children: the nodes shown per element",
+                        Some("\"children\": [<node>...]".into()),
+                    );
+                }
+                NodeKind::ForEach(t)
             }
             "select" => {
                 let t: SelectProps = self.props(p, &ty, &props)?;
@@ -1256,6 +1321,7 @@ pub fn check(text: &str) -> Checked {
                 let ctx = Ctx::Template(Item {
                     shapes: &shapes,
                     what: &what,
+                    each: false,
                 });
                 if let Some(w) = matcher.as_ref().and_then(|m| m.when.as_ref()) {
                     c.condition(&format!("{p}/match/when"), w, ctx);
@@ -1287,6 +1353,14 @@ pub fn check(text: &str) -> Checked {
         collect_inputs(l, &mut inputs);
         check_inputs(&mut c, l, &inputs);
         for t in &templates {
+            // In a template, `$.input.<id>` may also name the item's own
+            // textarea.
+            let mut own = Vec::new();
+            textareas_in(&t.layout, &mut own);
+            let inputs = Inputs {
+                item_textareas: own,
+                ..inputs.clone()
+            };
             check_inputs(&mut c, &t.layout, &inputs);
         }
         for (i, s) in shortcuts.iter().enumerate() {
@@ -1364,11 +1438,13 @@ fn textareas_in(n: &Node, out: &mut Vec<String>) {
     }
 }
 
-/// Ids of the main layout's input nodes (their values are `$.input.<id>`).
-#[derive(Default)]
+/// Ids of the main layout's input nodes (their values are `$.input.<id>`),
+/// and in a template its own textareas (one per item).
+#[derive(Default, Clone)]
 struct Inputs {
     textareas: Vec<String>,
     selects: Vec<String>,
+    item_textareas: Vec<String>,
 }
 
 impl Inputs {
@@ -1376,6 +1452,7 @@ impl Inputs {
         self.textareas
             .iter()
             .chain(&self.selects)
+            .chain(&self.item_textareas)
             .cloned()
             .collect()
     }
@@ -1554,6 +1631,124 @@ mod tests {
         // Items without a template are shown whole.
         let untemplated = r#"{"version": 1, "layout": {"id": "l", "type": "virtual_list", "items": "$.current.items"}}"#;
         assert_eq!(uses(untemplated), DataUses::ALL);
+    }
+
+    /// A dialog template answers with a `for_each` of buttons over
+    /// `item.choices` (whose `item` is a choice) and a textarea of its own
+    /// (one per item, named by `$.input.<id>` in the item's actions).
+    #[test]
+    fn dialog_templates_repeat_and_take_text() {
+        let def = |template: &str| {
+            format!(
+                r#"{{"version": 1, "layout": {{"id": "root", "type": "column", "children": [
+                    {{"id": "l", "type": "virtual_list", "items": "$.current.items"}},
+                    {{"id": "composer", "type": "textarea"}}
+                ]}}, "templates": [
+                    {{"name": "d", "match": {{"kind": "extension_ui"}}, "layout": {template}}}
+                ]}}"#
+            )
+        };
+        let ok = def(r#"{"id": "d", "type": "column", "children": [
+                {"id": "each", "type": "for_each", "items": "item.choices", "children": [
+                    {"id": "b", "type": "button", "label": "{{ item.value }}",
+                     "action": {"name": "answer_dialog", "value": "{{ item.value }}"}}]},
+                {"id": "t", "type": "textarea", "value": "{{ item.prefill }}",
+                 "submit": {"name": "answer_dialog", "value": "{{ $.input.t }}"}},
+                {"id": "y", "type": "button", "label": "Yes",
+                 "action": {"name": "answer_dialog", "confirmed": true}},
+                {"id": "c", "type": "button", "label": "Cancel",
+                 "action": {"name": "answer_dialog", "cancelled": true, "request_id": "{{ item.request_id }}"}}
+            ]}"#);
+        let c = check(&ok);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+        let t = &c.definition.unwrap().templates[0];
+        assert!(
+            matches!(&t.layout.children[0].kind, NodeKind::ForEach(f) if f.items == "item.choices")
+        );
+
+        let issues = |template: &str| -> Vec<(Severity, String, String)> {
+            check(&def(template))
+                .issues
+                .into_iter()
+                .map(|i| (i.severity, i.pointer, i.message))
+                .collect()
+        };
+        let at = |template: &str, pointer: &str| {
+            let found = issues(template);
+            assert!(
+                found.iter().any(|(_, p, _)| p == pointer),
+                "{pointer} in {found:#?}"
+            );
+            found
+        };
+        // Inside `for_each`, `item` is an element: a typo is found against
+        // the element's keys.
+        let found = at(
+            r#"{"id": "each", "type": "for_each", "items": "item.choices", "children": [
+                {"id": "b", "type": "text", "text": "{{ item.vale }}"}]}"#,
+            "/templates/0/layout/children/0/text",
+        );
+        assert!(found[0].2.contains("did you mean `value`"), "{found:?}");
+        assert_eq!(found[0].0, Severity::Warning);
+        // A list that is not one, and no children.
+        at(
+            r#"{"id": "each", "type": "for_each", "items": "item.choises", "children": [
+                {"id": "b", "type": "text", "text": "x"}]}"#,
+            "/templates/0/layout/items",
+        );
+        at(
+            r#"{"id": "each", "type": "for_each", "items": "item.choices"}"#,
+            "/templates/0/layout",
+        );
+        // No textarea inside a for_each, and none of the window's own
+        // textarea props in a template.
+        at(
+            r#"{"id": "each", "type": "for_each", "items": "item.choices", "children": [
+                {"id": "t", "type": "textarea"}]}"#,
+            "/templates/0/layout/children/0",
+        );
+        for (prop, value) in [
+            ("autofocus", "true"),
+            ("change", r#""send_prompt""#),
+            ("keys", r#"[{"key": "escape", "action": "abort"}]"#),
+        ] {
+            let found = at(
+                &format!(r#"{{"id": "t", "type": "textarea", "{prop}": {value}}}"#),
+                &format!("/templates/0/layout/{prop}"),
+            );
+            assert!(found.iter().all(|i| i.0 == Severity::Error), "{found:?}");
+        }
+        // `$.input.<id>` names a textarea of the layout or of the template.
+        at(
+            r#"{"id": "b", "type": "button", "label": "x",
+                "action": {"name": "answer_dialog", "value": "{{ $.input.nope }}"}}"#,
+            "/templates/0/layout/action/value",
+        );
+        assert!(
+            issues(
+                r#"{"id": "b", "type": "button", "label": "x",
+                "action": {"name": "answer_dialog", "value": "{{ $.input.composer }}"}}"#
+            )
+            .is_empty()
+        );
+        // Exactly one answer.
+        for action in [
+            r#"{"name": "answer_dialog"}"#,
+            r#"{"name": "answer_dialog", "value": "x", "cancelled": true}"#,
+        ] {
+            let found = at(
+                &format!(r#"{{"id": "b", "type": "button", "label": "x", "action": {action}}}"#),
+                "/templates/0/layout/action",
+            );
+            assert!(found[0].2.contains("exactly one"), "{found:?}");
+        }
+        // `confirmed` is a boolean.
+        let found = at(
+            r#"{"id": "b", "type": "button", "label": "x",
+                "action": {"name": "answer_dialog", "confirmed": "yes"}}"#,
+            "/templates/0/layout/action",
+        );
+        assert!(found[0].2.contains("expected a boolean"), "{found:?}");
     }
 
     fn pointers(text: &str) -> Vec<(Severity, String)> {

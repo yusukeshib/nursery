@@ -166,6 +166,27 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   is written (the composer keeps the text otherwise). Command ids have a
   random per-client prefix, because every client of a session sees every
   response.
+- **Extension dialogs** (`select`, `confirm`, `input`, `editor`): pi waits
+  for an `extension_ui_response` with the request's id; `answer_dialog`
+  sends the one the method takes (`value`, `confirmed` or `cancelled`)
+  and is refused for a dialog that no longer waits. The snapshot has no
+  dialogs, so while the deck driver attaches it also reads the last
+  64 KiB before O (`babysit log`, read-only); the dialogs those lines and
+  the lines dropped before the snapshot leave open follow the snapshot
+  (`Update::Dialogs`). pi says nothing when a dialog is answered or
+  resolved, so the transcript decides by rules: a dialog closes when a
+  later `agent_settled` comes (pi settles a run only once nothing of it
+  waits) or the session ends, and one with a `timeout` is `timed out` at
+  the latest that long after the first moment known to follow it (the
+  first later `message_start`'s timestamp, or when nursery saw it; a
+  timer marks it). The engine remembers the dialogs it answered, so a
+  session opened again shows them answered. A dialog outside a run that
+  another client answered shows as pending until it times out or is
+  answered here (pi ignores an answer to a dialog it no longer waits
+  for). `needs_attention` (`$.session` and the sidebar rows) marks the
+  open session while it is connected and a dialog waits, and a running
+  session left with one waiting until it times out or is opened again:
+  the session list does not say whether other sessions wait.
 - **Opening a read-only session** (`pi_rpc`, and deck sessions that no
   longer run, which are replayed the same way): `babysit log --raw` from
   the last 256 KiB (`--follow` while it runs), so even multi-megabyte
@@ -196,7 +217,7 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   is dropped, but only while its host's list is read without an error,
   so an unreachable host keeps its sessions' colors.
 - **Actions on the open session** (`send_prompt`, `abort`, `dequeue`,
-  `send_rpc`, `set_view`, `load_earlier`) name the session the window
+  `send_rpc`, `answer_dialog`, `set_view`, `load_earlier`) name the session the window
   shows; the engine refuses them when another session is open by then.
 - **Interrupt** (`abort`) is pi's Esc: the engine sends `clear_queue`,
   then `abort` (also when `clear_queue` fails, since `abort` alone goes on

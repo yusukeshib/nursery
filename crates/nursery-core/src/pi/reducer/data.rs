@@ -239,11 +239,37 @@ pub struct ExtensionUiItem<'a> {
     input_placeholder: &'a Value,
     prefill: &'a Value,
     timeout_ms: &'a Value,
-    /// How nursery answered (`cancelled`, ...), null while pending.
+    /// One flag per method, for conditions.
+    is_select: bool,
+    is_confirm: bool,
+    is_input: bool,
+    is_editor: bool,
+    /// input or editor: the answer is text.
+    is_text: bool,
+    /// select: one entry per option, to answer with (e.g. a `for_each`
+    /// of buttons running `answer_dialog`); empty for other methods.
+    choices: Vec<DialogChoice<'a>>,
+    /// How it ended, null while pending: how nursery answered
+    /// (`cancelled`, `confirmed: true`, `answered: <value>`), `closed` (the
+    /// run settled or the session ended: pi no longer waits) or `timed
+    /// out`.
     response: Option<&'a str>,
+    /// pi waits for the answer. A dialog with a timeout is `timed out`
+    /// once pi has resolved it on its own.
     pending: bool,
     /// The request record.
     record: &'a Value,
+}
+
+/// An option of a `select` dialog (`item.choices`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DialogChoice<'a> {
+    /// The dialog's request id (for `answer_dialog`).
+    request_id: &'a str,
+    /// The option, as the answer's `value`.
+    value: String,
+    /// Its position among the options.
+    index: usize,
 }
 
 /// Records shown as JSON: consecutive unknown records of one type are
@@ -629,18 +655,32 @@ impl Item {
                 method,
                 raw,
                 response,
+                ..
             } => {
                 let field = |k: &str| raw.get(k).unwrap_or(&NULL);
-                let options = raw
+                let option_texts: Vec<String> = raw
                     .get("options")
                     .and_then(Value::as_array)
                     .map(|a| {
                         a.iter()
                             .map(|o| o.as_str().map_or_else(|| o.to_string(), str::to_owned))
-                            .collect::<Vec<_>>()
-                            .join(" · ")
+                            .collect()
                     })
                     .unwrap_or_default();
+                let options = option_texts.join(" · ");
+                let choices = if method == "select" {
+                    option_texts
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, value)| DialogChoice {
+                            request_id,
+                            value,
+                            index,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 ItemData::ExtensionUi(ExtensionUiItem {
                     key,
                     kind: ExtensionUiKind,
@@ -653,6 +693,12 @@ impl Item {
                     input_placeholder: field("placeholder"),
                     prefill: field("prefill"),
                     timeout_ms: field("timeout"),
+                    is_select: method == "select",
+                    is_confirm: method == "confirm",
+                    is_input: method == "input",
+                    is_editor: method == "editor",
+                    is_text: matches!(method.as_str(), "input" | "editor"),
+                    choices,
                     response: response.as_deref(),
                     pending: response.is_none(),
                     record: raw,

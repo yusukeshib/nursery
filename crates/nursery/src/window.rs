@@ -68,6 +68,7 @@ use overlays::Preview;
 use update_offer::{UpdateOffer, UpdateState};
 
 pub use keys::{Quit, bind_keys, set_menus};
+use widgets::ItemInput;
 pub use widgets::OptionSelect;
 
 /// The view that fills the window: renders the definition against `$`.
@@ -94,6 +95,9 @@ pub struct WindowView {
     /// Counts subscriptions to the engine's events (see `follow_events`).
     events_generation: u64,
     inputs: Rc<HashMap<String, Entity<TextareaState>>>,
+    /// The text fields of textareas inside templates, one per list item,
+    /// by element id.
+    item_inputs: HashMap<String, ItemInput>,
     selects: Rc<HashMap<String, Entity<OptionSelect>>>,
     select_options: HashMap<String, Vec<String>>,
     lists: HashMap<String, ListEntry>,
@@ -187,6 +191,7 @@ impl WindowView {
             engine_stopped: false,
             events_generation: 0,
             inputs: Rc::new(HashMap::new()),
+            item_inputs: HashMap::new(),
             selects: Rc::new(HashMap::new()),
             select_options: HashMap::new(),
             lists: HashMap::new(),
@@ -229,6 +234,7 @@ impl WindowView {
         view.compose();
         view.sync_widgets(window, cx);
         view.sync_all_lists();
+        view.sync_item_inputs(window, cx);
         view
     }
 
@@ -297,10 +303,11 @@ impl WindowView {
     }
 
     /// Shows a data model without an engine (`ui render`).
-    pub fn show_data(&mut self, data: Value, cx: &mut Context<Self>) {
+    pub fn show_data(&mut self, data: Value, window: &mut Window, cx: &mut Context<Self>) {
         self.set_engine_data(0, data, SessionHeader::default());
         self.compose();
         self.sync_all_lists();
+        self.sync_item_inputs(window, cx);
         cx.notify();
     }
 
@@ -323,6 +330,7 @@ impl WindowView {
         self.compose();
         self.sync_widgets(window, cx);
         self.sync_all_lists();
+        self.sync_item_inputs(window, cx);
         cx.notify();
     }
 
@@ -399,6 +407,7 @@ impl WindowView {
         };
         self.compose();
         self.sync_lists(&ops, full, added);
+        self.sync_item_inputs(window, cx);
         if diverged {
             self.resubscribe(window, cx);
         }
@@ -575,6 +584,7 @@ impl WindowView {
             prefix: SharedString::default(),
             view: None,
             inputs: self.inputs.clone(),
+            item_inputs: self.item_input_states(),
             selects: self.selects.clone(),
             templates: Rc::new(self.definition.templates.clone()),
             lists: Rc::new(

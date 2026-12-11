@@ -319,6 +319,56 @@ impl ExtensionUiRequest {
     pub fn str(&self, key: &str) -> Option<&str> {
         self.extra.get(key).and_then(Value::as_str)
     }
+
+    /// A dialog's `timeout` in milliseconds: pi resolves the dialog on its
+    /// own (with its default) once it has passed.
+    pub fn timeout_ms(&self) -> Option<u64> {
+        self.extra
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .filter(|t| *t > 0)
+    }
+}
+
+/// An answer to an extension dialog, as an `extension_ui_response` carries
+/// it: `value` (select, input, editor), `confirmed` (confirm) or
+/// `cancelled` (any dialog).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogAnswer {
+    Value(String),
+    Confirmed(bool),
+    Cancelled,
+}
+
+impl DialogAnswer {
+    /// Whether a dialog of `method` takes this answer: `value` for select,
+    /// input and editor, `confirmed` for confirm, `cancelled` for all.
+    pub fn fits(&self, method: &str) -> bool {
+        match self {
+            DialogAnswer::Cancelled => true,
+            DialogAnswer::Confirmed(_) => method == "confirm",
+            DialogAnswer::Value(_) => matches!(method, "select" | "input" | "editor"),
+        }
+    }
+
+    /// What a dialog of `method` takes (for messages).
+    pub fn expected(method: &str) -> &'static str {
+        match method {
+            "confirm" => "`confirmed` (true or false) or `cancelled`",
+            _ => "`value` (text) or `cancelled`",
+        }
+    }
+
+    /// The answer as an `extension_ui_response` field (`value`,
+    /// `confirmed` or `cancelled`) and its value.
+    pub fn field(&self) -> (&'static str, Value) {
+        match self {
+            DialogAnswer::Value(v) => ("value", json!(v)),
+            DialogAnswer::Confirmed(c) => ("confirmed", json!(c)),
+            DialogAnswer::Cancelled => ("cancelled", json!(true)),
+        }
+    }
 }
 
 /// How a prompt sent while the agent streams is delivered.
@@ -356,7 +406,14 @@ pub mod command {
         json!({"type": "get_session_stats"})
     }
     pub fn extension_ui_cancel(request_id: &str) -> Value {
-        json!({"type": "extension_ui_response", "id": request_id, "cancelled": true})
+        extension_ui_response(request_id, &DialogAnswer::Cancelled)
+    }
+    /// The answer to dialog `request_id` (its id is the request's).
+    pub fn extension_ui_response(request_id: &str, answer: &DialogAnswer) -> Value {
+        let (field, value) = answer.field();
+        let mut v = json!({"type": "extension_ui_response", "id": request_id});
+        v[field] = value;
+        v
     }
 }
 

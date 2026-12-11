@@ -19,7 +19,7 @@ use futures::future::{Either, select};
 use futures::io::AsyncRead;
 use futures::{StreamExt, pin_mut};
 use nursery_core::pi::reducer::{ItemBody, Transcript};
-use nursery_core::pi::rpc::command;
+use nursery_core::pi::rpc::{DialogAnswer, command};
 use nursery_core::pi::sync::{Command, ConnState, Update, run_session};
 use nursery_core::screen::Screen;
 use nursery_core::transport::{
@@ -205,6 +205,215 @@ async fn open_and_prompt<T: Transport>(transport: &T, session: SessionRef, promp
     let (result, run) = futures::join!(driver, collector);
     result.expect("driver");
     run
+}
+
+/// Runs a client of `session` until `step` returns true. `step` is called
+/// after every update with what the client has so far, and may push pi
+/// commands to send.
+async fn client<T: Transport>(
+    transport: &T,
+    session: SessionRef,
+    mut step: impl FnMut(&Run, &mut Vec<serde_json::Value>) -> bool,
+) -> Run {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded();
+    let (up_tx, mut up_rx) = mpsc::unbounded();
+    let (_end_tx, end_rx) = futures::channel::oneshot::channel();
+    let driver = run_session(transport, session, cmd_rx, end_rx, up_tx);
+    let collector = async move {
+        let mut run = Run {
+            transcript: Transcript::new(),
+            updates: Vec::new(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let next = up_rx.next();
+            let timer = async_io::Timer::at(deadline);
+            pin_mut!(next, timer);
+            let u = match select(next, timer).await {
+                Either::Left((Some(u), _)) => u,
+                Either::Left((None, _)) => panic!("driver ended early: {:#?}", run.updates),
+                Either::Right(_) => panic!("timed out: {:#?}", run.updates),
+            };
+            u.apply_to(&mut run.transcript);
+            run.updates.push(u);
+            let mut send = Vec::new();
+            let done = step(&run, &mut send);
+            for rpc in send {
+                let (cmd, _written) = Command::new(rpc);
+                cmd_tx.unbounded_send(cmd).unwrap();
+            }
+            if done {
+                break;
+            }
+        }
+        drop(cmd_tx);
+        while let Some(u) = up_rx.next().await {
+            u.apply_to(&mut run.transcript);
+            run.updates.push(u);
+        }
+        run
+    };
+    let (result, run) = futures::join!(driver, collector);
+    result.expect("driver");
+    run
+}
+
+/// The dialogs a transcript shows: (request id, method, pending).
+fn dialogs(t: &Transcript) -> Vec<(String, String, bool)> {
+    t.items
+        .iter()
+        .filter_map(|i| match &i.body {
+            ItemBody::ExtensionDialog {
+                request_id,
+                method,
+                response,
+                ..
+            } => Some((request_id.clone(), method.clone(), response.is_none())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `fake_answer` records: what fake pi received for each dialog.
+fn fake_answers(run: &Run) -> Vec<serde_json::Value> {
+    run.updates
+        .iter()
+        .filter_map(|u| match u {
+            Update::Line(nursery_core::pi::rpc::Line::Json(r))
+                if r.raw["type"] == "fake_answer" =>
+            {
+                Some(r.raw["response"].clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Dialogs pi asked before a client attached are found in the output
+/// before its offset and answered, each with the response pi's RPC
+/// documents; once the run settled, a later client shows none pending.
+#[test]
+fn dialogs_asked_before_attaching_are_answered() {
+    if !babysit_available() {
+        assert!(
+            std::env::var_os("NURSERY_REQUIRE_BABYSIT").is_none(),
+            "babysit is required but not found"
+        );
+        eprintln!("skipping: babysit not found");
+        return;
+    }
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_pi.py");
+    let cli = CliTransport::new();
+    let session = futures::executor::block_on(cli.run(&RunSpec {
+        host: "local".into(),
+        namespace: "nursery-test".into(),
+        cwd: None,
+        command: vec!["python3".into(), "-u".into(), script.into()],
+    }))
+    .expect("start fake pi");
+    let methods = ["confirm", "select", "input", "editor"];
+    let result = std::panic::catch_unwind(|| {
+        futures::executor::block_on(async {
+            // 1. A client asks for the dialogs and leaves without answering.
+            let mut asked = false;
+            let first = client(&cli, session.clone(), |run, send| {
+                let synced = run
+                    .updates
+                    .iter()
+                    .any(|u| matches!(u, Update::Reset { .. }));
+                if synced && !asked {
+                    asked = true;
+                    send.push(command::prompt("/ask confirm select input editor", None));
+                }
+                dialogs(&run.transcript).len() == 4
+            })
+            .await;
+            assert!(dialogs(&first.transcript).iter().all(|d| d.2));
+
+            // 2. The next client attaches after them: they come from the
+            // output before its offset, pending, and it answers each.
+            let mut answered = false;
+            let second = client(&cli, session.clone(), |run, send| {
+                if !answered && dialogs(&run.transcript).len() == 4 {
+                    answered = true;
+                    for (id, method, _) in dialogs(&run.transcript) {
+                        let answer = match method.as_str() {
+                            "confirm" => DialogAnswer::Confirmed(true),
+                            "select" => DialogAnswer::Value("Block".into()),
+                            "input" => DialogAnswer::Value("Ada".into()),
+                            _ => DialogAnswer::Value("draft\nmore".into()),
+                        };
+                        send.push(command::extension_ui_response(&id, &answer));
+                    }
+                }
+                fake_answers(run).len() == 4
+                    && run.updates.iter().any(|u| {
+                        matches!(u, Update::Line(nursery_core::pi::rpc::Line::Json(r))
+                            if matches!(r.kind, nursery_core::pi::rpc::Kind::AgentSettled { .. }))
+                    })
+            })
+            .await;
+            let found = second
+                .updates
+                .iter()
+                .find_map(|u| match u {
+                    Update::Dialogs(d) => Some(d.len()),
+                    _ => None,
+                })
+                .expect("the dialogs from before the offset");
+            assert_eq!(found, 4);
+            // Reported once.
+            assert_eq!(
+                second
+                    .updates
+                    .iter()
+                    .filter(|u| matches!(u, Update::Dialogs(_)))
+                    .count(),
+                1
+            );
+            let ids: Vec<String> = dialogs(&second.transcript)
+                .into_iter()
+                .map(|d| d.0)
+                .collect();
+            let expected_ids: Vec<String> = methods
+                .iter()
+                .enumerate()
+                .map(|(i, m)| format!("ask-{m}-{i}"))
+                .collect();
+            assert_eq!(ids, expected_ids);
+            assert_eq!(
+                fake_answers(&second),
+                [
+                    serde_json::json!({"type": "extension_ui_response", "id": "ask-confirm-0", "confirmed": true}),
+                    serde_json::json!({"type": "extension_ui_response", "id": "ask-select-1", "value": "Block"}),
+                    serde_json::json!({"type": "extension_ui_response", "id": "ask-input-2", "value": "Ada"}),
+                    serde_json::json!({"type": "extension_ui_response", "id": "ask-editor-3", "value": "draft\nmore"}),
+                ]
+            );
+            // The run settled: pi no longer waits for any of them.
+            assert!(dialogs(&second.transcript).iter().all(|d| !d.2));
+
+            // 3. A later client finds them answered: none is pending.
+            let third = client(&cli, session.clone(), |run, _| {
+                run.updates.iter().any(|u| matches!(u, Update::Dialogs(_)))
+            })
+            .await;
+            let found: Vec<usize> = third
+                .updates
+                .iter()
+                .filter_map(|u| match u {
+                    Update::Dialogs(d) => Some(d.len()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(found, [0]);
+            assert!(dialogs(&third.transcript).is_empty());
+        })
+    });
+    futures::executor::block_on(cli.kill(&session)).expect("kill fake pi");
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
 }
 
 #[test]

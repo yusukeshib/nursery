@@ -303,6 +303,13 @@ pub struct SessionRow<'a> {
     started: Option<String>,
     /// This is the open session.
     selected: bool,
+    /// An extension dialog in it waits for the user's answer: in the open
+    /// session while it is connected (`$.session.needs_attention`), or in
+    /// a running session that was left with one waiting, until it times
+    /// out or the session is opened again. The session list does not say
+    /// whether a session waits, so a dialog asked in a session nursery has
+    /// not opened since, or answered by another client, does not show.
+    needs_attention: bool,
     /// Color tag (red, orange, yellow, green, blue, purple, gray), null
     /// without one; kept by nursery in state.json.
     tag: Option<&'static str>,
@@ -312,19 +319,34 @@ pub struct SessionRow<'a> {
     raw: Option<&'a Value>,
 }
 
+/// Which rows are marked: the open session (`selected`), the one whose
+/// Stop waits for its confirmation (`stop_pending`), and those that
+/// `needs_attention`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RowMarks<'r> {
+    pub selected: Option<&'r SessionRef>,
+    pub stop_pending: Option<&'r SessionRef>,
+    pub attention: &'r [SessionRef],
+}
+
 /// The `$.sessions` rows: agents (deck) first, then subagents (pi_rpc),
 /// then processes, each group newest first. `selected` marks the open
 /// session, `stop_pending` the session whose Stop waits for its
-/// confirmation, `tags` gives each row's color `tag`, and
+/// confirmation, `attention` those that `needs_attention`, `tags` gives
+/// each row's color `tag`, and
 /// with `with_raw` each row has `raw` (the babysit row; large, so only
 /// when a definition reads it, see [`crate::ui::DataUses`]).
 pub fn session_rows<'a>(
     list: impl IntoIterator<Item = &'a SessionInfo>,
-    selected: Option<&SessionRef>,
-    stop_pending: Option<&SessionRef>,
+    marks: RowMarks<'_>,
     tags: &Tags,
     with_raw: bool,
 ) -> Vec<SessionRow<'a>> {
+    let RowMarks {
+        selected,
+        stop_pending,
+        attention,
+    } = marks;
     sorted(list)
         .into_iter()
         .map(|(kind, s)| {
@@ -359,6 +381,7 @@ pub fn session_rows<'a>(
                 started_at: s.started_at.as_deref(),
                 started: s.started_at.as_deref().map(short_time),
                 selected: is_selected,
+                needs_attention: s.is_running() && attention.iter().any(|a| is(Some(a))),
                 tag: tags.get(&s.host, &s.id).map(|c| c.as_str()),
                 raw: with_raw.then_some(&s.raw),
             }
@@ -447,8 +470,7 @@ pub fn sidebar_items<'a>(
     shown: &[&'a SessionInfo],
     hosts: &'a [String],
     collapsed: &[String],
-    selected: Option<&SessionRef>,
-    stop_pending: Option<&SessionRef>,
+    marks: RowMarks<'_>,
     tags: &Tags,
     with_raw: bool,
 ) -> Vec<SidebarItem<'a>> {
@@ -456,8 +478,7 @@ pub fn sidebar_items<'a>(
     for host in hosts {
         let rows = session_rows(
             shown.iter().copied().filter(|s| &s.host == host),
-            selected,
-            stop_pending,
+            marks,
             tags,
             with_raw,
         );
@@ -507,8 +528,7 @@ mod tests {
             &shown,
             &hosts,
             &[],
-            None,
-            None,
+            RowMarks::default(),
             &Tags::default(),
             true,
         ));
@@ -533,8 +553,7 @@ mod tests {
             &shown,
             &hosts,
             &["ts://a".to_owned()],
-            None,
-            None,
+            RowMarks::default(),
             &Tags::default(),
             true,
         ));
@@ -598,11 +617,24 @@ mod tests {
         let pending = SessionRef::new("local", "new");
         let mut tags = Tags::default();
         tags.set("local", "new", crate::tags::TagColor::Purple, 0);
-        let rows = values(session_rows(&list, Some(&sel), Some(&pending), &tags, true));
+        let rows = values(session_rows(
+            &list,
+            RowMarks {
+                selected: Some(&sel),
+                stop_pending: Some(&pending),
+                attention: &[sel.clone(), pending.clone()],
+            },
+            &tags,
+            true,
+        ));
         assert_eq!(rows[0]["tag"], "purple");
+        // Only a running session needs attention.
+        assert_eq!(rows[0]["needs_attention"], true);
+        assert_eq!(rows[1]["needs_attention"], false);
+        assert_eq!(rows[2]["needs_attention"], false);
         assert_eq!(rows[1]["tag"], Value::Null);
         assert!(
-            values(session_rows(&list, None, None, &tags, false))[0]
+            values(session_rows(&list, RowMarks::default(), &tags, false))[0]
                 .get("raw")
                 .is_none()
         );
@@ -652,8 +684,7 @@ mod tests {
             &shown,
             &hosts,
             &[],
-            None,
-            None,
+            RowMarks::default(),
             &Tags::default(),
             false,
         ));
@@ -769,7 +800,12 @@ mod tests {
     #[test]
     fn recorded_list_has_every_kind() {
         let list = parse_list(ALL_KINDS).unwrap();
-        let rows = values(session_rows(&list, None, None, &Tags::default(), true));
+        let rows = values(session_rows(
+            &list,
+            RowMarks::default(),
+            &Tags::default(),
+            true,
+        ));
         let kind_of =
             |id: &str| rows.iter().find(|r| r["id"] == id).unwrap()["session_kind"].clone();
         assert_eq!(kind_of("d632eb0a"), "deck");

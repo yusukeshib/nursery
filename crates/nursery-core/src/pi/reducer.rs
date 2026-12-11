@@ -142,8 +142,17 @@ pub enum ItemBody {
         request_id: String,
         method: String,
         raw: Value,
-        /// How we answered (`cancelled`, ...), once we have.
+        /// How it ended, once it has: how we answered (`cancelled`,
+        /// `confirmed: true`, `answered: <value>`), `closed` (the run
+        /// settled or the session ended, so pi no longer waits) or `timed
+        /// out`. `None` while it is pending.
         response: Option<String>,
+        /// A dialog with a `timeout`: the latest time (milliseconds since
+        /// the epoch) at which pi has resolved it on its own. The request
+        /// carries no time, so this is its timeout after the first moment
+        /// known to follow it: the first `message_start` after it (its
+        /// `timestamp`), or when nursery saw it ([`Transcript::stamp_dialogs`]).
+        expires_at: Option<u64>,
     },
     /// Records shown as JSON. Consecutive unknown records of the same type
     /// are grouped: `records` holds all of them, in order.
@@ -379,10 +388,150 @@ impl Transcript {
         }
     }
 
-    /// The session is gone: settle, and nothing is queued any more.
+    /// The session is gone: settle, nothing is queued any more, and no
+    /// dialog waits.
     pub fn session_ended(&mut self) {
         self.settle();
         self.queue = Queue::default();
+        self.close_dialogs("closed");
+    }
+
+    /// Every pending dialog ends with `how` (pi no longer waits for it).
+    fn close_dialogs(&mut self, how: &str) {
+        for item in &mut self.items {
+            if let ItemBody::ExtensionDialog { response, .. } = &mut item.body
+                && response.is_none()
+            {
+                *response = Some(how.to_owned());
+                item.rev = next_rev();
+            }
+        }
+    }
+
+    /// A moment (milliseconds since the epoch) that follows every pending
+    /// dialog: each one with a `timeout` has been resolved by pi by then
+    /// plus its timeout.
+    fn dialogs_followed_at(&mut self, at: u64) {
+        for item in &mut self.items {
+            if let ItemBody::ExtensionDialog {
+                raw,
+                response: None,
+                expires_at,
+                ..
+            } = &mut item.body
+                && let Some(timeout) = dialog_timeout(raw)
+            {
+                let bound = at.saturating_add(timeout);
+                if expires_at.is_none_or(|e| bound < e) {
+                    *expires_at = Some(bound);
+                    item.rev = next_rev();
+                }
+            }
+        }
+    }
+
+    /// Nursery sees the pending dialogs now (`now`, milliseconds since the
+    /// epoch): a dialog with a `timeout` and no bound yet expires at the
+    /// latest after its timeout from now. The engine calls this after
+    /// applying output, so a dialog that arrives live expires when pi
+    /// resolves it.
+    pub fn stamp_dialogs(&mut self, now: u64) {
+        for item in &mut self.items {
+            if let ItemBody::ExtensionDialog {
+                raw,
+                response: None,
+                expires_at: expires_at @ None,
+                ..
+            } = &mut item.body
+                && let Some(timeout) = dialog_timeout(raw)
+            {
+                *expires_at = Some(now.saturating_add(timeout));
+                item.rev = next_rev();
+            }
+        }
+    }
+
+    /// Marks the pending dialogs whose timeout has passed at `now`
+    /// (milliseconds since the epoch) `timed out`. Returns when the next
+    /// pending one expires, if any does.
+    pub fn expire_dialogs(&mut self, now: u64) -> Option<u64> {
+        let mut next: Option<u64> = None;
+        for item in &mut self.items {
+            if let ItemBody::ExtensionDialog {
+                response: response @ None,
+                expires_at: Some(at),
+                ..
+            } = &mut item.body
+            {
+                if *at <= now {
+                    *response = Some("timed out".to_owned());
+                    item.rev = next_rev();
+                } else {
+                    next = Some(next.map_or(*at, |n| n.min(*at)));
+                }
+            }
+        }
+        next
+    }
+
+    /// Some dialog waits for an answer.
+    pub fn has_pending_dialog(&self) -> bool {
+        self.items
+            .iter()
+            .any(|i| matches!(i.body, ItemBody::ExtensionDialog { response: None, .. }))
+    }
+
+    /// When every pending dialog has been resolved by pi on its own at the
+    /// latest (its timeout), or `None` when one has no timeout (or none is
+    /// pending).
+    pub fn pending_dialogs_expire_at(&self) -> Option<u64> {
+        let mut latest = None;
+        for i in &self.items {
+            if let ItemBody::ExtensionDialog {
+                response: None,
+                expires_at,
+                ..
+            } = &i.body
+            {
+                let at = (*expires_at)?;
+                latest = Some(latest.map_or(at, |l: u64| l.max(at)));
+            }
+        }
+        latest
+    }
+
+    /// The dialog `request_id`: its method and whether it is pending.
+    pub fn dialog(&self, request_id: &str) -> Option<(&str, bool)> {
+        self.items.iter().rev().find_map(|i| match &i.body {
+            ItemBody::ExtensionDialog {
+                request_id: id,
+                method,
+                response,
+                ..
+            } if id == request_id => Some((method.as_str(), response.is_none())),
+            _ => None,
+        })
+    }
+
+    /// Adds the dialogs found open in the output before the snapshot (see
+    /// [`open_dialogs`]) that the transcript does not show yet.
+    pub fn add_open_dialogs(&mut self, dialogs: &[OpenDialog]) {
+        for d in dialogs {
+            let record = Record::from_value(d.record.clone());
+            let Kind::ExtensionUiRequest(req) = &record.kind else {
+                continue;
+            };
+            if !req.is_dialog() || self.dialog(&req.id).is_some() {
+                continue;
+            }
+            self.push(ItemBody::ExtensionDialog {
+                request_id: req.id.clone(),
+                method: req.method.clone(),
+                raw: d.record.clone(),
+                response: None,
+                expires_at: d.expires_at,
+            });
+        }
     }
 
     /// Records that we answered an extension dialog. Returns false when no
@@ -775,6 +924,7 @@ impl Transcript {
                     method: req.method.clone(),
                     raw: raw.clone(),
                     response: None,
+                    expires_at: None,
                 });
             }
             _ => self.push_raw(raw.clone(), "unknown extension UI method"),
@@ -890,12 +1040,21 @@ pub fn apply(t: &mut Transcript, line: &Line) {
         Kind::AgentStart => t.streaming = true,
         Kind::AgentSettled { aborted } => {
             t.settle();
+            // pi settles a run once nothing of it waits, its extensions'
+            // dialogs included: a dialog still pending here was answered
+            // elsewhere, timed out or was aborted.
+            t.close_dialogs("closed");
             if *aborted {
                 t.push_notice(NoticeLevel::Info, "aborted");
             }
         }
         Kind::AgentEnd | Kind::TurnStart | Kind::TurnEnd => {}
         Kind::MessageStart(m) => {
+            // A message starts when pi sends it: its time follows every
+            // dialog before it.
+            if let Some(at) = message_time(&record.raw) {
+                t.dialogs_followed_at(at);
+            }
             if m.role == "toolResult" {
                 return; // shown through its tool item
             }
@@ -913,6 +1072,78 @@ pub fn apply(t: &mut Transcript, line: &Line) {
             t.push_raw(record.raw.clone(), format!("could not parse: {error}"))
         }
     }
+}
+
+/// A dialog's `timeout` in milliseconds (see
+/// [`ExtensionUiRequest::timeout_ms`]).
+fn dialog_timeout(raw: &Value) -> Option<u64> {
+    raw.get("timeout")
+        .and_then(Value::as_u64)
+        .filter(|t| *t > 0)
+}
+
+/// The `timestamp` (milliseconds since the epoch) of a `message_start`'s
+/// message.
+fn message_time(raw: &Value) -> Option<u64> {
+    raw.get("message")?.get("timestamp")?.as_u64()
+}
+
+/// A dialog request found in the output before a snapshot, which may still
+/// wait for its answer (see [`open_dialogs`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenDialog {
+    /// The `extension_ui_request` record.
+    pub record: Value,
+    /// See [`ItemBody::ExtensionDialog`]'s `expires_at`.
+    pub expires_at: Option<u64>,
+}
+
+/// What of `line` decides which dialogs [`open_dialogs`] leaves open: a
+/// dialog request, `agent_settled`, or a `message_start` with its time
+/// (its message left out). `None` for any other line.
+pub fn dialog_mark(line: &Line) -> Option<Line> {
+    let Line::Json(r) = line else { return None };
+    match &r.kind {
+        Kind::ExtensionUiRequest(req) if req.is_dialog() => Some(line.clone()),
+        Kind::AgentSettled { .. } => Some(line.clone()),
+        Kind::MessageStart(_) => {
+            let at = message_time(&r.raw)?;
+            let v = json!({"type": "message_start",
+                "message": {"role": "mark", "content": "", "timestamp": at}});
+            Some(Line::parse(v.to_string().as_bytes()))
+        }
+        _ => None,
+    }
+}
+
+/// The dialogs `lines` (output in order, e.g. the end of the output
+/// before a snapshot) leave open, by the transcript's own rules: a dialog
+/// followed by `agent_settled` was resolved (pi settles a run only once
+/// nothing of it waits), and one with a `timeout` expires at the latest
+/// after its timeout from the first `message_start` after it. pi does not
+/// say when another client answered a dialog outside a run.
+pub fn open_dialogs<'a>(lines: impl IntoIterator<Item = &'a Line>) -> Vec<OpenDialog> {
+    let mut t = Transcript::new();
+    for line in lines {
+        if let Some(mark) = dialog_mark(line) {
+            apply(&mut t, &mark);
+        }
+    }
+    t.items
+        .into_iter()
+        .filter_map(|i| match i.body {
+            ItemBody::ExtensionDialog {
+                raw,
+                response: None,
+                expires_at,
+                ..
+            } => Some(OpenDialog {
+                record: raw,
+                expires_at,
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The first non-empty line of `s`, trimmed, at most `max` characters

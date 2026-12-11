@@ -4,6 +4,12 @@
 Answers get_state / get_messages / get_session_stats / abort, and echoes each prompt as a short
 streamed assistant reply ("echo: <message>"). Writes one stderr line at start
 (babysit merges stderr into the session output, as with real pi).
+
+The prompt "/ask <method>..." starts a run that asks one extension dialog per
+method (select, confirm, input, editor) with ids "ask-<method>-<n>", as an
+extension would: an `extension_ui_response` for one of them gets no response
+(as with pi) but a `fake_answer` record with the response as received; once
+all are answered the run settles.
 """
 import json
 import sys
@@ -11,6 +17,8 @@ import time
 
 messages = []
 streaming = False
+# Dialogs waiting for their extension_ui_response: id -> method.
+pending = {}
 
 
 def out(record):
@@ -53,6 +61,30 @@ while True:
                       "contextUsage": {"tokens": 1100 * n, "contextWindow": 200000, "percent": 0.55 * n}})
     elif t == "abort":
         respond(cmd)
+    elif t == "extension_ui_response":
+        method = pending.pop(cmd.get("id"), None)
+        if method is not None:
+            out({"type": "fake_answer", "method": method, "response": cmd})
+            if not pending and streaming:
+                streaming = False
+                out({"type": "agent_end", "messages": [], "willRetry": False})
+                out({"type": "agent_settled", "aborted": False})
+    elif t == "prompt" and cmd.get("message", "").startswith("/ask "):
+        respond(cmd, {"disposition": "started"})
+        streaming = True
+        out({"type": "agent_start"})
+        for i, method in enumerate(cmd["message"].split()[1:]):
+            rid = "ask-%s-%d" % (method, i)
+            request = {"type": "extension_ui_request", "id": rid, "method": method,
+                       "title": method + "?"}
+            if method == "select":
+                request["options"] = ["Allow", "Block"]
+            elif method == "input":
+                request["placeholder"] = "name"
+            elif method == "editor":
+                request["prefill"] = "draft"
+            pending[rid] = method
+            out(request)
     elif t == "prompt":
         text = cmd.get("message", "")
         respond(cmd, {"disposition": "started"})

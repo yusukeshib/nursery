@@ -17,6 +17,7 @@ impl WindowView {
     pub(super) fn focused_input(&self, window: &Window, cx: &App) -> Option<Entity<TextareaState>> {
         self.inputs
             .values()
+            .chain(self.item_inputs.values().map(|i| &i.state))
             .find(|s| s.read(cx).focus_handle(cx).is_focused(window))
             .cloned()
     }

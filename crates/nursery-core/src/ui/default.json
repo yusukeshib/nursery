@@ -557,6 +557,7 @@
           { "id": "session-label", "type": "text", "text": "{{ item.label }}", "truncate": true },
           { "id": "session-tag", "type": "tag", "value": "item.tag" },
           { "id": "session-gap", "type": "row", "grow": true },
+          { "id": "session-attention", "type": "icon", "symbol": "dot", "tint": "orange", "visible": "item.needs_attention" },
           { "id": "session-failed", "type": "icon", "symbol": "dot", "tint": "red", "visible": "item.failed" }
         ]
       }
@@ -718,24 +719,106 @@
             ]
           },
           { "id": "ext-message", "type": "text", "text": "{{ item.message }}", "style": "body", "visible": "item.message" },
-          { "id": "ext-options", "type": "text", "text": "Options: {{ item.options_text }}", "style": "secondary", "visible": "item.options_text" },
           { "id": "ext-placeholder", "type": "text", "text": "{{ item.input_placeholder }}", "style": "secondary", "visible": "item.input_placeholder" },
-          { "id": "ext-prefill", "type": "text", "text": "{{ item.prefill }}", "style": "code_secondary", "visible": "item.prefill" },
-          { "id": "ext-read-only", "type": "text", "text": "The session's owner answers this request.", "style": "tertiary", "visible": "$.session.read_only" },
           {
-            "id": "ext-actions",
-            "type": "row",
+            "id": "ext-request",
+            "type": "column",
+            "gap": 6,
+            "visible": "$.session.read_only",
+            "children": [
+              { "id": "ext-options", "type": "text", "text": "Options: {{ item.options_text }}", "style": "secondary", "visible": "item.options_text" },
+              { "id": "ext-prefill", "type": "text", "text": "{{ item.prefill }}", "style": "code_secondary", "visible": "item.prefill" },
+              { "id": "ext-read-only", "type": "text", "text": "The session's owner answers this request.", "style": "tertiary" }
+            ]
+          },
+          {
+            "id": "ext-answer",
+            "type": "column",
             "gap": 8,
-            "align": "center",
             "visible": "$.session.writable",
             "children": [
               {
-                "id": "ext-cancel",
-                "type": "button",
-                "label": "Cancel Request",
-                "variant": "bordered",
-                "action": { "name": "send_rpc", "rpc": { "type": "extension_ui_response", "id": "{{ item.request_id }}", "cancelled": true } },
-                "disabled": "!item.pending"
+                "id": "ext-pending",
+                "type": "column",
+                "gap": 8,
+                "visible": "item.pending",
+                "children": [
+                  {
+                    "id": "ext-choices",
+                    "type": "column",
+                    "gap": 6,
+                    "align": "start",
+                    "visible": "item.is_select",
+                    "children": [
+                      {
+                        "id": "ext-choice",
+                        "type": "for_each",
+                        "items": "item.choices",
+                        "children": [
+                          {
+                            "id": "ext-choice-button",
+                            "type": "button",
+                            "label": "{{ item.value }}",
+                            "action": { "name": "answer_dialog", "value": "{{ item.value }}" },
+                            "disabled": "!$.session.connected"
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "id": "ext-text",
+                    "type": "textarea",
+                    "placeholder": "Your answer",
+                    "value": "{{ item.prefill }}",
+                    "max_rows": 12,
+                    "visible": "item.is_text",
+                    "disabled": "!$.session.connected",
+                    "submit": { "name": "answer_dialog", "value": "{{ $.input.ext-text }}" }
+                  },
+                  {
+                    "id": "ext-buttons",
+                    "type": "row",
+                    "gap": 8,
+                    "align": "center",
+                    "children": [
+                      {
+                        "id": "ext-submit",
+                        "type": "button",
+                        "label": "Submit",
+                        "variant": "default",
+                        "visible": "item.is_text",
+                        "action": { "name": "answer_dialog", "value": "{{ $.input.ext-text }}" },
+                        "disabled": "!$.session.connected"
+                      },
+                      {
+                        "id": "ext-confirm",
+                        "type": "button",
+                        "label": "Confirm",
+                        "variant": "default",
+                        "visible": "item.is_confirm",
+                        "action": { "name": "answer_dialog", "confirmed": true },
+                        "disabled": "!$.session.connected"
+                      },
+                      {
+                        "id": "ext-deny",
+                        "type": "button",
+                        "label": "Deny",
+                        "visible": "item.is_confirm",
+                        "action": { "name": "answer_dialog", "confirmed": false },
+                        "disabled": "!$.session.connected"
+                      },
+                      {
+                        "id": "ext-cancel",
+                        "type": "button",
+                        "label": "Cancel",
+                        "variant": "borderless",
+                        "action": { "name": "answer_dialog", "cancelled": true },
+                        "disabled": "!$.session.connected"
+                      }
+                    ]
+                  }
+                ]
               },
               { "id": "ext-response", "type": "text", "text": "{{ item.response }}", "style": "tertiary", "visible": "item.response" }
             ]

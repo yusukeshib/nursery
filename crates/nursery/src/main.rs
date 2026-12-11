@@ -665,7 +665,7 @@ fn ui_render(
             move |window, cx| {
                 cx.new(|cx| {
                     let mut v = WindowView::new(definition, None, window, cx);
-                    v.show_data(data, cx);
+                    v.show_data(data, window, cx);
                     v
                 })
             },

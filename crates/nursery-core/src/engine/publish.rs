@@ -78,6 +78,8 @@ struct SidebarInputs {
     selected: Option<SessionRef>,
     /// The session whose Stop waits for its confirmation.
     stop_pending: Option<SessionRef>,
+    /// The sessions that need attention (a dialog waits).
+    attention: Vec<SessionRef>,
 }
 
 /// What the published data model was built from (see [`Engine::changes`]).
@@ -220,6 +222,7 @@ impl Engine {
             collapsed: self.list.collapsed_hosts.clone(),
             selected: self.current_ref(),
             stop_pending: self.pending_stop.as_ref().map(|p| p.session.clone()),
+            attention: self.attention_rows(),
         };
         let log = (self.log_revision(), self.replaying());
         let mut shown = None;
