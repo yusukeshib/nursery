@@ -770,6 +770,16 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 let Some(item) = items.get(ix) else {
                     return div().into_any_element();
                 };
+                // The `earlier` row asks for the output before it once it
+                // scrolls into view.
+                if item.get("kind").and_then(Value::as_str) == Some("earlier")
+                    && item.get("loading") != Some(&Value::Bool(true))
+                    && let Some(view) = item_env.view.clone()
+                {
+                    cx.defer(move |cx| {
+                        let _ = view.update(cx, |v, cx| v.load_earlier(cx));
+                    });
+                }
                 let mut env = item_env.clone();
                 env.prefix = format!("{list_id}-{}-", item_key(item)).into();
                 env.item = Some(Rc::new(item.clone()));

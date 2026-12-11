@@ -254,8 +254,6 @@ pub fn apply_appearance(accent: Accent, window: &mut Window, cx: &mut App) {
         t.primary_active = p.accent.opacity(0.8);
         t.primary_foreground = p.on_accent;
         t.ring = p.accent.opacity(0.5);
-        t.accent = p.accent;
-        t.accent_foreground = p.on_accent;
         t.selection = p.accent.opacity(0.3);
         t.foreground = p.label;
         t.muted_foreground = p.secondary;

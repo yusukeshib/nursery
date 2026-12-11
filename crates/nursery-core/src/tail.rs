@@ -25,9 +25,13 @@ use crate::reducer::NoticeLevel;
 use crate::sync::{ConnState, Update, status_with_retries};
 use crate::transport::{SessionRef, Transport};
 
-/// How much of the existing output a read-only view reads (8 MiB; a full
-/// 6 MB log takes about 8 s over ts://).
-pub const TAIL_BYTES: u64 = 8 * 1024 * 1024;
+/// How much of the existing output a read-only Log view reads.
+pub const TAIL_BYTES: u64 = 1024 * 1024;
+
+/// How much a read-only transcript reads first, and then per step when the
+/// user scrolls to the top ([`fetch_earlier`]). A full 6 MB log takes
+/// about 8 s over ts://; 256 KiB shows within a second.
+pub const TRANSCRIPT_STEP_BYTES: u64 = 256 * 1024;
 
 /// Where a read-only view starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +53,12 @@ pub struct TailStart {
 /// starting at S is kept whole; otherwise the line containing S is partial
 /// and goes.
 pub fn tail_start(output_bytes: u64) -> TailStart {
-    let start = output_bytes.saturating_sub(TAIL_BYTES);
+    tail_start_within(output_bytes, TAIL_BYTES)
+}
+
+/// [`tail_start`] reading at most `window` bytes.
+pub fn tail_start_within(output_bytes: u64, window: u64) -> TailStart {
+    let start = output_bytes.saturating_sub(window);
     TailStart {
         start,
         since: start.saturating_sub(1),
@@ -222,6 +231,46 @@ impl LogBuffer {
     }
 }
 
+/// The lines of a session's output before `until`, reading from about
+/// `from`: every complete line that starts at or after the first line
+/// boundary at `from` and starts before `until`.
+///
+/// A read-only view that started reading at `until` (see [`tail_start`])
+/// dropped exactly the lines starting before `until`, so these frames are
+/// what it lacks. Never writes to the session.
+pub async fn fetch_earlier<T: Transport>(
+    transport: &T,
+    session: &SessionRef,
+    from: u64,
+    until: u64,
+) -> Result<Vec<Frame>> {
+    let start = TailStart {
+        start: from,
+        since: from.saturating_sub(1),
+        skip_first_line: from > 0,
+    };
+    let mut reader = TailReader::new(start);
+    let mut log = transport
+        .log(session, reader.offset())
+        .context("babysit log failed")?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut out = Vec::new();
+    loop {
+        match log.reader.read(&mut buf).await {
+            Ok(0) => return Ok(out),
+            Err(e) => return Err(e).context("reading earlier output"),
+            Ok(n) => {
+                for frame in reader.push(&buf[..n]) {
+                    if frame.start >= until {
+                        return Ok(out);
+                    }
+                    out.push(frame);
+                }
+            }
+        }
+    }
+}
+
 /// What a read-only view turns lines into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TailMode {
@@ -256,15 +305,11 @@ async fn drive_tail<T: Transport>(
 ) -> Result<()> {
     let send = |u: Update| updates.unbounded_send(u).is_ok();
     send(Update::State(ConnState::Connecting));
-    send(Update::Notice {
-        level: NoticeLevel::Info,
-        text: format!(
-            "reading {} on {} (read-only: nursery never writes to it)",
-            session.id, session.host
-        ),
-    });
     let status = status_with_retries(transport, &session, updates).await?;
-    let start = tail_start(status.output_bytes);
+    let start = match mode {
+        TailMode::Transcript => tail_start_within(status.output_bytes, TRANSCRIPT_STEP_BYTES),
+        TailMode::Log => tail_start(status.output_bytes),
+    };
     let mut reader = TailReader::new(start);
     let mut buf = vec![0u8; 64 * 1024];
     let mut first = true;

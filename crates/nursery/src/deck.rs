@@ -26,12 +26,13 @@ use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::*;
 use nursery_core::filter::{DeckState, Filter};
-use nursery_core::protocol::{StreamingBehavior, command};
-use nursery_core::reducer::{NoticeLevel, Transcript};
+use nursery_core::framing::Frame;
+use nursery_core::protocol::{Line, StreamingBehavior, command};
+use nursery_core::reducer::{NoticeLevel, Transcript, apply};
 use nursery_core::screen::Screen;
 use nursery_core::sessions::{self, POLL_INTERVAL, SessionKind, classify};
 use nursery_core::sync::{ConnState, Update, exit_text, run_session};
-use nursery_core::tail::{LogBuffer, TailMode, run_tail};
+use nursery_core::tail::{LogBuffer, TRANSCRIPT_STEP_BYTES, TailMode, fetch_earlier, run_tail};
 use nursery_core::transport::{
     SessionInfo, SessionRef, SessionState, SharedTransport, Transport as _,
 };
@@ -263,6 +264,13 @@ pub struct DeckView {
     pending_stop: Option<SessionRef>,
     /// A session to open once the first list tells its kind.
     pending_open: Option<SessionRef>,
+    /// Lines a read-only transcript was built from (to rebuild it when
+    /// earlier output is loaded).
+    history: Vec<Line>,
+    /// Where the read-only transcript's output starts, when it does not
+    /// start at byte 0.
+    history_from: Option<u64>,
+    loading_earlier: Option<Task<()>>,
     /// Hosts whose sidebar section is closed (persisted).
     collapsed_hosts: Vec<String>,
     /// The host the new-session sheet starts a session on, while it is open.
@@ -349,6 +357,9 @@ impl DeckView {
             state_path,
             pending_stop: None,
             pending_open: None,
+            history: Vec::new(),
+            history_from: None,
+            loading_earlier: None,
             collapsed_hosts: state.collapsed_hosts,
             new_session_host: None,
             accent,
@@ -572,6 +583,9 @@ impl DeckView {
             return self.finish(cx);
         };
         self.transcript = Transcript::new();
+        self.history = Vec::new();
+        self.history_from = None;
+        self.loading_earlier = None;
         self.log = LogBuffer::default();
         self.screen = None;
         self.screen_error = None;
@@ -673,6 +687,12 @@ impl DeckView {
                 } => {
                     conn.state = ConnState::Live;
                     conn.catch_up = (*output_bytes > *start).then_some((*start, *output_bytes));
+                    if conn.kind == SessionKind::PiRpc {
+                        self.history_from = (*start > 0).then_some(*start);
+                    }
+                }
+                Update::Line(line) if conn.kind == SessionKind::PiRpc => {
+                    self.history.push(line.clone());
                 }
                 Update::Reset { .. } => conn.state = ConnState::Live,
                 Update::State(s) => conn.state = s.clone(),
@@ -714,6 +734,78 @@ impl DeckView {
             self.request_refresh();
         }
         self.finish(cx);
+    }
+
+    /// Reads the output before what a read-only transcript shows (one
+    /// [`TRANSCRIPT_STEP_BYTES`] step) and rebuilds the transcript with it,
+    /// keeping the scroll position. Runs when the transcript is scrolled to
+    /// the top.
+    pub fn load_earlier(&mut self, cx: &mut Context<Self>) {
+        let (Some(until), None, Some(transport), Some(conn)) = (
+            self.history_from,
+            self.loading_earlier.as_ref(),
+            self.transport.clone(),
+            self.connection.as_ref(),
+        ) else {
+            return;
+        };
+        if conn.catch_up.is_some() {
+            return;
+        }
+        let session = conn.session_ref();
+        let from = until.saturating_sub(TRANSCRIPT_STEP_BYTES);
+        self.loading_earlier = Some(cx.spawn(async move |this, cx| {
+            let target = session.clone();
+            let r = cx
+                .background_spawn(
+                    async move { fetch_earlier(&transport, &target, from, until).await },
+                )
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.loading_earlier = None;
+                // Another session was opened meanwhile.
+                if v.connection.as_ref().map(Connection::session_ref) != Some(session)
+                    || v.history_from != Some(until)
+                {
+                    return;
+                }
+                match r {
+                    Ok(frames) => v.prepend_history(frames, from, cx),
+                    Err(e) => {
+                        v.set_notice("error", format!("loading earlier output failed: {e:#}"));
+                        v.finish(cx);
+                    }
+                }
+            });
+        }));
+        self.finish(cx);
+    }
+
+    fn prepend_history(&mut self, frames: Vec<Frame>, from: u64, cx: &mut Context<Self>) {
+        let old_count = self.transcript.items.len();
+        let mut lines: Vec<Line> = frames.iter().map(|f| Line::parse(&f.bytes)).collect();
+        lines.append(&mut self.history);
+        let mut t = Transcript::new();
+        for l in &lines {
+            apply(&mut t, l);
+        }
+        self.history = lines;
+        self.history_from = (from > 0).then_some(from);
+        let added = t.items.len().saturating_sub(old_count);
+        self.transcript = t;
+        let top = self
+            .lists
+            .get("transcript")
+            .map(|e| e.state.logical_scroll_top());
+        self.finish(cx);
+        // Keep showing what was shown: the old items moved down by the
+        // added ones (the `earlier` marker row stays first).
+        if let (Some(top), Some(entry)) = (top, self.lists.get("transcript")) {
+            entry.state.scroll_to(ListOffset {
+                item_ix: top.item_ix + added,
+                offset_in_item: top.offset_in_item,
+            });
+        }
     }
 
     /// Sends a pi command through the open session's driver. While it
@@ -1396,6 +1488,17 @@ impl DeckView {
                 "reconnect_offset": null, "exit_state": null, "exit_code": null, "error": null,
             }),
         };
+        let mut transcript = self.transcript.to_value();
+        // A read-only transcript that does not start at the beginning of the
+        // output: a first row for the earlier part (loaded on scrolling up).
+        if self.history_from.is_some()
+            && let Some(items) = transcript["items"].as_array_mut()
+        {
+            items.insert(
+                0,
+                json!({"key": "earlier", "kind": "earlier", "loading": self.loading_earlier.is_some()}),
+            );
+        }
         let shown = self.filter.apply(&self.sessions);
         let filter = self
             .filter
@@ -1413,7 +1516,7 @@ impl DeckView {
             .map(|s| json!({"host": s.host, "id": s.id, "kind": self.kind_of(s).as_str()}));
         let data = json!({
             "session": session,
-            "current": self.transcript.to_value(),
+            "current": transcript,
             // Filled at render time from the input states.
             "input": {},
             "sessions": sessions::sidebar_items(

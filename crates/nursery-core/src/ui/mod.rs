@@ -1510,8 +1510,12 @@ struct QueueData {
 struct ItemData {
     /// Stable key.
     key: u64,
-    /// user, assistant, message, tool, extension_ui, raw, text, notice.
+    /// user, assistant, message, tool, extension_ui, raw, text, notice;
+    /// `earlier` marks output not loaded yet before a read-only transcript
+    /// (first item; loaded when scrolled to).
     kind: String,
+    /// earlier: the earlier output is being read.
+    loading: Option<bool>,
     /// user/assistant/message/text/notice: the text.
     text: Option<String>,
     /// assistant: thinking text.

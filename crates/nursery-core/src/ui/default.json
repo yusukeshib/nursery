@@ -239,6 +239,19 @@
             ]
           },
           {
+            "id": "read-only-note",
+            "type": "row",
+            "separator": ["top"],
+            "padding_x": 16,
+            "padding_y": 10,
+            "justify": "center",
+            "visible": "$.session.read_only",
+            "children": [
+              { "id": "read-only-pi", "type": "text", "text": "Read-only: this subagent is driven by its parent session.", "style": "tertiary", "visible": "!$.session.is_process" },
+              { "id": "read-only-process", "type": "text", "text": "Read-only: nursery did not start this process.", "style": "tertiary", "visible": "$.session.is_process" }
+            ]
+          },
+          {
             "id": "composer-area",
             "type": "column",
             "separator": ["top"],
@@ -359,6 +372,20 @@
           { "id": "session-agent", "type": "icon", "symbol": "agent", "style": "secondary", "visible": "!item.process" },
           { "id": "session-process", "type": "icon", "symbol": "terminal", "style": "secondary", "visible": "item.process" },
           { "id": "session-id", "type": "text", "text": "{{ item.id }}", "truncate": true, "grow": true }
+        ]
+      }
+    },
+    {
+      "name": "earlier",
+      "match": { "kind": "earlier" },
+      "layout": {
+        "id": "earlier",
+        "type": "row",
+        "justify": "center",
+        "padding_y": 4,
+        "children": [
+          { "id": "earlier-loading", "type": "text", "text": "Loading earlier messages…", "style": "tertiary", "visible": "item.loading" },
+          { "id": "earlier-more", "type": "text", "text": "Earlier messages load as you scroll up", "style": "tertiary", "visible": "!item.loading" }
         ]
       }
     },
