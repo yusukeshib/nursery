@@ -12,6 +12,8 @@ use anyhow::Result;
 use futures::io::{AsyncRead, AsyncWrite};
 use serde_json::{Value, json};
 
+use super::actions::PendingStop;
+use super::open::Body;
 use super::{Action, Engine, EngineHandle, Event, Method, StateFile, patch};
 use crate::protocol::Line;
 use crate::reducer::NoticeLevel;
@@ -415,8 +417,12 @@ impl Deck {
         self.h.with(move |e| e.apply_updates(updates));
     }
     fn driver_session(&self) -> Option<SessionRef> {
-        self.h
-            .with(|e| e.driver.as_ref().map(|d| d.session.clone()))
+        self.h.with(|e| {
+            e.open
+                .as_ref()
+                .filter(|o| o.driver.is_some())
+                .map(|o| o.session.clone())
+        })
     }
     /// Opens `host/id` and waits until its driver is reading.
     fn open(&self, host: &str, id: &str) {
@@ -429,7 +435,7 @@ impl Deck {
         // A deck driver (a controlled session) has sent its sync commands.
         if self
             .h
-            .with(|e| e.connection.as_ref().is_some_and(|c| c.control))
+            .with(|e| e.open.as_ref().is_some_and(|o| o.conn.control))
         {
             let s = SessionRef::new(host, id);
             self.wait("the sync commands", |f| {
@@ -623,8 +629,12 @@ fn open_switch_and_back_keeps_one_driver() {
     // Opening the open session again is a no-op: the same driver (checked
     // on the engine thread after the action, not after a pause).
     let driver = || {
-        deck.h
-            .with(|e| e.driver.as_ref().map(|d| Rc::as_ptr(&d.done) as usize))
+        deck.h.with(|e| {
+            e.open
+                .as_ref()
+                .and_then(|o| o.driver.as_ref())
+                .map(|d| Rc::as_ptr(&d.done) as usize)
+        })
     };
     let before = driver();
     deck.act(target("open_session", &b)).unwrap();
@@ -1062,7 +1072,10 @@ fn read_only_kinds_never_attach_or_write() {
     assert_eq!(fake.log(|l| l.screenshots.len()), 1);
     deck.act(json!({"name": "set_view", "view": "log"}))
         .unwrap();
-    assert!(deck.h.with(|e| e.driver.as_ref().unwrap().screen.is_none()));
+    assert!(deck.h.with(|e| matches!(
+        &e.open.as_ref().unwrap().body,
+        Body::Process(p) if p.poller.is_none()
+    )));
     // No transcript view for processes.
     assert!(
         deck.act(json!({"name": "set_view", "view": "transcript"}))
@@ -1130,7 +1143,9 @@ fn stop_needs_a_confirming_call_unless_deck() {
     assert_eq!(r["confirm"], true);
     assert!(fake.log(|l| l.kills.is_empty()), "the first call only asks");
     let d = deck.data();
-    assert_eq!(d["session"]["stop_pending"], true);
+    // One pending state: `$.deck.confirm_stop` (and the row's flag).
+    assert!(d["session"].get("stop_pending").is_none());
+    assert_eq!(d["deck"]["confirm_stop"]["id"], sub_ref.id.as_str());
     assert_eq!(d["session"]["stop_label"], "Confirm Stop");
     assert_eq!(d["deck"]["confirm_stop"]["kind"], "pi_rpc");
     assert_eq!(d["deck"]["notice"]["level"], "error");
@@ -1138,7 +1153,7 @@ fn stop_needs_a_confirming_call_unless_deck() {
     deck.act(json!({"name": "set_filter", "field": "query", "value": ""}))
         .unwrap();
     let d = deck.data();
-    assert_eq!(d["session"]["stop_pending"], false);
+    assert_eq!(d["session"]["stop_label"], "Stop");
     assert_eq!(d["deck"]["confirm_stop"], Value::Null);
     assert_eq!(d["deck"]["notice"], Value::Null);
     deck.act(target("stop_session", &sub)).unwrap();
@@ -1148,7 +1163,10 @@ fn stop_needs_a_confirming_call_unless_deck() {
     let r = deck.act(target("stop_session", &sub)).unwrap();
     assert_eq!(r["confirm"], true);
     assert!(fake.log(|l| l.kills.is_empty()));
-    assert_eq!(deck.data()["session"]["stop_pending"], true);
+    assert_eq!(
+        deck.data()["deck"]["confirm_stop"]["id"],
+        sub_ref.id.as_str()
+    );
     // The confirming call kills it.
     std::thread::sleep(super::CONFIRM_DELAY);
     deck.act(target("stop_session", &sub)).unwrap();
@@ -1156,7 +1174,7 @@ fn stop_needs_a_confirming_call_unless_deck() {
         fake.log(|l| l.kills.clone()),
         std::slice::from_ref(&sub_ref)
     );
-    assert_eq!(deck.data()["session"]["stop_pending"], false);
+    assert_eq!(deck.data()["deck"]["confirm_stop"], Value::Null);
 
     // A process row also needs two calls, and a Stop of another session
     // does not confirm it.
@@ -1175,7 +1193,7 @@ fn stop_needs_a_confirming_call_unless_deck() {
         .unwrap();
     assert_eq!(pending["stop_pending"], true);
     assert_eq!(pending["can_stop"], false);
-    assert_eq!(d["session"]["stop_pending"], false);
+    assert_eq!(d["session"]["stop_label"], "Stop");
     deck.act(json!({"name": "stop_session", "host": "local", "id": "unknown"}))
         .unwrap();
     deck.act(target("stop_session", &proc_row)).unwrap();
@@ -1473,7 +1491,7 @@ fn step(
         f(e);
         e.mark();
         e.publish();
-        assert_eq!(e.published, e.data(), "published data model");
+        assert_eq!(e.publishing.published, e.data(), "published data model");
         (before, e.data())
     });
     let expected = patch::diff(&before, &after);
@@ -1590,18 +1608,20 @@ fn patches_equal_the_full_diff_on_recorded_sessions() {
             .iter()
             .flat_map(|f| f.bytes.iter().copied().chain(*b"\n"))
             .collect();
-        assert!(
-            deck.h
-                .with(move |e| e.transcript == parsed && e.history.bytes == all_bytes)
-        );
+        assert!(deck.h.with(move |e| {
+            let open = e.open.as_ref().unwrap();
+            open.transcript == parsed && open.replay().is_some_and(|r| r.history.bytes == all_bytes)
+        }));
         // Items change in place (settle), the filter and the list change.
-        step(&deck, &mut rx, &mut client, |e| e.transcript.settle());
+        step(&deck, &mut rx, &mut client, |e| {
+            e.open.as_mut().unwrap().transcript.settle()
+        });
         // The open session's row gets a title; a row Stop waits for its
         // confirmation, then is dropped.
         let open = SessionRef::new(sub["host"].as_str().unwrap(), sub["id"].as_str().unwrap());
         let o = open.clone();
         step(&deck, &mut rx, &mut client, move |e| {
-            let mut rows = e.sessions.clone();
+            let mut rows = e.list.sessions.clone();
             let i = rows
                 .iter()
                 .position(|r| r.host == o.host && r.id == o.id)
@@ -1613,23 +1633,162 @@ fn patches_equal_the_full_diff_on_recorded_sessions() {
         });
         assert_eq!(deck.data()["session"]["label"], "Renamed", "{name}");
         step(&deck, &mut rx, &mut client, move |e| {
-            e.pending_stop = Some(open)
+            e.pending_stop = Some(PendingStop::new(open))
         });
         step(&deck, &mut rx, &mut client, |e| e.pending_stop = None);
         step(&deck, &mut rx, &mut client, |e| {
             e.change_filter(|f| f.set("query", "rpc")).unwrap()
         });
         step(&deck, &mut rx, &mut client, |e| {
-            let mut rows = e.sessions.clone();
+            let mut rows = e.list.sessions.clone();
             rows.pop();
             e.set_sessions(rows, true);
         });
         step(&deck, &mut rx, &mut client, |e| {
-            e.collapsed_hosts.push("local".into())
+            e.list.collapsed_hosts.push("local".into())
         });
         step(&deck, &mut rx, &mut client, |e| e.uses = DataUses::NONE);
         step(&deck, &mut rx, &mut client, |e| e.close_session());
     }
+}
+
+/// Published patches are the full diff's for what the other test does not
+/// change: a process's Log and Screen views (while its backlog is read and
+/// after), notices, the busy state, hosts, list errors and a pending Stop,
+/// and the open session changing kind (process, read-only transcript,
+/// deck), each kind leaving `$.log`, `$.screen` and `$.current` as the
+/// next one has them.
+#[test]
+fn patches_equal_the_full_diff_across_kinds_and_actions() {
+    use crate::framing::Framer;
+    let fake = Fake::all_kinds();
+    let deck = Deck::new(&fake);
+    deck.show_all();
+    let mut rx = deck.h.subscribe();
+    let mut client = Value::Null;
+    let (mut rev, mut n) = (0, 0);
+    wait_for("the snapshot", || {
+        drain(&mut rx, &mut client, &mut rev, &mut n);
+        !client.is_null()
+    });
+    // Sessions open without a driver (closed before it runs): only the
+    // steps change the engine.
+    let open = |row: &Value, client: &mut Value, rx: &mut _| {
+        let session = item_ref(row);
+        step(&deck, rx, client, move |e| {
+            e.open_session(session);
+            e.close_session();
+        });
+    };
+
+    // A process: its backlog, then its Log and Screen views.
+    let process = row_by_kind(&deck.data(), "process", true);
+    open(&process, &mut client, &mut rx);
+    step(&deck, &mut rx, &mut client, |e| {
+        e.apply_updates(vec![
+            Update::Tail {
+                start: 0,
+                output_bytes: 8,
+            },
+            Update::LogLine("one".into()),
+            Update::Offset(4),
+        ])
+    });
+    assert_eq!(deck.data()["log"]["lines"], json!([]), "still reading");
+    step(&deck, &mut rx, &mut client, |e| {
+        e.apply_updates(vec![Update::LogLine("two".into()), Update::Offset(8)])
+    });
+    assert_eq!(deck.data()["log"]["count"], 2);
+    step(&deck, &mut rx, &mut client, |e| {
+        e.set_view("screen").unwrap()
+    });
+    let screenshot = parse_screenshot(
+        br#"{"cols":4,"rows":1,"screen_seq":1,"cells":[{"char":"$","col":0,"row":0}]}"#,
+    )
+    .unwrap();
+    step(&deck, &mut rx, &mut client, move |e| {
+        if let Some(Body::Process(p)) = e.open.as_mut().map(|o| &mut o.body) {
+            p.screen = Some(screenshot);
+        }
+    });
+    assert_eq!(deck.data()["screen"]["loaded"], true);
+    step(&deck, &mut rx, &mut client, |e| {
+        if let Some(Body::Process(p)) = e.open.as_mut().map(|o| &mut o.body) {
+            p.screen_error = Some("screenshot failed".into());
+        }
+    });
+    step(&deck, &mut rx, &mut client, |e| e.set_view("log").unwrap());
+    step(&deck, &mut rx, &mut client, |e| {
+        e.apply_updates(vec![Update::State(ConnState::Exited(SessionStatus {
+            state: SessionState::Stopped("exited".into()),
+            output_bytes: 8,
+            exit_code: Some(0),
+        }))])
+    });
+
+    // Notices, the busy state, hosts, list errors, a pending Stop.
+    step(&deck, &mut rx, &mut client, |e| {
+        e.notify(NoticeLevel::Info, "started")
+    });
+    step(&deck, &mut rx, &mut client, |e| {
+        let _ = e.fail("it failed");
+    });
+    step(&deck, &mut rx, &mut client, |e| {
+        e.busy = Some("stopping…".into())
+    });
+    step(&deck, &mut rx, &mut client, |e| e.busy = None);
+    step(&deck, &mut rx, &mut client, |e| {
+        e.list.hosts.push("ts://new".into())
+    });
+    step(&deck, &mut rx, &mut client, |e| {
+        e.list.list_error = Some("new: unreachable".into())
+    });
+    let pending = item_ref(&process);
+    step(&deck, &mut rx, &mut client, move |e| {
+        e.pending_stop = Some(PendingStop::new(pending))
+    });
+    assert_eq!(deck.data()["deck"]["confirm_stop"]["kind"], "process");
+    step(&deck, &mut rx, &mut client, |e| e.cancel_pending_stop());
+
+    // A read-only transcript replaces the process: no log, no screen.
+    let sub = row_by_kind(&deck.data(), "pi_rpc", true);
+    open(&sub, &mut client, &mut rx);
+    let d = deck.data();
+    assert_eq!(d["log"]["count"], 0);
+    assert_eq!(d["screen"]["loaded"], false);
+    let frames = Framer::new(0).push(SESSION_FIXTURES[0].1);
+    let start = frames[frames.len() / 2].start;
+    step(&deck, &mut rx, &mut client, move |e| {
+        e.apply_updates(vec![Update::Tail {
+            start,
+            output_bytes: start,
+        }])
+    });
+    for f in frames.iter().skip(frames.len() / 2).take(20) {
+        let (bytes, start) = (f.bytes.clone(), f.start);
+        step(&deck, &mut rx, &mut client, move |e| {
+            e.apply_updates(vec![Update::Frame { bytes, start }])
+        });
+    }
+    assert_eq!(deck.data()["current"]["items"][0]["kind"], "earlier");
+
+    // A deck session (just started, as New opens it): no `earlier` row,
+    // the transcript starts again.
+    step(&deck, &mut rx, &mut client, |e| {
+        e.open_session_as(
+            SessionRef::new("local", "started"),
+            crate::sessions::SessionKind::Deck,
+        );
+        e.close_session();
+    });
+    step(&deck, &mut rx, &mut client, |e| {
+        e.apply_updates(vec![
+            Update::Reset { messages: vec![] },
+            line(json!({"type": "agent_start"})),
+        ])
+    });
+    assert_eq!(deck.data()["session"]["connected"], true);
+    step(&deck, &mut rx, &mut client, |e| e.close_session());
 }
 
 /// A transport with `babysit events`: the test feeds each host's stream,
@@ -1735,7 +1894,7 @@ fn host_lists_show_at_once_and_load_when_every_host_reported() {
     );
     let d = wait("the local list", &|d| listed(d, "a"));
     assert!(
-        sent.elapsed() < super::LIST_COALESCE / 2,
+        sent.elapsed() < super::list::LIST_COALESCE / 2,
         "a host's first list is not held back ({:?})",
         sent.elapsed()
     );
@@ -1775,7 +1934,7 @@ fn host_lists_show_at_once_and_load_when_every_host_reported() {
         json!({"type": "changed", "session": row("a", "exited")}),
     );
     wait("the change", &|d| !listed(d, "a"));
-    assert!(sent.elapsed() >= super::LIST_COALESCE / 2);
+    assert!(sent.elapsed() >= super::list::LIST_COALESCE / 2);
 }
 
 // -- Correctness fixes --------------------------------------------------------
@@ -2087,7 +2246,7 @@ fn load_earlier_keeps_keys_notices_and_the_end() {
     let mut out = Vec::new();
     let pad = "x".repeat(200);
     let mut n = 0;
-    while out.len() < (super::TRANSCRIPT_STEP_BYTES as usize) * 3 / 2 {
+    while out.len() < (crate::tail::TRANSCRIPT_STEP_BYTES as usize) * 3 / 2 {
         out.extend(user_rec(&format!("early {n} {pad}")));
         n += 1;
     }
@@ -2158,7 +2317,7 @@ fn load_earlier_ends_without_a_later_line() {
     let fake = Fake::new();
     fake.put_row(row_json("sub", "pi/parent", PI, "running", "running"));
     let sub = SessionRef::new("local", "sub");
-    let step = super::TRANSCRIPT_STEP_BYTES as usize;
+    let step = crate::tail::TRANSCRIPT_STEP_BYTES as usize;
     let mut out = Vec::new();
     let mut n = 0;
     while out.len() < step * 2 {

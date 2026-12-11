@@ -1,0 +1,286 @@
+//! Publishing the data model: what changed since the last revision
+//! (dirty tracking), and the patches built from it rather than from a full
+//! rebuild and diff, with the same result.
+
+use std::cell::RefCell;
+use std::rc::Weak;
+use std::time::Duration;
+
+use async_executor::Task;
+use async_io::Timer;
+use futures::StreamExt as _;
+use futures::channel::mpsc;
+use serde_json::{Value, json};
+
+use super::data::RowId;
+use super::{Engine, Event, Op, Reply, patch};
+use crate::filter::Filter;
+use crate::transport::SessionRef;
+use crate::ui::DataUses;
+
+/// Changes are published at most this often (about 30 per second).
+const PUBLISH_INTERVAL: Duration = Duration::from_millis(33);
+
+/// What was published, and to whom.
+pub(super) struct Publishing {
+    /// The data model changed since the last revision.
+    dirty: bool,
+    /// The publisher has been kicked and has not published yet.
+    kicked: bool,
+    kick: mpsc::UnboundedSender<()>,
+    kick_rx: Option<mpsc::UnboundedReceiver<()>>,
+    pub(super) task: Option<Task<()>>,
+    /// The data model at revision `rev`.
+    pub(super) published: Value,
+    /// What `published` was built from (see [`Engine::changes`]).
+    cache: PublishCache,
+    rev: u64,
+    pub(super) subscribers: Vec<mpsc::UnboundedSender<Event>>,
+}
+
+impl Publishing {
+    pub(super) fn new() -> Self {
+        let (kick, kick_rx) = mpsc::unbounded();
+        Self {
+            dirty: false,
+            kicked: false,
+            kick,
+            kick_rx: Some(kick_rx),
+            task: None,
+            published: Value::Null,
+            cache: PublishCache::default(),
+            rev: 0,
+            subscribers: Vec::new(),
+        }
+    }
+}
+
+/// What `$.filter` is built from.
+#[derive(Debug, Clone, PartialEq)]
+struct ListInputs {
+    /// [`super::list::SessionList::list_rev`].
+    list_rev: u64,
+    filter: Filter,
+    hosts: Vec<String>,
+}
+
+/// What `$.sessions` is built from (with [`DataUses::session_raw`]).
+#[derive(Debug, Clone, PartialEq)]
+struct SidebarInputs {
+    list: ListInputs,
+    collapsed: Vec<String>,
+    selected: Option<SessionRef>,
+    /// The session whose Stop waits for its confirmation.
+    stop_pending: Option<SessionRef>,
+}
+
+/// What the published data model was built from (see [`Engine::changes`]).
+/// `None`: build it again.
+#[derive(Debug, Default)]
+struct PublishCache {
+    /// The optional fields the data model has.
+    uses: Option<DataUses>,
+    /// The id of each row of `$.current.items`.
+    rows: Vec<Option<RowId>>,
+    sidebar: Option<SidebarInputs>,
+    filter: Option<ListInputs>,
+    /// The log's revision (`None`: no log), and whether its lines were
+    /// left out.
+    log: Option<(Option<(u64, u64)>, bool)>,
+}
+
+impl Engine {
+    /// Starts the publisher.
+    pub(super) fn start_publisher(&mut self) {
+        let kick_rx = self.publishing.kick_rx.take().expect("started once");
+        self.publishing.task = Some(self.spawn_task(|weak| publisher(weak, kick_rx)));
+    }
+
+    /// The data model changed: publish it soon.
+    pub(super) fn mark(&mut self) {
+        let p = &mut self.publishing;
+        p.dirty = true;
+        if !p.kicked {
+            p.kicked = true;
+            let _ = p.kick.unbounded_send(());
+        }
+    }
+
+    /// Publishes the changes since the last revision as one patch.
+    pub(super) fn publish(&mut self) {
+        self.publishing.kicked = false;
+        if !self.publishing.dirty {
+            return;
+        }
+        self.publishing.dirty = false;
+        #[cfg(test)]
+        let before = self.publishing.published.clone();
+        let ops = self.changes();
+        // Every engine test checks the patch against the full rebuild and
+        // diff it replaces.
+        #[cfg(test)]
+        {
+            let full = self.data();
+            assert_eq!(self.publishing.published, full, "published data model");
+            assert_eq!(ops, patch::diff(&before, &full), "patch");
+        }
+        if ops.is_empty() {
+            return;
+        }
+        let p = &mut self.publishing;
+        p.rev += 1;
+        let event = Event::Patch { rev: p.rev, ops };
+        p.subscribers
+            .retain(|s| s.unbounded_send(event.clone()).is_ok());
+    }
+
+    pub(super) fn subscribe(&mut self, tx: mpsc::UnboundedSender<Event>) {
+        self.publish();
+        let snapshot = Event::Snapshot {
+            rev: self.publishing.rev,
+            data: self.publishing.published.clone(),
+        };
+        if tx.unbounded_send(snapshot).is_ok() {
+            self.publishing.subscribers.push(tx);
+        }
+    }
+
+    /// Publishes pending changes and answers with the revision showing them.
+    pub(super) fn done(&mut self, reply: Reply, result: Result<Value, String>) {
+        self.mark();
+        self.publish();
+        let rev = self.publishing.rev;
+        reply.send(result.map(|extra| {
+            let mut v = json!({"rev": rev});
+            if let Value::Object(m) = extra {
+                v.as_object_mut().expect("object").extend(m);
+            }
+            v
+        }));
+    }
+
+    /// The patch from `published` to the data model now, applied to
+    /// `published`: the same ops as [`patch::diff`] of `published` and
+    /// [`Self::data`], but built from what changed. The session list and
+    /// filter are rebuilt only when the list, the filter, the hosts, the
+    /// collapsed hosts, the open session, the pending Stop or the fields
+    /// in use changed; the log only when it changed; transcript items only
+    /// when the reducer changed them (see [`crate::reducer::Item::rev`]).
+    /// The other keys are small and are built and compared every time.
+    fn changes(&mut self) -> Vec<Op> {
+        let mut published = std::mem::take(&mut self.publishing.published);
+        let mut cache = std::mem::take(&mut self.publishing.cache);
+        let ops = self.changes_to(&mut published, &mut cache);
+        self.publishing.published = published;
+        self.publishing.cache = cache;
+        ops
+    }
+
+    fn changes_to(&self, published: &mut Value, cache: &mut PublishCache) -> Vec<Op> {
+        let Value::Object(top) = published else {
+            unreachable!("the data model is an object")
+        };
+        if cache.uses != Some(self.uses) {
+            // Other fields: every row is built again (and compared).
+            let rows = top["current"]["items"].as_array().map_or(0, Vec::len);
+            *cache = PublishCache {
+                uses: Some(self.uses),
+                rows: vec![None; rows],
+                ..PublishCache::default()
+            };
+        }
+        let list = ListInputs {
+            list_rev: self.list.list_rev,
+            filter: self.list.filter.clone(),
+            hosts: self.list.hosts.clone(),
+        };
+        let sidebar = SidebarInputs {
+            list: list.clone(),
+            collapsed: self.list.collapsed_hosts.clone(),
+            selected: self.current_ref(),
+            stop_pending: self.pending_stop.as_ref().map(|p| p.session.clone()),
+        };
+        let log = (self.log_revision(), self.replaying());
+        let mut shown = None;
+        let mut ops = Vec::new();
+        // In the order of `data()`'s keys, as the full diff has them.
+        for (key, old) in top.iter_mut() {
+            match key.as_str() {
+                "current" => {
+                    self.current_changes(old, &mut cache.rows, &mut ops);
+                    continue;
+                }
+                "sessions" if cache.sidebar.as_ref() == Some(&sidebar) => continue,
+                "filter" if cache.filter.as_ref() == Some(&list) => continue,
+                "log" if cache.log == Some(log) => continue,
+                _ => {}
+            }
+            let new = self.key_value(key, &mut shown);
+            patch::diff_at(&format!("/{key}"), old, &new, &mut ops);
+            *old = new;
+        }
+        cache.sidebar = Some(sidebar);
+        cache.filter = Some(list);
+        cache.log = Some(log);
+        ops
+    }
+
+    /// The ops for `$.current` (an object holding a spliced list, see
+    /// [`patch`]): every key but `items` is built and compared; `items`
+    /// builds only the rows whose ids differ from `ids`.
+    fn current_changes(&self, old: &mut Value, ids: &mut Vec<Option<RowId>>, ops: &mut Vec<Op>) {
+        let (Value::Object(old), Value::Object(new)) = (old, self.current_meta()) else {
+            unreachable!("`current` is an object")
+        };
+        let gone: Vec<String> = old
+            .keys()
+            .filter(|k| !new.contains_key(*k))
+            .cloned()
+            .collect();
+        for (key, value) in new {
+            let path = format!("/current/{key}");
+            if key == "items" {
+                let rows = old
+                    .get_mut("items")
+                    .and_then(Value::as_array_mut)
+                    .expect("`current.items` is a list");
+                let new_ids = self.row_ids();
+                ops.extend(patch::splice_rows(&path, rows, ids, &new_ids, |i| {
+                    self.row_value(new_ids[i], i)
+                }));
+                continue;
+            }
+            match old.get_mut(&key) {
+                Some(o) => {
+                    patch::diff_at(&path, o, &value, ops);
+                    *o = value;
+                }
+                None => {
+                    ops.push(Op::Set {
+                        path,
+                        value: value.clone(),
+                    });
+                    old.insert(key, value);
+                }
+            }
+        }
+        for key in gone {
+            ops.push(Op::Remove {
+                path: format!("/current/{key}"),
+            });
+            old.remove(&key);
+        }
+    }
+}
+
+/// Publishes changes, at most every [`PUBLISH_INTERVAL`].
+async fn publisher(weak: Weak<RefCell<Engine>>, mut kick: mpsc::UnboundedReceiver<()>) {
+    while kick.next().await.is_some() {
+        while let Ok(()) = kick.try_recv() {}
+        {
+            let Some(e) = weak.upgrade() else { return };
+            e.borrow_mut().publish();
+        }
+        Timer::after(PUBLISH_INTERVAL).await;
+    }
+}

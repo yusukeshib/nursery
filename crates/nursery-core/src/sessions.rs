@@ -4,17 +4,21 @@
 //! filters them ([`crate::filter`]) and turns them into the `$.sessions`
 //! data model with [`sidebar_items`].
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::reducer::one_line;
 use crate::transport::{RunSpec, SessionInfo, SessionRef};
+use crate::ui::data::const_str;
 
 /// babysit namespace of the pi RPC sessions nursery starts (and controls).
 pub const NAMESPACE: &str = "pi-rpc";
 
 /// What a session is, from its list row. Decides how nursery opens it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionKind {
     /// `pi --mode rpc` in namespace `pi-rpc` (how nursery starts sessions):
@@ -127,23 +131,96 @@ pub fn short_time(rfc3339: &str) -> String {
     }
 }
 
+const_str!(HostRowKind = "host");
+const_str!(SessionRowKind = "session");
+
+/// A row of `$.sessions`; `kind` picks the template.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SidebarItem<'a> {
+    Host(HostRow<'a>),
+    Session(SessionRow<'a>),
+}
+
+/// The heading of a host's section.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HostRow<'a> {
+    /// `host:<host>`.
+    key: String,
+    kind: HostRowKind,
+    host: &'a str,
+    /// The host as the sidebar names it (`This Mac`, node name, ...).
+    label: String,
+    /// The host is `local`.
+    local: bool,
+    /// The section is closed (its sessions are left out).
+    collapsed: bool,
+    /// The host's sessions that pass the filter, and whether there
+    /// are none.
+    count: usize,
+    empty: bool,
+}
+
+/// A session.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SessionRow<'a> {
+    /// `host/id`.
+    key: String,
+    kind: SessionRowKind,
+    /// deck (namespace pi-rpc), pi_rpc (another `pi --mode rpc`, e.g. a
+    /// pi-babysit subagent) or process (anything else).
+    session_kind: SessionKind,
+    /// One flag per kind.
+    deck: bool,
+    pi_rpc: bool,
+    process: bool,
+    /// nursery only reads this session (not deck).
+    read_only: bool,
+    host: &'a str,
+    id: &'a str,
+    /// Human-readable title (babysit 0.22.0 `run --title` / `babysit
+    /// title`), null without one.
+    title: Option<&'a str>,
+    /// The title, else the id.
+    label: &'a str,
+    namespace: Option<&'a str>,
+    /// The command line on one line (an exec wrapper is left out).
+    command: String,
+    /// Working directory, when babysit reports one (0.20.0 does not).
+    cwd: Option<&'a str>,
+    /// babysit state: running, exited, killed, ...
+    state: &'a str,
+    running: bool,
+    /// Ended on its own with a non-zero exit code (not killed).
+    failed: bool,
+    /// Stop applies (running, no confirmation pending).
+    can_stop: bool,
+    /// Stop was clicked once for this read-only session; the next Stop
+    /// kills it.
+    stop_pending: bool,
+    exit_code: Option<i64>,
+    /// RFC 3339 start time.
+    started_at: Option<&'a str>,
+    /// Start time as `YYYY-MM-DD HH:MM` (UTC).
+    started: Option<String>,
+    /// This is the open session.
+    selected: bool,
+    /// The babysit list row as is. Only when the definition reads it
+    /// (see ui-definition.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw: Option<&'a Value>,
+}
+
 /// The `$.sessions` rows, newest first. `selected` marks the open session,
-/// `stop_pending` the session whose Stop waits for its confirmation.
-///
-/// Each row: `key` (`host/id`), `kind` (`session`, for template matching),
-/// `session_kind` (`deck`, `pi_rpc`, `process`) with one flag per kind,
-/// `read_only`, `host`, `id`, `title` (null without one), `label` (the
-/// title, else the id), `namespace`, `command` (one line), `cwd`,
-/// `state`, `running`, `failed`, `can_stop`, `stop_pending`, `exit_code`,
-/// `started_at`, `started` (short form), `selected` and, with `with_raw`,
-/// `raw` (the babysit row; large, so only when a definition reads it, see
-/// [`crate::ui::DataUses`]).
+/// `stop_pending` the session whose Stop waits for its confirmation, and
+/// with `with_raw` each row has `raw` (the babysit row; large, so only
+/// when a definition reads it, see [`crate::ui::DataUses`]).
 pub fn session_rows<'a>(
     list: impl IntoIterator<Item = &'a SessionInfo>,
     selected: Option<&SessionRef>,
     stop_pending: Option<&SessionRef>,
     with_raw: bool,
-) -> Vec<Value> {
+) -> Vec<SessionRow<'a>> {
     let mut rows: Vec<&SessionInfo> = list.into_iter().collect();
     // RFC 3339 UTC timestamps sort as strings; rows without one go last.
     rows.sort_by(|a, b| {
@@ -158,42 +235,36 @@ pub fn session_rows<'a>(
             let is_selected = is(selected);
             let pending = is(stop_pending);
             let kind = classify(s);
-            let mut row = json!({
-                "key": format!("{}/{}", s.host, s.id),
-                "kind": "session",
-                "session_kind": kind.as_str(),
-                "deck": kind == SessionKind::Deck,
-                "pi_rpc": kind == SessionKind::PiRpc,
-                "process": kind == SessionKind::Process,
-                "read_only": kind.is_read_only(),
-                "host": s.host,
-                "id": s.id,
-                "title": s.title,
-                "label": s.title.as_deref().unwrap_or(&s.id),
-                "namespace": s.namespace,
-                "command": one_line(&command_text(&s.cmd), 60),
-                "cwd": s.cwd,
-                "state": s.state,
-                "running": s.is_running(),
+            SessionRow {
+                key: format!("{}/{}", s.host, s.id),
+                kind: SessionRowKind,
+                session_kind: kind,
+                deck: kind == SessionKind::Deck,
+                pi_rpc: kind == SessionKind::PiRpc,
+                process: kind == SessionKind::Process,
+                read_only: kind.is_read_only(),
+                host: &s.host,
+                id: &s.id,
+                title: s.title.as_deref(),
+                label: s.title.as_deref().unwrap_or(&s.id),
+                namespace: s.namespace.as_deref(),
+                command: one_line(&command_text(&s.cmd), 60),
+                cwd: s.cwd.as_deref(),
+                state: &s.state,
+                running: s.is_running(),
                 // Ended on its own with a non-zero status (not stopped by
                 // someone).
-                "failed": !s.is_running()
+                failed: !s.is_running()
                     && s.state != "killed"
                     && s.exit_code.is_some_and(|c| c != 0),
-                // Stop applies (running, no confirmation pending).
-                "can_stop": s.is_running() && !pending,
-                // Stop was clicked once for this read-only session; the
-                // next Stop kills it.
-                "stop_pending": pending,
-                "exit_code": s.exit_code,
-                "started_at": s.started_at,
-                "started": s.started_at.as_deref().map(short_time),
-                "selected": is_selected,
-            });
-            if with_raw {
-                row["raw"] = s.raw.clone();
+                can_stop: s.is_running() && !pending,
+                stop_pending: pending,
+                exit_code: s.exit_code,
+                started_at: s.started_at.as_deref(),
+                started: s.started_at.as_deref().map(short_time),
+                selected: is_selected,
+                raw: with_raw.then_some(&s.raw),
             }
-            row
         })
         .collect()
 }
@@ -211,17 +282,15 @@ pub fn host_label(host: &str) -> String {
 /// each followed by its sessions from `shown` (newest first) unless the host
 /// is in `collapsed`.
 ///
-/// A host item: `key` (`host:<host>`), `kind` (`host`), `host`, `label`
-/// ([`host_label`]), `local`, `collapsed`, `count` (its sessions in
-/// `shown`) and `empty`. Session items are the rows of [`session_rows`].
-pub fn sidebar_items(
-    shown: &[&SessionInfo],
-    hosts: &[String],
+/// Session items are the rows of [`session_rows`].
+pub fn sidebar_items<'a>(
+    shown: &[&'a SessionInfo],
+    hosts: &'a [String],
     collapsed: &[String],
     selected: Option<&SessionRef>,
     stop_pending: Option<&SessionRef>,
     with_raw: bool,
-) -> Vec<Value> {
+) -> Vec<SidebarItem<'a>> {
     let mut out = Vec::new();
     for host in hosts {
         let rows = session_rows(
@@ -231,18 +300,18 @@ pub fn sidebar_items(
             with_raw,
         );
         let is_collapsed = collapsed.contains(host);
-        out.push(json!({
-            "key": format!("host:{host}"),
-            "kind": "host",
-            "host": host,
-            "label": host_label(host),
-            "local": host == "local",
-            "collapsed": is_collapsed,
-            "count": rows.len(),
-            "empty": rows.is_empty(),
+        out.push(SidebarItem::Host(HostRow {
+            key: format!("host:{host}"),
+            kind: HostRowKind,
+            host,
+            label: host_label(host),
+            local: host == "local",
+            collapsed: is_collapsed,
+            count: rows.len(),
+            empty: rows.is_empty(),
         }));
         if !is_collapsed {
-            out.extend(rows);
+            out.extend(rows.into_iter().map(SidebarItem::Session));
         }
     }
     out
@@ -252,6 +321,13 @@ pub fn sidebar_items(
 mod tests {
     use super::*;
     use crate::transport::parse_list;
+    use serde_json::json;
+
+    fn values<T: Serialize>(rows: Vec<T>) -> Vec<Value> {
+        rows.iter()
+            .map(|r| serde_json::to_value(r).unwrap())
+            .collect()
+    }
 
     #[test]
     fn sidebar_groups_sessions_by_host() {
@@ -265,7 +341,7 @@ mod tests {
         .unwrap();
         let shown: Vec<&SessionInfo> = list.iter().collect();
         let hosts = vec!["local".to_owned(), "ts://a".to_owned(), "ts://b".to_owned()];
-        let items = sidebar_items(&shown, &hosts, &[], None, None, true);
+        let items = values(sidebar_items(&shown, &hosts, &[], None, None, true));
         let keys: Vec<&str> = items.iter().map(|i| i["key"].as_str().unwrap()).collect();
         assert_eq!(
             keys,
@@ -283,7 +359,14 @@ mod tests {
         assert_eq!(items[2]["count"], 2);
         assert_eq!(items[5]["empty"], true);
 
-        let items = sidebar_items(&shown, &hosts, &["ts://a".to_owned()], None, None, true);
+        let items = values(sidebar_items(
+            &shown,
+            &hosts,
+            &["ts://a".to_owned()],
+            None,
+            None,
+            true,
+        ));
         let keys: Vec<&str> = items.iter().map(|i| i["key"].as_str().unwrap()).collect();
         assert_eq!(
             keys,
@@ -305,9 +388,9 @@ mod tests {
         .unwrap();
         let sel = SessionRef::new("ts://a", "old");
         let pending = SessionRef::new("local", "new");
-        let rows = session_rows(&list, Some(&sel), Some(&pending), true);
+        let rows = values(session_rows(&list, Some(&sel), Some(&pending), true));
         assert!(
-            session_rows(&list, None, None, false)[0]
+            values(session_rows(&list, None, None, false))[0]
                 .get("raw")
                 .is_none()
         );
@@ -425,7 +508,7 @@ mod tests {
     #[test]
     fn recorded_list_has_every_kind() {
         let list = parse_list(ALL_KINDS).unwrap();
-        let rows = session_rows(&list, None, None, true);
+        let rows = values(session_rows(&list, None, None, true));
         let kind_of =
             |id: &str| rows.iter().find(|r| r["id"] == id).unwrap()["session_kind"].clone();
         assert_eq!(kind_of("d632eb0a"), "deck");

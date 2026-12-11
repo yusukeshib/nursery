@@ -7,7 +7,7 @@
 //! an empty `char`. Colors and attributes are ignored here.
 
 use anyhow::{Context as _, Result, anyhow};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
@@ -105,18 +105,6 @@ impl Screen {
             .map_or(0, |i| i + 1);
         self.lines[..end].join("\n")
     }
-
-    /// `$.screen` for bindings (without the view's own fields).
-    pub fn to_value(&self) -> Value {
-        json!({
-            "text": self.text(),
-            "cols": self.cols,
-            "rows": self.rows,
-            "seq": self.seq,
-            "hash": self.hash,
-            "alternate": self.alternate,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -139,7 +127,7 @@ mod tests {
         assert_eq!(s.seq, Some(7));
         assert_eq!(s.hash.as_deref(), Some("ab"));
         assert_eq!(s.cursor, Some((2, 0)));
-        assert_eq!(s.to_value()["text"], "hi\n  \u{754c}x");
+        assert_eq!(s.text(), "hi\n  \u{754c}x");
     }
 
     #[test]

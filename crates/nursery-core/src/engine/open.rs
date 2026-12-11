@@ -1,0 +1,917 @@
+//! The open session: how it opens (by kind and liveness), its driver and
+//! the updates it applies, and the actions on it (commands, view, load
+//! earlier).
+//!
+//! One session is open at a time ([`Engine::open`]). What it holds besides
+//! its connection, driver and transcript depends on how it was opened
+//! ([`Body`]), so no field is there for a kind it does not apply to.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use async_executor::Task;
+use async_io::Timer;
+use futures::StreamExt as _;
+use futures::channel::{mpsc, oneshot};
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::{Engine, Reply};
+use crate::framing::Frame;
+use crate::protocol::{Line, StreamingBehavior, command};
+use crate::reducer::{NoticeLevel, Transcript, apply};
+use crate::screen::Screen;
+use crate::sessions::{SessionKind, classify};
+use crate::sync::{Command, ConnState, Update, gap_source, line_source, run_session};
+use crate::tail::{LogBuffer, TRANSCRIPT_STEP_BYTES, TailMode, fetch_earlier, run_tail};
+use crate::transport::{SessionInfo, SessionRef, SessionStatus, Transport as _};
+
+/// How often the Screen view takes a screenshot.
+const SCREEN_INTERVAL: Duration = Duration::from_secs(1);
+/// How long opening a session waits for its row in the session list.
+/// (Short in tests, where every host has reported at once.)
+const PENDING_OPEN_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(15)
+};
+/// While a read-only backlog is replayed: how often its progress is shown.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The open session's view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum View {
+    Transcript,
+    Log,
+    Screen,
+}
+
+impl View {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            View::Transcript => "transcript",
+            View::Log => "log",
+            View::Screen => "screen",
+        }
+    }
+}
+
+/// The open session's connection, shown through `$.session`.
+#[derive(Debug, Clone)]
+pub struct Connection {
+    pub host: String,
+    pub id: String,
+    pub kind: SessionKind,
+    /// Opened with the deck driver (attached; commands can be written). A
+    /// deck session that no longer runs is opened read-only (replayed).
+    pub control: bool,
+    pub state: ConnState,
+    pub offset: u64,
+    /// While replaying the backlog of a read-only session: the start of the
+    /// replay and the output size when reading began. Cleared once the
+    /// offset reaches the end; until then the view is not redrawn per batch.
+    pub catch_up: Option<(u64, u64)>,
+}
+
+impl Connection {
+    pub fn new(session: &SessionRef, kind: SessionKind, control: bool) -> Self {
+        Self {
+            host: session.host.clone(),
+            id: session.id.clone(),
+            kind,
+            control,
+            state: ConnState::Connecting,
+            offset: 0,
+            catch_up: None,
+        }
+    }
+
+    /// Replay progress in percent while catching up.
+    pub(super) fn loading_percent(&self) -> Option<u64> {
+        let (start, end) = self.catch_up?;
+        let total = end.saturating_sub(start).max(1);
+        Some(self.offset.saturating_sub(start).min(total) * 100 / total)
+    }
+
+    pub fn session_ref(&self) -> SessionRef {
+        SessionRef::new(self.host.clone(), self.id.clone())
+    }
+
+    /// Synced and attached (deck) or reading (read-only kinds).
+    pub fn is_live(&self) -> bool {
+        self.state == ConnState::Live
+    }
+}
+
+/// The open session.
+pub(super) struct OpenSession {
+    pub(super) session: SessionRef,
+    pub(super) conn: Connection,
+    /// `None` without a transport (`ui render`), and once closed.
+    pub(super) driver: Option<Driver>,
+    /// What the session shows as a transcript: its records (pi sessions)
+    /// and, for every kind, its connection and command notices.
+    pub(super) transcript: Transcript,
+    pub(super) body: Body,
+    /// Last progress redraw while replaying a read-only backlog.
+    last_progress: Option<Instant>,
+}
+
+/// What an open session holds for the way it was opened.
+pub(super) enum Body {
+    /// A deck session that runs, attached: commands are written to it.
+    Deck {
+        /// To the driver, which writes them while attached.
+        commands: mpsc::UnboundedSender<Command>,
+    },
+    /// A read-only transcript replayed from the session's output, with
+    /// load earlier: `pi_rpc` sessions, and deck sessions that do not run
+    /// (or when the engine only observes). Nothing can be written to it.
+    Replay(Replay),
+    /// A process: read-only Log and Screen views.
+    Process(Process),
+}
+
+/// See [`Body::Replay`].
+#[derive(Default)]
+pub(super) struct Replay {
+    /// What the transcript was built from, to rebuild it (notices and the
+    /// session's end included) when earlier output is loaded.
+    pub(super) history: History,
+    /// Where the transcript's output starts, when it does not start at
+    /// byte 0 (`$.current.items` has an `earlier` row first).
+    pub(super) from: Option<u64>,
+    /// Earlier output being read.
+    pub(super) loading: Option<Task<()>>,
+    /// How far the items of `$.current.items` moved down by loading earlier
+    /// output since the session opened (`$.current.prepended`; negative
+    /// when only the `earlier` row went): clients keep their scroll
+    /// position with it.
+    pub(super) prepended: i64,
+}
+
+/// See [`Body::Process`].
+pub(super) struct Process {
+    pub(super) view: ProcessView,
+    pub(super) log: LogBuffer,
+    pub(super) screen: Option<Screen>,
+    pub(super) screen_error: Option<String>,
+    /// Takes screenshots while the Screen view is shown (and the driver
+    /// runs).
+    pub(super) poller: Option<Task<()>>,
+}
+
+/// A process's view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProcessView {
+    Log,
+    Screen,
+}
+
+impl Body {
+    /// The body of a session opened with `conn`.
+    fn new(conn: &Connection, commands: Option<mpsc::UnboundedSender<Command>>) -> Self {
+        if conn.control {
+            // Without a driver (`ui render`): nothing reads the commands.
+            let commands = commands.unwrap_or_else(|| mpsc::unbounded().0);
+            Body::Deck { commands }
+        } else if conn.kind == SessionKind::Process {
+            Body::Process(Process {
+                view: ProcessView::Log,
+                log: LogBuffer::default(),
+                screen: None,
+                screen_error: None,
+                poller: None,
+            })
+        } else {
+            Body::Replay(Replay::default())
+        }
+    }
+
+    /// The view `$.session.view` shows.
+    pub(super) fn view(&self) -> View {
+        match self {
+            Body::Process(p) => match p.view {
+                ProcessView::Log => View::Log,
+                ProcessView::Screen => View::Screen,
+            },
+            Body::Deck { .. } | Body::Replay(_) => View::Transcript,
+        }
+    }
+}
+
+impl OpenSession {
+    /// A session shown without a driver (`ui render`): `conn` with
+    /// `transcript`.
+    pub(super) fn detached(conn: Connection, transcript: Transcript) -> Self {
+        Self {
+            session: conn.session_ref(),
+            body: Body::new(&conn, None),
+            conn,
+            driver: None,
+            transcript,
+            last_progress: None,
+        }
+    }
+
+    /// The tasks it runs (to drop them).
+    pub(super) fn into_tasks(self) -> Vec<Task<()>> {
+        let mut tasks = Vec::new();
+        if let Some(d) = self.driver {
+            tasks.extend([d.run, d.pump]);
+        }
+        match self.body {
+            Body::Replay(r) => tasks.extend(r.loading),
+            Body::Process(p) => tasks.extend(p.poller),
+            Body::Deck { .. } => {}
+        }
+        tasks
+    }
+
+    pub(super) fn replay(&self) -> Option<&Replay> {
+        match &self.body {
+            Body::Replay(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    fn replay_mut(&mut self) -> Option<&mut Replay> {
+        match &mut self.body {
+            Body::Replay(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    pub(super) fn process(&self) -> Option<&Process> {
+        match &self.body {
+            Body::Process(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    fn process_mut(&mut self) -> Option<&mut Process> {
+        match &mut self.body {
+            Body::Process(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+/// The running driver of the open session.
+pub(super) struct Driver {
+    /// Tells the driver that the session's row says it ended (taken once
+    /// sent).
+    end: Option<oneshot::Sender<SessionStatus>>,
+    /// Set when the driver has returned (session exited, or an error).
+    pub(super) done: Rc<Cell<bool>>,
+    run: Task<()>,
+    /// Applies the driver's updates.
+    pump: Task<()>,
+}
+
+impl Engine {
+    /// The open session's ref.
+    pub(super) fn current_ref(&self) -> Option<SessionRef> {
+        self.open.as_ref().map(|o| o.session.clone())
+    }
+
+    /// The kind of `session` from its list row. Sessions not in the list are
+    /// treated as processes (read-only), so nursery never writes to a
+    /// session it cannot classify.
+    pub(super) fn kind_of(&self, session: &SessionRef) -> SessionKind {
+        self.list
+            .row(session)
+            .map(classify)
+            .or_else(|| {
+                self.open
+                    .as_ref()
+                    .filter(|o| o.session == *session)
+                    .map(|o| o.conn.kind)
+            })
+            .unwrap_or(SessionKind::Process)
+    }
+
+    /// Keeps the open session in line with its row: a session opened before
+    /// its row arrived reopens when the row gives another kind, and a
+    /// driver still reading is told when the row says the session ended (a
+    /// dead session's output never ends on its own).
+    pub(super) fn follow_open_row(&mut self) {
+        let Some(open) = &self.open else { return };
+        let Some(row) = self.list.row(&open.session) else {
+            return;
+        };
+        let kind = classify(row);
+        let ended = row.ended_status();
+        if kind != open.conn.kind {
+            let session = open.session.clone();
+            self.open_session_as(session, kind);
+            return;
+        }
+        if let Some(status) = ended
+            && let Some(driver) = self.open.as_mut().and_then(|o| o.driver.as_mut())
+            && let Some(end) = driver.end.take()
+        {
+            let _ = end.send(status);
+        }
+    }
+
+    /// Reopens the session opened last once the list shows it. Hosts
+    /// report separately, so it waits up to [`PENDING_OPEN_TIMEOUT`] for its
+    /// row; a session no longer listed is not opened.
+    pub(super) fn restore_session(&mut self) {
+        let Some(session) = self.list.last_session.clone() else {
+            return;
+        };
+        if self.open.is_some() || self.pending_open.is_some() {
+            return;
+        }
+        if self.list.is_listed(&session) {
+            return self.open_session(session);
+        }
+        self.pending_restore = Some(session.clone());
+        self.spawn_task(|weak| async move {
+            Timer::after(PENDING_OPEN_TIMEOUT).await;
+            let Some(e) = weak.upgrade() else { return };
+            let mut e = e.borrow_mut();
+            if e.pending_restore.as_ref() == Some(&session) {
+                e.pending_restore = None;
+            }
+        })
+        .detach();
+    }
+
+    /// Opens `session` with the kind of its list row (see [`Self::kind_of`]),
+    /// once the first list has arrived.
+    pub(super) fn open_session(&mut self, session: SessionRef) {
+        // Any open replaces a pending restore.
+        self.pending_restore = None;
+        // Its kind comes from its list row. Each host's list arrives on its
+        // own, so a session not listed yet waits for its row, up to
+        // PENDING_OPEN_TIMEOUT (then it opens as what the list says now).
+        // One timer per open: asking again while it waits starts no other.
+        // When the row arrives later with another kind, the session reopens
+        // as that (see `follow_open_row`).
+        if self.transport.is_some() && !self.list.is_listed(&session) {
+            if self.pending_open.as_ref().map(|(s, _)| s) == Some(&session) {
+                return;
+            }
+            self.pending_open_seq += 1;
+            let seq = self.pending_open_seq;
+            self.pending_open = Some((session.clone(), seq));
+            self.spawn_task(|weak| async move {
+                Timer::after(PENDING_OPEN_TIMEOUT).await;
+                let Some(e) = weak.upgrade() else { return };
+                let mut e = e.borrow_mut();
+                if e.pending_open.as_ref().map(|(_, n)| *n) == Some(seq) {
+                    e.pending_open = None;
+                    let kind = e.kind_of(&session);
+                    e.open_session_as(session, kind);
+                    e.mark();
+                }
+            })
+            .detach();
+            return;
+        }
+        self.pending_open = None;
+        let kind = self.kind_of(&session);
+        self.open_session_as(session, kind);
+    }
+
+    /// Opens `session` as `kind`, replacing the open one: a deck session
+    /// that runs (by its row) with the deck driver, anything else
+    /// read-only. Opening the open session again only reconnects when its
+    /// driver has stopped or it would now open as another kind.
+    pub(super) fn open_session_as(&mut self, session: SessionRef, kind: SessionKind) {
+        // Liveness comes from the row (`babysit status` says running for a
+        // dead session). A session without a row is taken as running.
+        let ended = self.list.row(&session).and_then(SessionInfo::ended_status);
+        let control = kind == SessionKind::Deck && ended.is_none() && !self.observe_only;
+        // A deck session that ends while open keeps its driver (told by
+        // `follow_open_row`) and its transcript.
+        if self.open.as_ref().is_some_and(|o| {
+            o.session == session
+                && o.conn.kind == kind
+                && o.driver.as_ref().is_some_and(|d| !d.done.get())
+        }) {
+            return;
+        }
+        self.close_session();
+        self.pending_restore = None;
+        if self.list.last_session.as_ref() != Some(&session) {
+            self.list.last_session = Some(session.clone());
+            self.save_state();
+        }
+        let Some(transport) = self.transport.clone() else {
+            self.notify(
+                NoticeLevel::Error,
+                "cannot open sessions here (no transport)",
+            );
+            return self.mark();
+        };
+        let conn = Connection::new(&session, kind, control);
+        let (up_tx, mut up_rx) = mpsc::unbounded();
+        let target = session.clone();
+        let done = Rc::new(Cell::new(false));
+        let done_flag = done.clone();
+        let (end_tx, end_rx) = oneshot::channel();
+        // Known to have ended: the driver reads what is there and stops.
+        let end = match ended {
+            Some(status) => {
+                let _ = end_tx.send(status);
+                None
+            }
+            None => Some(end_tx),
+        };
+        let (commands, run) = if control {
+            let (cmd_tx, cmd_rx) = mpsc::unbounded();
+            let run = self.ex.spawn(async move {
+                if let Err(e) = run_session(&transport, target, cmd_rx, end_rx, up_tx).await {
+                    eprintln!("nursery: session driver: {e:#}");
+                }
+                done_flag.set(true);
+            });
+            (Some(cmd_tx), run)
+        } else {
+            let mode = if kind == SessionKind::Process {
+                TailMode::Log
+            } else {
+                TailMode::Transcript
+            };
+            let run = self.ex.spawn(async move {
+                if let Err(e) = run_tail(&transport, target, mode, end_rx, up_tx).await {
+                    eprintln!("nursery: read-only driver: {e:#}");
+                }
+                done_flag.set(true);
+            });
+            (None, run)
+        };
+        let pump = self.spawn_task(|weak| async move {
+            while let Some(u) = up_rx.next().await {
+                // Apply everything available as one batch.
+                let mut batch = vec![u];
+                while let Ok(u) = up_rx.try_recv() {
+                    batch.push(u);
+                }
+                let Some(e) = weak.upgrade() else { break };
+                e.borrow_mut().apply_updates(batch);
+            }
+        });
+        self.open = Some(OpenSession {
+            session,
+            body: Body::new(&conn, commands),
+            conn,
+            driver: Some(Driver {
+                end,
+                done,
+                run,
+                pump,
+            }),
+            transcript: Transcript::new(),
+            last_progress: None,
+        });
+        self.mark();
+    }
+
+    /// Ends the open session's driver (and its screenshots). The session
+    /// keeps running.
+    pub(super) fn close_session(&mut self) {
+        // Closing the command channel makes `run_session` return; dropping
+        // its task also cancels it while it waits elsewhere (status,
+        // reconnect delay). Either way the attachment is dropped, which kills
+        // the attach process. The pump goes too, so late updates of the old
+        // session never reach the new transcript.
+        if let Some(open) = &mut self.open {
+            open.driver = None;
+            if let Some(p) = open.process_mut() {
+                p.poller = None;
+            }
+        }
+    }
+
+    /// Applies a batch of session updates.
+    pub(super) fn apply_updates(&mut self, updates: Vec<Update>) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let OpenSession {
+            conn,
+            transcript,
+            body,
+            last_progress,
+            ..
+        } = open;
+        for u in &updates {
+            match (u, &mut *body) {
+                (
+                    Update::Tail {
+                        start,
+                        output_bytes,
+                    },
+                    body,
+                ) => {
+                    conn.state = ConnState::Live;
+                    conn.catch_up = (*output_bytes > *start).then_some((*start, *output_bytes));
+                    if let Body::Replay(r) = body {
+                        r.from = (*start > 0).then_some(*start);
+                    }
+                }
+                (Update::Frame { bytes, start }, Body::Replay(r)) => {
+                    r.history.push_line(bytes, *start)
+                }
+                (Update::Notice { .. } | Update::State(_), Body::Replay(r)) => {
+                    r.history.push_other(transcript.source(), u.clone());
+                }
+                (Update::Reset { .. }, _) => conn.state = ConnState::Live,
+                (Update::Offset(o), _) => conn.offset = *o,
+                (Update::LogLine(text), Body::Process(p)) => p.log.push(text.clone()),
+                _ => {}
+            }
+            if let Update::State(s) = u {
+                conn.state = s.clone();
+            }
+            u.apply_to(transcript);
+        }
+        // Replaying the backlog: publishing per batch scrolled the
+        // transcript through the whole history for seconds. Publish only a
+        // progress status (throttled) until the offset reaches the output
+        // size at open, then the whole transcript once.
+        if let Some((_, end)) = conn.catch_up {
+            let exited = updates.iter().any(|u| {
+                matches!(
+                    u,
+                    Update::State(ConnState::Exited(_)) | Update::State(ConnState::Error(_))
+                )
+            });
+            if conn.offset < end && !exited {
+                let now = Instant::now();
+                if last_progress.is_none_or(|t| now.duration_since(t) >= PROGRESS_INTERVAL) {
+                    *last_progress = Some(now);
+                    self.mark();
+                }
+                return;
+            }
+            conn.catch_up = None;
+            *last_progress = None;
+        }
+        self.mark();
+    }
+
+    /// Reads the output before what a read-only transcript shows (one
+    /// [`TRANSCRIPT_STEP_BYTES`] step) and rebuilds the transcript with it.
+    /// The reply comes when it is shown (or failed, or not possible).
+    pub(super) fn load_earlier(&mut self, reply: Reply) {
+        let (Some(transport), Some(open)) = (self.transport.clone(), self.open.as_ref()) else {
+            return self.done(reply, Ok(json!({})));
+        };
+        let (Some(until), None) = (
+            open.replay().and_then(|r| r.from),
+            open.replay().and_then(|r| r.loading.as_ref()),
+        ) else {
+            return self.done(reply, Ok(json!({})));
+        };
+        if open.conn.catch_up.is_some() {
+            return self.done(reply, Ok(json!({})));
+        }
+        let session = open.session.clone();
+        let from = until.saturating_sub(TRANSCRIPT_STEP_BYTES);
+        let task = self.spawn_task(|weak| async move {
+            let r = fetch_earlier(&transport, &session, from, until).await;
+            let Some(e) = weak.upgrade() else { return };
+            let mut e = e.borrow_mut();
+            // The task belongs to the open session's replay: another
+            // session opened meanwhile would have dropped it.
+            let Some(replay) = e
+                .open
+                .as_mut()
+                .filter(|o| o.session == session)
+                .and_then(OpenSession::replay_mut)
+            else {
+                return e.done(reply, Ok(json!({})));
+            };
+            replay.loading = None;
+            if replay.from != Some(until) {
+                return e.done(reply, Ok(json!({})));
+            }
+            let result = match r {
+                Ok(frames) => {
+                    e.prepend_history(frames, from);
+                    Ok(json!({}))
+                }
+                Err(err) => {
+                    let text = format!("loading earlier output failed: {err:#}");
+                    e.notify(NoticeLevel::Error, text.clone());
+                    Err(text)
+                }
+            };
+            e.done(reply, result);
+        });
+        if let Some(replay) = self.open.as_mut().and_then(OpenSession::replay_mut) {
+            replay.loading = Some(task);
+        }
+        self.mark();
+    }
+
+    /// Rebuilds a replayed transcript with the lines of `frames` (the output
+    /// from `from`) in front: the earlier lines, then every update it was
+    /// built from, so notices and the session's end stay. Items keep their
+    /// keys (they derive from the offsets of their lines), and
+    /// `$.current.prepended` grows by exactly how far the items shown
+    /// before moved in `$.current.items`.
+    pub(super) fn prepend_history(&mut self, frames: Vec<Frame>, from: u64) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let OpenSession {
+            transcript, body, ..
+        } = open;
+        let Body::Replay(replay) = body else {
+            return;
+        };
+        // `$.current.items` had the `earlier` row first.
+        let old_keys: Vec<u64> = transcript.items.iter().map(|i| i.key).collect();
+        replay.history.prepend(&frames);
+        let mut t = Transcript::new();
+        t.set_source(gap_source(from));
+        replay.history.replay(&mut t);
+        replay.from = (from > 0).then_some(from);
+        let new_first = i64::from(replay.from.is_some());
+        let new_index: HashMap<u64, usize> = t
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (item.key, i))
+            .collect();
+        let row = |i: usize| i64::try_from(i).unwrap_or(i64::MAX);
+        let shift = old_keys
+            .iter()
+            .enumerate()
+            .find_map(|(i, k)| Some(row(*new_index.get(k)?) + new_first - (row(i) + 1)))
+            .unwrap_or(row(t.items.len()) + new_first - (row(old_keys.len()) + 1));
+        replay.prepended += shift;
+        *transcript = t;
+        self.mark();
+    }
+
+    /// Sends a pi command to the open (deck) session. The reply comes once
+    /// the driver wrote it (or failed to). Refused, never queued, while the
+    /// session is not live (connecting, reconnecting, exited) or read-only:
+    /// nothing is ever written to a read-only session. A refusal or failure
+    /// is shown as a notice in the session's transcript (where the command
+    /// would have shown its effect). An `extension_ui_response` marks its
+    /// dialog as answered once written.
+    pub(super) fn send(&mut self, cmd: Value, reply: Reply) {
+        let ty = cmd
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("command")
+            .to_owned();
+        let Some(open) = self.open.as_mut() else {
+            return self.done(reply, Err(format!("no session is open: {ty} not sent")));
+        };
+        let refused = match &open.body {
+            _ if !open.conn.control => Some(format!("read-only session: {ty} not sent")),
+            _ if !open.conn.is_live() => Some(format!(
+                "not connected ({}): {ty} not sent",
+                open.conn.status().1
+            )),
+            Body::Deck { commands } => {
+                let (command, written) = Command::new(cmd.clone());
+                match commands.unbounded_send(command) {
+                    Ok(()) => return self.sending(cmd, ty, written, reply),
+                    Err(_) => Some(format!("not connected: {ty} not sent")),
+                }
+            }
+            Body::Replay(_) | Body::Process(_) => Some(format!("not connected: {ty} not sent")),
+        };
+        let text = refused.expect("sent or refused");
+        open.transcript
+            .push_notice(NoticeLevel::Warning, text.clone());
+        self.done(reply, Err(text))
+    }
+
+    /// Waits for a command given to the driver to be written, then replies.
+    fn sending(
+        &mut self,
+        cmd: Value,
+        ty: String,
+        written: oneshot::Receiver<Result<(), String>>,
+        reply: Reply,
+    ) {
+        let session = self.current_ref();
+        let prompt = (ty == "prompt")
+            .then(|| {
+                cmd.get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .flatten();
+        self.spawn_task(|weak| async move {
+            let r = written
+                .await
+                .unwrap_or_else(|_| Err("not connected: not sent".into()));
+            let Some(e) = weak.upgrade() else { return };
+            let mut e = e.borrow_mut();
+            // Another session was opened meanwhile: its transcript is not
+            // this one's.
+            let still_open = e.current_ref() == session;
+            let transcript = e
+                .open
+                .as_mut()
+                .filter(|_| still_open)
+                .map(|o| &mut o.transcript);
+            let result = match r {
+                Ok(()) => {
+                    if let Some(t) = transcript
+                        && ty == "extension_ui_response"
+                        && let Some(id) = cmd.get("id").and_then(Value::as_str)
+                    {
+                        t.extension_ui_responded(id, &cmd);
+                    }
+                    if let (Some(text), Some(s)) = (prompt, session) {
+                        e.title_from_prompt(s, &text);
+                    }
+                    Ok(json!({}))
+                }
+                Err(why) => {
+                    let text = format!("{ty} not sent: {why}");
+                    if let Some(t) = transcript {
+                        t.push_notice(NoticeLevel::Warning, text.clone());
+                    }
+                    Err(text)
+                }
+            };
+            e.done(reply, result);
+        })
+        .detach();
+    }
+
+    /// Sends a prompt (a steer while pi streams). The reply comes once it
+    /// is written; the client keeps the text until then, and on failure.
+    pub(super) fn send_prompt(&mut self, text: &str, reply: Reply) {
+        if text.trim().is_empty() {
+            return self.done(reply, Err("send_prompt: empty prompt".into()));
+        }
+        let streaming = self.open.as_ref().is_some_and(|o| o.transcript.streaming);
+        let behavior = streaming.then_some(StreamingBehavior::Steer);
+        self.send(command::prompt(text, behavior), reply)
+    }
+
+    /// Switches the open session's view. Log and Screen exist for processes
+    /// only; the Screen view polls screenshots while shown.
+    pub(super) fn set_view(&mut self, view: &str) -> Result<(), String> {
+        let Some(open) = self.open.as_mut() else {
+            return self.fail("set_view: no session is open");
+        };
+        let has_driver = open.driver.is_some();
+        let session = open.session.clone();
+        let kind = open.conn.kind;
+        let p = match (&mut open.body, view) {
+            (Body::Deck { .. } | Body::Replay(_), "transcript") => return Ok(()),
+            (Body::Process(p), "log") => {
+                p.view = ProcessView::Log;
+                p
+            }
+            (Body::Process(p), "screen") => {
+                p.view = ProcessView::Screen;
+                p
+            }
+            (_, v) => {
+                let kind = kind.as_str();
+                return self.fail(format!("set_view: no `{v}` view for {kind} sessions"));
+            }
+        };
+        let Some(transport) = self.transport.clone().filter(|_| has_driver) else {
+            return Ok(());
+        };
+        if p.view != ProcessView::Screen {
+            p.poller = None;
+            return Ok(());
+        }
+        if p.poller.is_some() {
+            return Ok(());
+        }
+        let poller = self.spawn_task(|weak| async move {
+            loop {
+                let r = transport.screenshot(&session).await;
+                let failed = r.is_err();
+                {
+                    let Some(e) = weak.upgrade() else { return };
+                    let mut e = e.borrow_mut();
+                    // The poller belongs to the open process: another
+                    // session opened meanwhile would have dropped it.
+                    if let Some(p) = e.open.as_mut().and_then(OpenSession::process_mut) {
+                        match r {
+                            Ok(screen) => {
+                                p.screen = Some(screen);
+                                p.screen_error = None;
+                            }
+                            Err(err) => {
+                                p.screen_error = Some(format!("screenshot failed: {err:#}"))
+                            }
+                        }
+                    }
+                    e.mark();
+                }
+                let delay = if failed {
+                    SCREEN_INTERVAL * 3
+                } else {
+                    SCREEN_INTERVAL
+                };
+                Timer::after(delay).await;
+            }
+        });
+        if let Some(p) = self.open.as_mut().and_then(OpenSession::process_mut) {
+            p.poller = Some(poller);
+        }
+        Ok(())
+    }
+}
+
+/// What a replayed transcript was built from ([`Replay::history`]), in
+/// order, to rebuild it with earlier output in front.
+#[derive(Debug, Default)]
+pub(super) struct History {
+    /// The lines as read, each followed by a LF (see [`history_lines`]):
+    /// parsed again to rebuild. Raw bytes take a fraction of the memory of
+    /// parsed lines (a quarter to a sixth).
+    pub(super) bytes: Vec<u8>,
+    /// Where each line starts in the output (its items' keys derive from
+    /// it).
+    starts: Vec<u64>,
+    /// The other updates (notices, connection states).
+    others: Vec<HistoryOther>,
+}
+
+/// An update of [`History`] that is not a line.
+#[derive(Debug)]
+struct HistoryOther {
+    /// Applied after this many lines.
+    lines: usize,
+    /// The transcript's key source when it was applied.
+    source: u64,
+    update: Update,
+}
+
+impl History {
+    fn push_line(&mut self, bytes: &[u8], start: u64) {
+        self.bytes.extend_from_slice(bytes);
+        self.bytes.push(b'\n');
+        self.starts.push(start);
+    }
+
+    fn push_other(&mut self, source: u64, update: Update) {
+        self.others.push(HistoryOther {
+            lines: self.starts.len(),
+            source,
+            update,
+        });
+    }
+
+    /// Puts the lines of `frames` (earlier output) in front.
+    fn prepend(&mut self, frames: &[Frame]) {
+        let earlier: usize = frames.iter().map(|f| f.bytes.len() + 1).sum();
+        let mut bytes = Vec::with_capacity(earlier + self.bytes.len());
+        for f in frames {
+            bytes.extend_from_slice(&f.bytes);
+            bytes.push(b'\n');
+        }
+        bytes.append(&mut self.bytes);
+        self.bytes = bytes;
+        let mut starts: Vec<u64> = frames.iter().map(|f| f.start).collect();
+        starts.append(&mut self.starts);
+        self.starts = starts;
+        for o in &mut self.others {
+            o.lines += frames.len();
+        }
+    }
+
+    /// Applies every update to `t`, in order, each with the key source it
+    /// had.
+    fn replay(&self, t: &mut Transcript) {
+        let mut others = self.others.iter().peekable();
+        let mut apply_others = |t: &mut Transcript, upto: usize| {
+            while let Some(o) = others.next_if(|o| o.lines <= upto) {
+                t.set_source(o.source);
+                o.update.apply_to(t);
+            }
+        };
+        for (i, (line, start)) in history_lines(&self.bytes).zip(&self.starts).enumerate() {
+            apply_others(t, i);
+            // As `Update::Frame` applies it.
+            t.set_source(line_source(*start));
+            apply(t, &Line::parse(line));
+        }
+        apply_others(t, usize::MAX);
+    }
+}
+
+/// The lines of [`History::bytes`] (each is followed by a LF).
+fn history_lines(history: &[u8]) -> impl Iterator<Item = &[u8]> {
+    history
+        .split_inclusive(|b| *b == b'\n')
+        .map(|l| &l[..l.len() - 1])
+}

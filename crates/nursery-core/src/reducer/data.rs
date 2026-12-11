@@ -1,0 +1,631 @@
+//! The transcript as the data model shows it (`$.current`): typed views of
+//! the items and of the transcript's state. They serialize to `$` and give
+//! the data model schema (`ui::data`) its types, so the two cannot differ.
+//!
+//! Every item has `key` and `kind` first, in that order, then its fields.
+//! Optional raw fields ([`DataUses`]) are left out (not `null`) unless the
+//! client's definition reads them.
+
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_json::Value;
+
+use super::{
+    Block, ExtensionState, Item, ItemBody, NoticeLevel, Queue, ToolItem, ToolPhase, Transcript,
+    cap_lines, edit_diff, format_duration, one_line, result_content_text, tool_kind, tool_summary,
+};
+use crate::ui::DataUses;
+use crate::ui::data::const_str;
+
+/// `null`, for fields that borrow a value that may be absent.
+static NULL: Value = Value::Null;
+
+const_str!(UserKind = "user");
+const_str!(AssistantKind = "assistant");
+const_str!(MessageKind = "message");
+const_str!(ToolKind = "tool");
+const_str!(ExtensionUiKind = "extension_ui");
+const_str!(RawKind = "raw");
+const_str!(TextKind = "text");
+const_str!(NoticeKind = "notice");
+const_str!(TextBlockType = "text");
+const_str!(ThinkingBlockType = "thinking");
+const_str!(ToolCallBlockType = "toolCall");
+
+/// A transcript item; `kind` picks the template and decides the other
+/// fields. `key` is stable.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ItemData<'a> {
+    User(UserItem<'a>),
+    Assistant(AssistantItem<'a>),
+    Message(MessageItem<'a>),
+    Tool(Box<ToolItemData<'a>>),
+    ExtensionUi(ExtensionUiItem<'a>),
+    Raw(RawItem<'a>),
+    Text(TextItem<'a>),
+    Notice(NoticeItem<'a>),
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UserItem<'a> {
+    key: u64,
+    kind: UserKind,
+    text: &'a str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AssistantItem<'a> {
+    key: u64,
+    kind: AssistantKind,
+    /// Has text, thinking or an error, or is streaming (false for a
+    /// message that only holds tool calls).
+    has_content: bool,
+    text: String,
+    thinking: String,
+    /// The content blocks (`{type: text|thinking|toolCall, ...}`).
+    /// Only when the definition reads them (see ui-definition.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocks: Option<Vec<BlockData<'a>>>,
+    /// Still streaming.
+    streaming: bool,
+    /// Created mid-stream before its message_start was seen.
+    placeholder: bool,
+    stop_reason: Option<&'a str>,
+    error: Option<&'a str>,
+}
+
+/// A content block of an assistant message.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum BlockData<'a> {
+    Text {
+        #[serde(rename = "type")]
+        block_type: TextBlockType,
+        text: &'a str,
+    },
+    Thinking {
+        #[serde(rename = "type")]
+        block_type: ThinkingBlockType,
+        text: &'a str,
+    },
+    ToolCall {
+        #[serde(rename = "type")]
+        block_type: ToolCallBlockType,
+        id: &'a str,
+        name: &'a str,
+        /// The argument JSON text.
+        arguments: &'a str,
+    },
+    /// Any other block, as pi sent it.
+    Other(&'a Value),
+}
+
+/// Another message (system, bashExecution, custom, ...).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MessageItem<'a> {
+    key: u64,
+    kind: MessageKind,
+    role: &'a str,
+    text: &'a str,
+    /// The record.
+    record: &'a Value,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ToolItemData<'a> {
+    key: u64,
+    kind: ToolKind,
+    tool_call_id: &'a str,
+    tool_name: &'a str,
+    /// The arguments (`Null` while they stream). Only when the
+    /// definition reads them (see ui-definition.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    args: Option<&'a Value>,
+    /// The arguments as pretty JSON, or the streamed argument text.
+    args_text: String,
+    /// One-line description from the arguments (command, path, ...).
+    summary: String,
+    /// streaming, pending, running, done, error, interrupted.
+    status: &'static str,
+    /// `running…`, `1.2 s`, `error · 85 ms`, `interrupted`, ...
+    status_text: String,
+    /// Not finished yet.
+    running: bool,
+    /// Finished (done, error or interrupted).
+    done: bool,
+    interrupted: bool,
+    /// Finished without an error.
+    succeeded: bool,
+    /// The latest partial result as sent by pi. Only when the
+    /// definition reads it (see ui-definition.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    partial: Option<&'a Value>,
+    /// The final result as sent by pi, when the definition reads
+    /// `result`. When it reads only `result.content` with an `images`
+    /// node, `{"content": [...]}` with just the image blocks, and absent
+    /// without images (see ui-definition.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<ToolResultData<'a>>,
+    /// Text of the result (or partial result), at most 200 lines.
+    result_text: String,
+    /// First line of the result text.
+    result_preview: String,
+    /// The result is an error.
+    is_error: bool,
+    duration_ms: Option<u64>,
+    /// `85 ms`, `1.2 s`.
+    duration: Option<String>,
+    /// shell, file, agent or other, with one flag per kind.
+    tool_kind: &'static str,
+    kind_shell: bool,
+    kind_file: bool,
+    kind_agent: bool,
+    kind_other: bool,
+    has_diff: bool,
+    /// edit: the changes as `- old` / `+ new` lines.
+    diff_text: String,
+    /// The result has image blocks (show them with an `images` node on
+    /// `item.result.content`).
+    has_images: bool,
+}
+
+/// A tool item's `result`.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ToolResultData<'a> {
+    /// The result record as sent (`null` before it arrives).
+    Full(&'a Value),
+    /// Only the image blocks of its `content`.
+    Images { content: Vec<&'a Value> },
+}
+
+/// A dialog an extension asked for (`extension_ui_request`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ExtensionUiItem<'a> {
+    key: u64,
+    kind: ExtensionUiKind,
+    /// The request id the response must carry.
+    request_id: &'a str,
+    /// select, confirm, input, editor, ...
+    method: &'a str,
+    /// Request fields.
+    title: &'a Value,
+    message: &'a Value,
+    options: &'a Value,
+    /// The options joined with ` · `.
+    options_text: String,
+    /// input: the request's `placeholder`.
+    input_placeholder: &'a Value,
+    prefill: &'a Value,
+    timeout_ms: &'a Value,
+    /// How nursery answered (`cancelled`, ...), null while pending.
+    response: Option<&'a str>,
+    pending: bool,
+    /// The request record.
+    record: &'a Value,
+}
+
+/// Records shown as JSON: consecutive unknown records of one type are
+/// grouped.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RawItem<'a> {
+    key: u64,
+    kind: RawKind,
+    /// The record type.
+    #[serde(rename = "type")]
+    record_type: &'a Value,
+    /// Why it is shown raw.
+    reason: &'a str,
+    /// How many records, whether more than one, all of them and the
+    /// last one.
+    count: usize,
+    grouped: bool,
+    records: &'a [Value],
+    record: &'a Value,
+}
+
+/// A line that is not JSON.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TextItem<'a> {
+    key: u64,
+    kind: TextKind,
+    text: &'a str,
+}
+
+/// A message from nursery (e.g. a failed command).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NoticeItem<'a> {
+    key: u64,
+    kind: NoticeKind,
+    /// info, warning, error, with one flag per level.
+    level: NoticeLevel,
+    is_warning: bool,
+    is_info: bool,
+    is_error: bool,
+    text: &'a str,
+}
+
+/// What extensions set with setStatus / setWidget / setTitle.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ExtensionData<'a> {
+    /// From setStatus.
+    statuses: Vec<StatusData<'a>>,
+    /// The status texts joined with ` · `.
+    status_text: String,
+    /// From setWidget.
+    widgets: Vec<WidgetData<'a>>,
+    /// Lines of the widgets placed above / below the editor.
+    widgets_above_text: String,
+    widgets_below_text: String,
+    /// Last setTitle.
+    title: Option<&'a str>,
+    /// Last info notify (pi shows it as a transient toast).
+    toast: Option<&'a str>,
+    /// There is a status or an above-editor widget to show.
+    visible: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StatusData<'a> {
+    key: &'a str,
+    text: &'a str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WidgetData<'a> {
+    key: &'a str,
+    lines: &'a [String],
+    /// aboveEditor or belowEditor.
+    placement: &'static str,
+}
+
+/// Pending steering and follow-up messages (`queue_update`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct QueueData<'a> {
+    steering: &'a [String],
+    follow_up: &'a [String],
+    /// One line per message (first line of each).
+    steering_text: String,
+    follow_up_text: String,
+    /// Something is queued.
+    pending: bool,
+}
+
+/// [`Transcript::to_value`]: the transcript without the engine's fields
+/// (`prepended`, the `earlier` row).
+#[derive(Serialize)]
+struct TranscriptData<'a> {
+    items: Vec<ItemData<'a>>,
+    streaming: bool,
+    state: &'a Value,
+    extension: ExtensionData<'a>,
+    queue: QueueData<'a>,
+}
+
+impl Transcript {
+    /// JSON view of the transcript for UI bindings (`$.current` without
+    /// the engine's fields), with every optional field.
+    pub fn to_value(&self) -> Value {
+        self.to_value_with(DataUses::ALL)
+    }
+
+    /// [`Self::to_value`] with only the optional fields in `uses`.
+    pub fn to_value_with(&self, uses: DataUses) -> Value {
+        let data = TranscriptData {
+            items: self.items.iter().map(|i| i.data(uses)).collect(),
+            streaming: self.streaming,
+            state: self.state_value(),
+            extension: self.extension_data(),
+            queue: self.queue_data(),
+        };
+        serde_json::to_value(data).expect("the transcript serializes")
+    }
+
+    /// Last `get_state` data, `null` before any.
+    pub fn state_value(&self) -> &Value {
+        self.state.as_ref().unwrap_or(&NULL)
+    }
+
+    /// `$.current.extension`.
+    pub fn extension_data(&self) -> ExtensionData<'_> {
+        let ext: &ExtensionState = &self.extension;
+        let widget_text = |below: bool| {
+            ext.widgets
+                .values()
+                .filter(|w| w.below == below)
+                .flat_map(|w| w.lines.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let status_text = ext
+            .statuses
+            .values()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let above = widget_text(false);
+        let below = widget_text(true);
+        ExtensionData {
+            statuses: ext
+                .statuses
+                .iter()
+                .map(|(k, v)| StatusData { key: k, text: v })
+                .collect(),
+            visible: !status_text.is_empty() || !above.is_empty(),
+            status_text,
+            widgets: ext
+                .widgets
+                .iter()
+                .map(|(k, w)| WidgetData {
+                    key: k,
+                    lines: &w.lines,
+                    placement: if w.below {
+                        "belowEditor"
+                    } else {
+                        "aboveEditor"
+                    },
+                })
+                .collect(),
+            widgets_above_text: above,
+            widgets_below_text: below,
+            title: ext.title.as_deref(),
+            toast: ext.toast.as_deref(),
+        }
+    }
+
+    /// `$.current.queue`.
+    pub fn queue_data(&self) -> QueueData<'_> {
+        let q: &Queue = &self.queue;
+        let lines = |q: &[String]| {
+            q.iter()
+                .map(|m| one_line(m, 200))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        QueueData {
+            steering: &q.steering,
+            follow_up: &q.follow_up,
+            steering_text: lines(&q.steering),
+            follow_up_text: lines(&q.follow_up),
+            pending: !q.steering.is_empty() || !q.follow_up.is_empty(),
+        }
+    }
+}
+
+impl Item {
+    /// JSON view used by UI bindings, with every optional field. `kind`
+    /// selects the template.
+    pub fn to_value(&self) -> Value {
+        self.to_value_with(DataUses::ALL)
+    }
+
+    /// [`Self::to_value`] with only the optional fields in `uses`.
+    pub fn to_value_with(&self, uses: DataUses) -> Value {
+        serde_json::to_value(self.data(uses)).expect("an item serializes")
+    }
+
+    /// The item as `$` shows it, with only the optional fields in `uses`.
+    pub fn data(&self, uses: DataUses) -> ItemData<'_> {
+        let key = self.key;
+        match &self.body {
+            ItemBody::User { text } => ItemData::User(UserItem {
+                key,
+                kind: UserKind,
+                text,
+            }),
+            ItemBody::Assistant {
+                blocks,
+                streaming,
+                placeholder,
+                stop_reason,
+                error,
+            } => {
+                let joined = |thinking: bool| {
+                    blocks
+                        .iter()
+                        .filter_map(|b| match b {
+                            Block::Text(t) if !thinking => Some(t.as_str()),
+                            Block::Thinking(t) if thinking => Some(t.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                        .trim_end()
+                        .to_owned()
+                };
+                let text = joined(false);
+                let thinking = joined(true);
+                ItemData::Assistant(AssistantItem {
+                    key,
+                    kind: AssistantKind,
+                    has_content: !text.is_empty()
+                        || !thinking.is_empty()
+                        || error.is_some()
+                        || *streaming,
+                    text,
+                    thinking,
+                    blocks: uses
+                        .blocks
+                        .then(|| blocks.iter().map(Block::data).collect()),
+                    streaming: *streaming,
+                    placeholder: *placeholder,
+                    stop_reason: stop_reason.as_deref(),
+                    error: error.as_deref(),
+                })
+            }
+            ItemBody::Message { role, text, raw } => ItemData::Message(MessageItem {
+                key,
+                kind: MessageKind,
+                role,
+                text,
+                record: raw,
+            }),
+            ItemBody::Tool(t) => ItemData::Tool(Box::new(t.data(key, uses))),
+            ItemBody::ExtensionDialog {
+                request_id,
+                method,
+                raw,
+                response,
+            } => {
+                let field = |k: &str| raw.get(k).unwrap_or(&NULL);
+                let options = raw
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .map(|o| o.as_str().map_or_else(|| o.to_string(), str::to_owned))
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    })
+                    .unwrap_or_default();
+                ItemData::ExtensionUi(ExtensionUiItem {
+                    key,
+                    kind: ExtensionUiKind,
+                    request_id,
+                    method,
+                    title: field("title"),
+                    message: field("message"),
+                    options: field("options"),
+                    options_text: options,
+                    input_placeholder: field("placeholder"),
+                    prefill: field("prefill"),
+                    timeout_ms: field("timeout"),
+                    response: response.as_deref(),
+                    pending: response.is_none(),
+                    record: raw,
+                })
+            }
+            ItemBody::Raw { records, reason } => {
+                let last = records.last().unwrap_or(&NULL);
+                ItemData::Raw(RawItem {
+                    key,
+                    kind: RawKind,
+                    record_type: last.get("type").unwrap_or(&NULL),
+                    reason,
+                    count: records.len(),
+                    grouped: records.len() > 1,
+                    records,
+                    record: last,
+                })
+            }
+            ItemBody::Text { text } => ItemData::Text(TextItem {
+                key,
+                kind: TextKind,
+                text,
+            }),
+            ItemBody::Notice { level, text } => ItemData::Notice(NoticeItem {
+                key,
+                kind: NoticeKind,
+                level: *level,
+                is_warning: *level == NoticeLevel::Warning,
+                is_info: *level == NoticeLevel::Info,
+                is_error: *level == NoticeLevel::Error,
+                text,
+            }),
+        }
+    }
+}
+
+impl ToolItem {
+    fn data(&self, key: u64, uses: DataUses) -> ToolItemData<'_> {
+        let args_text = if self.args.is_null() {
+            self.args_stream.clone()
+        } else {
+            serde_json::to_string_pretty(&self.args).unwrap_or_default()
+        };
+        let result_text = self
+            .result
+            .as_ref()
+            .or(self.partial.as_ref())
+            .map(result_content_text)
+            .unwrap_or_default();
+        let duration = self.duration_ms.map(format_duration);
+        let status_text = match self.phase {
+            ToolPhase::Streaming => "preparing…".to_owned(),
+            ToolPhase::Pending => "waiting…".to_owned(),
+            ToolPhase::Running => "running…".to_owned(),
+            ToolPhase::Interrupted => "interrupted".to_owned(),
+            ToolPhase::Done => match (&duration, self.is_error) {
+                (Some(d), true) => format!("error · {d}"),
+                (Some(d), false) => d.clone(),
+                (None, true) => "error".to_owned(),
+                (None, false) => "done".to_owned(),
+            },
+        };
+        let images: Vec<&Value> = self
+            .result
+            .as_ref()
+            .and_then(|r| r.get("content"))
+            .and_then(Value::as_array)
+            .map(|c| c.iter().filter(|b| b["type"] == "image").collect())
+            .unwrap_or_default();
+        let has_images = !images.is_empty();
+        let result = if uses.result {
+            Some(ToolResultData::Full(self.result.as_ref().unwrap_or(&NULL)))
+        } else if uses.result_images && has_images {
+            // Only what an `images` node on `result.content` shows.
+            Some(ToolResultData::Images { content: images })
+        } else {
+            None
+        };
+        let tool_kind = tool_kind(&self.tool_name);
+        let diff = edit_diff(&self.args);
+        ToolItemData {
+            key,
+            kind: ToolKind,
+            tool_call_id: &self.tool_call_id,
+            tool_name: &self.tool_name,
+            args: uses.args.then_some(&self.args),
+            args_text: cap_lines(&args_text, 200, 20_000),
+            summary: tool_summary(&self.args, &self.args_stream),
+            status: self.status(),
+            status_text,
+            running: !self.phase.is_finished(),
+            done: self.phase.is_finished(),
+            interrupted: self.phase == ToolPhase::Interrupted,
+            succeeded: self.phase == ToolPhase::Done && !self.is_error,
+            partial: uses.partial.then(|| self.partial.as_ref().unwrap_or(&NULL)),
+            result,
+            result_text: cap_lines(&result_text, 200, 20_000),
+            result_preview: one_line(&result_text, 120),
+            is_error: self.is_error,
+            duration_ms: self.duration_ms,
+            duration,
+            tool_kind,
+            kind_shell: tool_kind == "shell",
+            kind_file: tool_kind == "file",
+            kind_agent: tool_kind == "agent",
+            kind_other: tool_kind == "other",
+            has_diff: !diff.is_empty(),
+            diff_text: cap_lines(&diff, 200, 20_000),
+            has_images,
+        }
+    }
+}
+
+impl Block {
+    fn data(&self) -> BlockData<'_> {
+        match self {
+            Block::Text(text) => BlockData::Text {
+                block_type: TextBlockType,
+                text,
+            },
+            Block::Thinking(text) => BlockData::Thinking {
+                block_type: ThinkingBlockType,
+                text,
+            },
+            Block::ToolCall {
+                id,
+                name,
+                arguments,
+            } => BlockData::ToolCall {
+                block_type: ToolCallBlockType,
+                id,
+                name,
+                arguments,
+            },
+            Block::Other(v) => BlockData::Other(v),
+        }
+    }
+}

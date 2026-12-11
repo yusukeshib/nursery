@@ -1,0 +1,438 @@
+//! The session list and its hosts: one watcher per host, the rows they
+//! report, the filter, the collapsed hosts and the persisted state
+//! (`state.json`).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Weak;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_executor::{LocalExecutor, Task};
+use async_io::Timer;
+use futures::channel::mpsc;
+use futures::future::{Either, select};
+use futures::{FutureExt as _, StreamExt as _};
+
+use super::{Engine, StateFile};
+use crate::filter::{DeckState, Filter, SavedSession};
+use crate::reducer::NoticeLevel;
+use crate::sessions::{self, POLL_INTERVAL};
+use crate::transport::{SessionInfo, SessionRef, SharedTransport, Transport as _};
+use crate::watch::{HostEvent, HostSessions, watch_host};
+
+/// How long changes of the session list are gathered before they are
+/// applied, so a burst of them is published once. A host's first report is
+/// applied at once. (Long in tests, to tell the two apart.)
+pub(super) const LIST_COALESCE: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_millis(500)
+};
+/// How often `babysit hosts` is read again once it has answered. (Short in
+/// tests.)
+const HOSTS_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(60)
+};
+
+/// The session list across hosts, and what is persisted with it.
+pub(super) struct SessionList {
+    /// Shared with the host watchers' copy (see [`HostSessions::rows`]).
+    pub(super) sessions: Vec<Arc<SessionInfo>>,
+    /// Changes whenever `sessions` does (see [`Engine::changes`]).
+    pub(super) list_rev: u64,
+    /// Remote hosts from `babysit hosts`.
+    pub(super) hosts: Vec<String>,
+    pub(super) list_error: Option<String>,
+    pub(super) hosts_error: Option<String>,
+    pub(super) list_loaded: bool,
+    /// Session list filter, persisted to `state_file`.
+    pub(super) filter: Filter,
+    /// `~/.config/nursery/state.json`; `None`: not persisted.
+    state_file: Option<StateFile>,
+    /// Hosts whose sidebar section is closed (persisted).
+    pub(super) collapsed_hosts: Vec<String>,
+    /// The session opened last (persisted).
+    pub(super) last_session: Option<SessionRef>,
+}
+
+impl SessionList {
+    /// An empty list with the state persisted in `state_file` (defaults
+    /// without one), and why that state could not be read.
+    pub(super) fn load(state_file: Option<StateFile>) -> (Self, Option<String>) {
+        let (state, error) = match &state_file {
+            None => (DeckState::default(), None),
+            Some(StateFile { path: p, .. }) => match std::fs::read_to_string(p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (DeckState::default(), None),
+                Err(e) => (
+                    DeckState::default(),
+                    Some(format!("cannot read {}: {e}", p.display())),
+                ),
+                Ok(text) => match DeckState::parse(&text) {
+                    Ok(s) => (s, None),
+                    Err(e) => (
+                        DeckState::default(),
+                        Some(format!(
+                            "{} is invalid ({e}); default filter in use",
+                            p.display()
+                        )),
+                    ),
+                },
+            },
+        };
+        let list = Self {
+            sessions: Vec::new(),
+            list_rev: 0,
+            hosts: Vec::new(),
+            list_error: None,
+            hosts_error: None,
+            list_loaded: false,
+            filter: state.filter,
+            state_file,
+            collapsed_hosts: state.collapsed_hosts,
+            last_session: state.last_session.map(|s| SessionRef::new(s.host, s.id)),
+        };
+        (list, error)
+    }
+
+    /// The list row of `session`.
+    pub(super) fn row(&self, session: &SessionRef) -> Option<&SessionInfo> {
+        self.sessions
+            .iter()
+            .find(|s| s.host == session.host && s.id == session.id)
+            .map(|s| &**s)
+    }
+
+    pub(super) fn is_listed(&self, session: &SessionRef) -> bool {
+        self.row(session).is_some()
+    }
+
+    /// The session's title from its list row.
+    pub(super) fn title_of(&self, session: &SessionRef) -> Option<&str> {
+        self.row(session).and_then(|s| s.title.as_deref())
+    }
+
+    /// `local`, then the remote hosts.
+    pub(super) fn host_options(&self) -> Vec<String> {
+        let mut out = vec!["local".to_owned()];
+        out.extend(self.hosts.iter().filter(|h| *h != "local").cloned());
+        out
+    }
+
+    /// Hosts in sidebar order: `local`, `babysit hosts`, then hosts only
+    /// seen in the list; only the filter's hosts when it names some.
+    pub(super) fn sidebar_hosts(&self) -> Vec<String> {
+        let mut out = self.host_options();
+        for s in &self.sessions {
+            if !out.contains(&s.host) {
+                out.push(s.host.clone());
+            }
+        }
+        if !self.filter.hosts.is_empty() {
+            out.retain(|h| self.filter.hosts.contains(h));
+        }
+        out
+    }
+
+    /// Saves what is persisted, unless it is not (or only read). The error
+    /// says why it could not be saved.
+    fn save(&self) -> Result<(), String> {
+        let Some(StateFile {
+            path,
+            read_only: false,
+        }) = &self.state_file
+        else {
+            return Ok(());
+        };
+        let state = DeckState {
+            filter: self.filter.clone(),
+            collapsed_hosts: self.collapsed_hosts.clone(),
+            last_session: self.last_session.as_ref().map(|s| SavedSession {
+                host: s.host.clone(),
+                id: s.id.clone(),
+            }),
+        };
+        path.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(path, state.to_json()))
+            .map_err(|e| format!("cannot save {}: {e}", path.display()))
+    }
+}
+
+impl Engine {
+    /// Starts the session list, with a transport (see [`watch_sessions`]).
+    pub(super) fn start_list(&mut self) {
+        if let Some(t) = self.transport.clone() {
+            self.pollers = vec![self.spawn_task(|weak| watch_sessions(weak, t))];
+        }
+    }
+
+    /// The rows of every host (see [`watch_sessions`]). `loaded`: every
+    /// known host has reported (`$.deck.list_loaded`, which stays set once
+    /// it is).
+    pub(super) fn set_sessions(&mut self, rows: Vec<Arc<SessionInfo>>, loaded: bool) {
+        let list = &mut self.list;
+        let loaded = loaded || list.list_loaded;
+        // Unchanged list (the usual case): nothing to publish. Rows shared
+        // with the last list compare by pointer.
+        if loaded == list.list_loaded && rows == list.sessions {
+            return;
+        }
+        if rows != list.sessions {
+            list.sessions = rows;
+            list.list_rev += 1;
+        }
+        list.list_loaded = loaded;
+        // Hosts report separately: a session waiting for its row opens once
+        // the row is there.
+        if let Some((s, _)) = &self.pending_open
+            && self.list.is_listed(s)
+        {
+            let (s, _) = self.pending_open.take().expect("pending");
+            self.open_session(s);
+        }
+        if let Some(s) = self.pending_restore.take() {
+            if self.list.is_listed(&s) {
+                self.open_session(s);
+            } else {
+                self.pending_restore = Some(s);
+            }
+        }
+        self.follow_open_row();
+        self.mark();
+    }
+
+    fn set_hosts(&mut self, result: anyhow::Result<Vec<String>>) {
+        match result {
+            Ok(hosts) => {
+                self.list.hosts = hosts;
+                self.list.hosts_error = None;
+            }
+            Err(e) => self.list.hosts_error = Some(format!("babysit hosts failed: {e:#}")),
+        }
+        self.mark();
+    }
+
+    /// Changes the filter and saves it when it changed.
+    pub(super) fn change_filter(
+        &mut self,
+        f: impl FnOnce(&mut Filter) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut next = self.list.filter.clone();
+        if let Err(e) = f(&mut next) {
+            return self.fail(e);
+        }
+        if next == self.list.filter {
+            return Ok(());
+        }
+        self.list.filter = next;
+        self.save_state();
+        Ok(())
+    }
+
+    /// Opens or closes the sidebar section of `host`.
+    pub(super) fn toggle_host(&mut self, host: String) {
+        let collapsed = &mut self.list.collapsed_hosts;
+        match collapsed.iter().position(|h| *h == host) {
+            Some(i) => {
+                collapsed.remove(i);
+            }
+            None => collapsed.push(host),
+        }
+        self.save_state();
+    }
+
+    /// Saves the persisted state; a failure is shown as an error notice.
+    pub(super) fn save_state(&mut self) {
+        if let Err(text) = self.list.save() {
+            self.notify(NoticeLevel::Error, text);
+        }
+    }
+}
+
+/// What [`watch_sessions`] waits for.
+enum WatchMsg {
+    /// `babysit hosts` answered.
+    Hosts(anyhow::Result<Vec<String>>),
+    Event(String, HostEvent),
+}
+
+/// The host set, its watchers and what they reported.
+struct Watch {
+    transport: SharedTransport,
+    tx: mpsc::UnboundedSender<(String, HostEvent)>,
+    watchers: HashMap<String, Task<()>>,
+    state: HostSessions,
+    /// `local` and the hosts of `babysit hosts`, once it has answered (only
+    /// `local` while it has only failed).
+    known: Option<Vec<String>>,
+    /// A `babysit hosts` result for `$.hosts` not given to the engine yet.
+    hosts: Option<anyhow::Result<Vec<String>>>,
+    changed: bool,
+}
+
+impl Watch {
+    /// Follows `host`, unless it is followed already.
+    fn watch(&mut self, ex: &LocalExecutor<'static>, host: &str) {
+        if self.watchers.contains_key(host) {
+            return;
+        }
+        let (t, tx, h) = (self.transport.clone(), self.tx.clone(), host.to_owned());
+        let task = ex.spawn(async move { watch_host(&t, h, tx).await });
+        self.watchers.insert(host.to_owned(), task);
+    }
+
+    /// Applies `msg`. Returns true when it should be published at once: a
+    /// host's first report, or a change of the host set (or of whether it
+    /// can be read).
+    fn apply(&mut self, ex: &LocalExecutor<'static>, msg: WatchMsg) -> bool {
+        match msg {
+            WatchMsg::Hosts(Ok(hosts)) => {
+                let mut known = vec!["local".to_owned()];
+                for h in hosts {
+                    if !known.contains(&h) {
+                        known.push(h);
+                    }
+                }
+                // Hosts that left the set take their watcher (and its
+                // events process) and rows along.
+                let gone: Vec<String> = self
+                    .watchers
+                    .keys()
+                    .filter(|h| !known.contains(h))
+                    .cloned()
+                    .collect();
+                for h in &gone {
+                    self.watchers.remove(h);
+                    self.changed |= self.state.remove_host(h);
+                }
+                for h in &known {
+                    self.watch(ex, h);
+                }
+                let first = self.known.as_ref() != Some(&known);
+                let recovered = matches!(self.hosts, Some(Err(_)));
+                self.hosts = Some(Ok(known[1..].to_vec()));
+                self.known = Some(known);
+                first || recovered || !gone.is_empty()
+            }
+            WatchMsg::Hosts(Err(e)) => {
+                // The last host set stays (at first only `local`).
+                let first = self.known.is_none();
+                self.known.get_or_insert_with(|| vec!["local".to_owned()]);
+                self.hosts = Some(Err(e));
+                first
+            }
+            // Late events of a watcher that was removed.
+            WatchMsg::Event(host, _) if !self.watchers.contains_key(&host) => false,
+            WatchMsg::Event(host, ev) => {
+                let first = !self.state.reported(&host);
+                self.changed |= self.state.apply(&host, ev);
+                first
+            }
+        }
+    }
+
+    /// Every known host has reported (its snapshot, or an error).
+    fn loaded(&self) -> bool {
+        self.known
+            .as_ref()
+            .is_some_and(|k| k.iter().all(|h| self.state.reported(h)))
+    }
+}
+
+/// Keeps the session list current: the one owner of the host set. It
+/// follows `local` from the start, reads `babysit hosts` (every
+/// [`HOSTS_INTERVAL`] once it answers, every [`POLL_INTERVAL`] until then)
+/// and keeps one watcher per host ([`watch_host`]: `babysit events`, or
+/// polling where a host has none), adding and removing watchers, rows and
+/// `$.hosts` as hosts come and go. A host's first report and host set
+/// changes are published at once; later changes are gathered for
+/// [`LIST_COALESCE`]. The list is loaded once every known host has
+/// reported.
+async fn watch_sessions(weak: Weak<RefCell<Engine>>, transport: SharedTransport) {
+    let (tx, rx) = mpsc::unbounded::<(String, HostEvent)>();
+    let (hosts_tx, hosts_rx) = mpsc::unbounded::<anyhow::Result<Vec<String>>>();
+    let mut w = Watch {
+        transport: transport.clone(),
+        tx,
+        watchers: HashMap::new(),
+        state: HostSessions::default(),
+        known: None,
+        hosts: None,
+        changed: false,
+    };
+    let ex = match weak.upgrade() {
+        Some(e) => e.borrow().ex.clone(),
+        None => return,
+    };
+    w.watch(&ex, "local");
+    // A slow `hosts` call does not hold up the host events.
+    let _hosts = ex.spawn(async move {
+        loop {
+            let r = transport.hosts().await;
+            let ok = r.is_ok();
+            if hosts_tx.unbounded_send(r).is_err() {
+                return;
+            }
+            Timer::after(if ok { HOSTS_INTERVAL } else { POLL_INTERVAL }).await;
+        }
+    });
+    drop(ex);
+    let mut msgs = futures::stream::select(
+        rx.map(|(host, ev)| WatchMsg::Event(host, ev)),
+        hosts_rx.map(WatchMsg::Hosts),
+    );
+    let mut loaded = false;
+    loop {
+        let Some(msg) = msgs.next().await else { return };
+        let Some(ex) = weak.upgrade().map(|e| e.borrow().ex.clone()) else {
+            return;
+        };
+        if !w.apply(&ex, msg) {
+            // Gather later changes, unless a host reports first meanwhile.
+            let timer = Timer::after(LIST_COALESCE);
+            futures::pin_mut!(timer);
+            loop {
+                match select(timer.as_mut(), msgs.next()).await {
+                    Either::Left(_) => break,
+                    Either::Right((None, _)) => return,
+                    Either::Right((Some(msg), _)) => {
+                        if w.apply(&ex, msg) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // What else has arrived.
+        while let Some(Some(msg)) = msgs.next().now_or_never() {
+            w.apply(&ex, msg);
+        }
+        drop(ex);
+        let state = &w.state;
+        let error = (!state.errors.is_empty()).then(|| {
+            state
+                .errors
+                .iter()
+                .map(|(h, e)| format!("{}: {e}", sessions::host_label(h)))
+                .collect::<Vec<_>>()
+                .join("; ")
+        });
+        let Some(e) = weak.upgrade() else { return };
+        let mut e = e.borrow_mut();
+        if let Some(r) = w.hosts.take() {
+            e.set_hosts(r);
+        }
+        if error != e.list.list_error {
+            e.list.list_error = error;
+            e.mark();
+        }
+        let now_loaded = w.loaded();
+        if std::mem::take(&mut w.changed) || now_loaded != loaded {
+            e.set_sessions(state.rows(), now_loaded);
+        }
+        loaded = now_loaded;
+    }
+}

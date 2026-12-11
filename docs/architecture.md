@@ -28,7 +28,18 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     hosts work the same.
   - `engine`: owns the session list, the open session, its transcript,
     filters, notices and the actions, and builds the data model (`$`). It
-    runs on its own thread with a single-threaded executor.
+    runs on its own thread with a single-threaded executor. By concern:
+    `handle` (`EngineHandle` and the thread), `list` (the session list,
+    hosts and their watchers, filter, collapsed hosts, `state.json`),
+    `open` (the open session: its connection, driver, transcript and the
+    state of its kind: commands for a controlled deck session, the replay
+    history for a read-only transcript, Log and Screen for a process),
+    `actions` (Stop, New, Rename, busy, notices), `data` (`$`) and
+    `publish` (patches). `$` is serialized from typed structs, and the
+    data model schema (`ui::data`) is made of the same types, so the two
+    cannot differ. An action that fails says why in `$.deck.notice`; what
+    happens in the open session (including a command it refused) is a
+    notice in its transcript.
   - `engine::protocol`: the in-process API of `EngineHandle`: requests
     (`state`, `action`, `uses`), each with one response, and the events of
     `EngineHandle::subscribe`. A subscription gets a snapshot,
@@ -46,7 +57,8 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     against recorded sessions.
   - `ui`: the UI definition model (`model`), validation (`check`, which
     resolves every binding path against the data model), the data model's
-    schema and shape (`data`), the definition JSON Schema (`schema`),
+    schema (from the types `$` is built from) and shape (`data`), the
+    definition JSON Schema (`schema`),
     template selection (`template`) and bindings (`path`); see
     [ui-definition.md](ui-definition.md).
 - **`crates/nursery`**: the GPUI app. The window holds only view state
