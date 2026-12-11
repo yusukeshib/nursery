@@ -9,11 +9,15 @@
 ┌────────────────┴─────────────────┐
 │ engine (nursery-core, no GPUI)   │  all state and behavior
 └────────────────┬─────────────────┘
-                 │  protocol: state, subscribe, action, screenshot
-          ┌──────┴──────┐
-       window        (later: control socket, `nursery ctl`, `--headless`)
-       (GPUI)
+                 │  protocol: state, subscribe, action
+              window (GPUI)
 ```
+
+babysit owns session state: every host's babysit serves its own sessions
+(list and changes, output, actions), and nursery connects to each host and
+draws. Agents observe and control sessions with the babysit CLI directly, so
+nursery has no control socket of its own; what is nursery-specific (the
+transcript reducer and the UI) is checkable with `ui check` and `ui render`.
 
 - **`crates/nursery-core`**: everything that is not drawing.
   - `transport`: the `Transport` trait and its babysit CLI implementation.
@@ -54,8 +58,9 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   changes), applied every 0.5 s; the host list is re-read every 60 s. If
   events are unavailable it falls back to polling `babysit list
   --all-hosts`. `babysit events` ends when its stdin closes, so nursery keeps
-  that pipe open. A row that babysit reports as `running` but not `alive`
-  (its owner died) is shown as `dead`.
+  that pipe open. Each row's `status` from babysit is shown as is (`dead`
+  when the owner died without recording an exit); for older babysit it is
+  derived from `state` and `alive`.
 - **Opening a deck session**: `status` gives the output size O, `attach
   --since O` streams from there, then `get_state` and `get_messages` give the
   snapshot. After a disconnect it re-attaches from the exact byte offset it
@@ -75,8 +80,10 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   and GPUI Kit.
 - UI as a data definition that names roles: agents can change and verify the
   layout (`ui check`, `ui render`) while the design stays consistent.
-- One engine behind a protocol: the window, scripts and agents see the same
-  state and use the same actions, and agents can verify behavior without a
-  window.
+- State in babysit, drawing in nursery: babysit runs on every host and is
+  already what agents use, so it is the one source of truth. nursery keeps
+  pi knowledge (session kinds, transcripts) so babysit stays pi-agnostic.
+- An engine inside nursery separates the state built from babysit streams
+  from the view, so the window holds only view state.
 - `babysit events` instead of polling: polling all hosts moved about 5 MB
   every 5 s.

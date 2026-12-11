@@ -82,9 +82,10 @@ impl SessionInfo {
         let s = |k: &str| raw.get(k).and_then(Value::as_str).map(str::to_owned);
         let id = s("id").ok_or_else(|| anyhow!("list row without id: {raw}"))?;
         let alive = raw.get("alive").and_then(Value::as_bool);
-        // babysit keeps `running` for a session whose owner process died
-        // (`alive: false`); its CLI shows it as `dead`.
-        let state = match s("state") {
+        // babysit's `status` already accounts for a dead owner. Older
+        // babysit only has `state`, which stays `running` for a session whose
+        // owner died (`alive: false`); its CLI shows that as `dead`.
+        let state = match s("status").or_else(|| s("state")) {
             Some(st) if (st == "running" || st == "starting") && alive == Some(false) => {
                 "dead".to_owned()
             }
@@ -660,6 +661,12 @@ mod tests {
         assert_eq!(row("running", Value::Bool(true)).state, "running");
         assert_eq!(row("running", Value::Null).state, "running");
         assert_eq!(row("exited", Value::Bool(false)).state, "exited");
+        // babysit's own `status` wins.
+        let r = SessionInfo::from_value(
+            serde_json::json!({"id": "x", "state": "running", "status": "dead"}),
+        )
+        .unwrap();
+        assert_eq!(r.state, "dead");
     }
 
     #[test]
