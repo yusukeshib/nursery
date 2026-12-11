@@ -43,14 +43,17 @@ Decide details from these.
 ## Layout
 
 - **Sidebar**: one collapsible section per host (This Mac, then tailnet
-  hosts). A row is one line: the kind icon and the session id. Finished
+  hosts). A row is one line: the kind icon and the session title (babysit
+  `title`, e.g. a pi-babysit description or the first prompt), else its id.
+  Finished
   sessions are dimmed. A `+` appears when the pointer is over a host header
   and opens the New Session sheet for that host. A stop icon appears when
   the pointer is over a running session; stopping a session nursery did not
   start needs a second click on the row's Confirm Stop. At the bottom, a Filter
   field and a menu that opens upward (kinds, Running Only, hosts, Reset).
 - **Header**: the session title and one line of secondary text (host ·
-  kind · status).
+  kind · status; the id first when the session has a title). A pencil
+  appears when the pointer is over the title and opens the Rename sheet.
 - **Transcript**: SF Mono. The user's messages are on an accent-tinted band.
   Thinking is dim italic. A tool call is a one-line header (tool name,
   summary, status) that expands to its arguments and result on a click; it

@@ -28,6 +28,15 @@ pub enum Action {
     /// Close the new-session sheet.
     CancelNewSession,
     StopSession(SessionRef),
+    /// Ask for a new title of a session (opens the rename sheet).
+    BeginRename(SessionRef),
+    /// Close the rename sheet.
+    CancelRename,
+    /// Set the session's title; an empty title removes it.
+    RenameSession {
+        session: SessionRef,
+        title: String,
+    },
     /// Open or close the sidebar section of a host.
     ToggleHost(String),
     /// Set filter `field` to `value` (see [`crate::filter::Filter::set`]).
@@ -129,6 +138,20 @@ pub fn resolve(
             .map(Action::BeginNewSession)
             .ok_or_else(|| "begin_new_session: no host".to_owned()),
         "cancel_new_session" => Ok(Action::CancelNewSession),
+        "begin_rename" => target(spec, scope)
+            .or_else(|| current.cloned())
+            .map(Action::BeginRename)
+            .ok_or_else(|| "begin_rename: no session is open".into()),
+        "cancel_rename" => Ok(Action::CancelRename),
+        "rename_session" => {
+            let session = target(spec, scope)
+                .or_else(|| current.cloned())
+                .ok_or_else(|| "rename_session: no session".to_owned())?;
+            Ok(Action::RenameSession {
+                session,
+                title: call.and_then(|c| text(&c.value, scope)).unwrap_or_default(),
+            })
+        }
         "toggle_host" => call
             .and_then(|c| text(&c.value, scope))
             .or_else(|| {

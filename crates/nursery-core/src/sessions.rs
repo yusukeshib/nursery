@@ -127,7 +127,8 @@ pub fn short_time(rfc3339: &str) -> String {
 ///
 /// Each row: `key` (`host/id`), `kind` (`session`, for template matching),
 /// `session_kind` (`deck`, `pi_rpc`, `process`) with one flag per kind,
-/// `read_only`, `host`, `id`, `namespace`, `command` (one line), `cwd`,
+/// `read_only`, `host`, `id`, `title` (null without one), `label` (the
+/// title, else the id), `namespace`, `command` (one line), `cwd`,
 /// `state`, `running`, `failed`, `can_stop`, `stop_pending`, `exit_code`,
 /// `started_at`, `started` (short form), `selected` and `raw` (the babysit
 /// row).
@@ -160,6 +161,8 @@ pub fn session_rows<'a>(
                 "read_only": kind.is_read_only(),
                 "host": s.host,
                 "id": s.id,
+                "title": s.title,
+                "label": s.title.as_deref().unwrap_or(&s.id),
                 "namespace": s.namespace,
                 "command": one_line(&command_text(&s.cmd), 60),
                 "cwd": s.cwd,
@@ -283,7 +286,7 @@ mod tests {
         let list = parse_list(
             br#"[
             {"id":"old","host":"ts://a","state":"killed","started_at":"2026-12-10T18:00:00Z","alive":false,"exit_code":129},
-            {"id":"new","host":"local","state":"running","started_at":"2026-12-10T19:00:00.5Z","alive":true},
+            {"id":"new","host":"local","state":"running","started_at":"2026-12-10T19:00:00.5Z","alive":true,"title":"Fix the build"},
             {"id":"nostamp","host":"ts://b","state":"exited"}
         ]"#,
         )
@@ -294,6 +297,10 @@ mod tests {
         let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["new", "old", "nostamp"]);
         assert_eq!(rows[0]["key"], "local/new");
+        assert_eq!(rows[0]["title"], "Fix the build");
+        assert_eq!(rows[0]["label"], "Fix the build");
+        assert_eq!(rows[1]["title"], Value::Null);
+        assert_eq!(rows[1]["label"], "old");
         assert_eq!(rows[0]["kind"], "session");
         assert_eq!(rows[0]["running"], true);
         assert_eq!(rows[0]["selected"], false);
