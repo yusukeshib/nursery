@@ -60,6 +60,24 @@ pub enum TextStyle {
     Error,
     /// Monospaced error output: 12 pt, system red.
     CodeError,
+    /// A diff: monospaced lines; `+ ` lines green, `- ` lines red.
+    Diff,
+}
+
+/// System colors for text and symbols that carry meaning (they adapt to
+/// light and dark). Use them for state and kind, not decoration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Tint {
+    /// The user's accent color (in progress, links, the user).
+    Accent,
+    /// Errors and failures.
+    Red,
+    /// Needs attention, warnings.
+    Orange,
+    Green,
+    Blue,
+    Purple,
 }
 
 /// Backgrounds of the design system.
@@ -76,6 +94,10 @@ pub enum Surface {
     Band,
     /// A grouped box with a hairline border (e.g. a dialog request).
     Card,
+    /// A card that needs the user's attention (orange border).
+    Attention,
+    /// A band tinted with the accent color (the user's messages).
+    AccentBand,
     /// A code or output block.
     Code,
 }
@@ -110,6 +132,8 @@ pub enum Symbol {
     Stop,
     Warning,
     Ellipsis,
+    /// A small filled circle (a status mark).
+    Dot,
 }
 
 /// Layout props shared by `row`, `column`, `scroll` and `sheet`.
@@ -241,6 +265,9 @@ pub struct TextProps {
     /// Role (default `body`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<TextStyle>,
+    /// A system color instead of the role's label color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<Tint>,
     #[serde(default)]
     pub italic: bool,
     /// One line, cut with an ellipsis when it does not fit.
@@ -258,6 +285,9 @@ pub struct IconProps {
     /// Color role (default: the surrounding text color).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<TextStyle>,
+    /// A system color instead of the role's color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<Tint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

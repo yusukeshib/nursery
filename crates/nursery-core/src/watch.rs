@@ -142,6 +142,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tool_kinds_and_edit_diffs() {
+        use crate::reducer::{edit_diff, tool_kind};
+        assert_eq!(tool_kind("bash"), "shell");
+        assert_eq!(tool_kind("Edit"), "file");
+        assert_eq!(tool_kind("babysit_wait"), "agent");
+        assert_eq!(tool_kind("web_search"), "other");
+        let args = serde_json::json!({"path": "a", "edits": [
+            {"oldText": "x\ny", "newText": "z"},
+            {"oldText": "p", "newText": "q"}
+        ]});
+        assert_eq!(edit_diff(&args), "- x\n- y\n+ z\n\n- p\n+ q");
+        assert_eq!(edit_diff(&serde_json::json!({"command": "ls"})), "");
+    }
+
+    #[test]
     fn events_keep_a_host_current() {
         let mut s = HostSessions::default();
         let snap = br#"{"type":"snapshot","sessions":[{"id":"a","state":"running"},{"id":"b","state":"exited"}]}"#;

@@ -160,6 +160,11 @@ pub fn session_rows<'a>(
                 "cwd": s.cwd,
                 "state": s.state,
                 "running": s.is_running(),
+                // Ended on its own with a non-zero status (not stopped by
+                // someone).
+                "failed": !s.is_running()
+                    && s.state != "killed"
+                    && s.exit_code.is_some_and(|c| c != 0),
                 "exit_code": s.exit_code,
                 "started_at": s.started_at,
                 "started": s.started_at.as_deref().map(short_time),

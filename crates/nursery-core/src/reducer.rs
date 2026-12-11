@@ -1020,7 +1020,54 @@ impl ToolItem {
         put("is_error", json!(self.is_error));
         put("duration_ms", json!(self.duration_ms));
         put("duration", json!(duration));
+        let kind = tool_kind(&self.tool_name);
+        put("tool_kind", json!(kind));
+        for k in ["shell", "file", "agent", "other"] {
+            put(&format!("kind_{k}"), json!(kind == k));
+        }
+        let diff = edit_diff(&self.args);
+        put("has_diff", json!(!diff.is_empty()));
+        put("diff_text", json!(cap_lines(&diff, 200, 20_000)));
     }
+}
+
+/// What a tool does, for coloring its name: `shell` (runs commands),
+/// `file` (reads or changes files), `agent` (sessions and subagents) or
+/// `other`.
+pub fn tool_kind(name: &str) -> &'static str {
+    let n = name.to_ascii_lowercase();
+    match n.as_str() {
+        "bash" | "shell" | "babysit_run" => "shell",
+        "read" | "edit" | "write" | "grep" | "find" | "ls" | "glob" => "file",
+        _ if n.starts_with("babysit_") || n.contains("agent") || n == "task" => "agent",
+        _ => "other",
+    }
+}
+
+/// An edit call's changes as a diff: `- ` old lines, `+ ` new lines, a
+/// blank line between edits. Empty for other calls. Reads `edits:
+/// [{oldText, newText}]` or top-level `oldText` / `newText`.
+pub fn edit_diff(args: &Value) -> String {
+    let pair = |e: &Value| {
+        let old = e.get("oldText").or_else(|| e.get("old_string"))?.as_str()?;
+        let new = e.get("newText").or_else(|| e.get("new_string"))?.as_str()?;
+        Some((old.to_owned(), new.to_owned()))
+    };
+    let edits: Vec<(String, String)> = match args.get("edits").and_then(Value::as_array) {
+        Some(a) => a.iter().filter_map(pair).collect(),
+        None => pair(args).into_iter().collect(),
+    };
+    edits
+        .iter()
+        .map(|(old, new)| {
+            old.lines()
+                .map(|l| format!("- {l}"))
+                .chain(new.lines().map(|l| format!("+ {l}")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 impl Item {

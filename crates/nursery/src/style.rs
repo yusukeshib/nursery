@@ -6,7 +6,7 @@
 
 use gpui_kit::component::Theme;
 use gpui_kit::*;
-use nursery_core::ui::{Surface, TextStyle};
+use nursery_core::ui::{Surface, TextStyle, Tint};
 
 /// The system UI font (SF Pro).
 pub const UI_FONT: &str = ".SystemUIFont";
@@ -52,6 +52,9 @@ pub struct Palette {
     pub on_accent: Hsla,
     pub red: Hsla,
     pub orange: Hsla,
+    pub green: Hsla,
+    pub blue: Hsla,
+    pub purple: Hsla,
     pub window: Hsla,
     pub content: Hsla,
     pub sidebar: Hsla,
@@ -92,6 +95,9 @@ impl Palette {
                 on_accent: gray(1., 1.),
                 red: rgb_hsla(0xFF453A),
                 orange: rgb_hsla(0xFF9F0A),
+                green: rgb_hsla(0x32D74B),
+                blue: rgb_hsla(0x0A84FF),
+                purple: rgb_hsla(0xBF5AF2),
                 window: gray(0.16, 1.),
                 content: gray(0.118, 1.),
                 sidebar: gray(0.17, 0.72),
@@ -115,6 +121,9 @@ impl Palette {
                 on_accent: gray(1., 1.),
                 red: rgb_hsla(0xFF3B30),
                 orange: rgb_hsla(0xFF9500),
+                green: rgb_hsla(0x28CD41),
+                blue: rgb_hsla(0x007AFF),
+                purple: rgb_hsla(0xAF52DE),
                 window: gray(0.925, 1.),
                 content: gray(1., 1.),
                 sidebar: gray(0.93, 0.72),
@@ -139,14 +148,26 @@ impl Palette {
             Surface::Sidebar | Surface::Bar => self.sidebar,
             Surface::Content => self.content,
             Surface::Band => self.band,
-            Surface::Card => self.card,
+            Surface::Card | Surface::Attention => self.card,
+            Surface::AccentBand => self.accent.opacity(0.12),
             Surface::Code => self.code,
+        }
+    }
+
+    pub fn tint(&self, t: Tint) -> Hsla {
+        match t {
+            Tint::Accent => self.accent,
+            Tint::Red => self.red,
+            Tint::Orange => self.orange,
+            Tint::Green => self.green,
+            Tint::Blue => self.blue,
+            Tint::Purple => self.purple,
         }
     }
 
     pub fn text_color(&self, s: TextStyle) -> Hsla {
         match s {
-            TextStyle::Title | TextStyle::Body | TextStyle::Code => self.label,
+            TextStyle::Title | TextStyle::Body | TextStyle::Code | TextStyle::Diff => self.label,
             TextStyle::Headline
             | TextStyle::Secondary
             | TextStyle::Caption
@@ -169,7 +190,8 @@ pub fn text_metrics(s: TextStyle) -> (f32, FontWeight, bool) {
         TextStyle::Code
         | TextStyle::CodeSecondary
         | TextStyle::CodeTertiary
-        | TextStyle::CodeError => (12., FontWeight::NORMAL, true),
+        | TextStyle::CodeError
+        | TextStyle::Diff => (12., FontWeight::NORMAL, true),
     }
 }
 
@@ -262,5 +284,6 @@ pub fn apply_appearance(accent: Accent, window: &mut Window, cx: &mut App) {
         t.border = p.separator;
         t.input = p.control_border;
         t.background = p.content;
+        t.link = p.accent;
     });
 }
