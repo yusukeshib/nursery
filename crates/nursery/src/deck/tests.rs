@@ -541,6 +541,83 @@ fn collapsible_state_is_per_session(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| assert!(v.expanded.is_empty()));
 }
 
+/// An edit block starts open with its diff (as pi shows it); a click on its
+/// header collapses it to the header alone, new output keeps it collapsed,
+/// and another click opens it again.
+#[gpui_kit::test]
+fn an_edit_block_starts_open_and_collapses_to_its_header(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    // Runs tool `name` to completion (`args`, a one-line result).
+    let tool = |id: &str, name: &str, args: Value| {
+        fake.output(&json!({"type": "tool_execution_start", "toolCallId": id,
+            "toolName": name, "args": args}));
+        fake.output(&json!({"type": "tool_execution_end", "toolCallId": id,
+            "toolName": name, "isError": false, "result": {"content":
+            [{"type": "text", "text": "Successfully replaced 1 block(s)."}]}}));
+    };
+    let edit = |n: u32| {
+        json!({"path": format!("src/{n}.rs"),
+        "edits": [{"oldText": format!("old {n}\nold {n}"), "newText": format!("new {n}")}]})
+    };
+    // Waits for `n` finished tools; their header element ids.
+    let tools = |cx: &mut VisualTestContext, n: usize| {
+        settle(cx, &view, "the tools", |v, _| {
+            v.data()["current"]["items"]
+                .as_array()
+                .is_some_and(|i| i.iter().filter(|i| i["status"] == "done").count() == n)
+        });
+        redraw(cx, &view);
+        data(cx, &view)["current"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "tool")
+            .map(|i| format!("transcript-{}-tool-block-toggle", i["key"]))
+            .collect::<Vec<_>>()
+    };
+    let header = |cx: &mut VisualTestContext, id: &str| {
+        cx.update(|window, _| {
+            find(window, &[], &id.to_owned().into())
+                .unwrap_or_else(|| panic!("{id} is drawn"))
+                .bounds()
+        })
+    };
+    // How far the header of tool `i + 1` is below that of tool `i`: the
+    // height of tool `i` (and the gap).
+    let height = |cx: &mut VisualTestContext, ids: &[String], i: usize| {
+        f32::from(header(cx, &ids[i + 1]).top() - header(cx, &ids[i]).top())
+    };
+    let click = |cx: &mut VisualTestContext, id: &str| {
+        let center = header(cx, id).center();
+        cx.simulate_click(center, gpui_kit::Modifiers::none());
+        redraw(cx, &view);
+    };
+    // An edit, then a bash block (collapsed, nothing to preview).
+    tool("c1", "edit", edit(1));
+    tool("c2", "bash", json!({"command": "true"}));
+    let ids = tools(cx, 2);
+    let open = height(cx, &ids, 0);
+    // Header, a three-line diff and the result.
+    assert!(open > 80., "the edit starts open: {open}");
+
+    click(cx, &ids[0]);
+    let collapsed = height(cx, &ids, 0);
+    assert!(collapsed < 32., "collapsed: the header alone: {collapsed}");
+
+    // New output (another edit, which starts open) keeps the toggle.
+    tool("c3", "edit", edit(3));
+    tool("c4", "bash", json!({"command": "true"}));
+    let ids = tools(cx, 4);
+    assert_eq!(height(cx, &ids, 0), collapsed, "the first stays collapsed");
+    assert_eq!(height(cx, &ids, 2), open, "the new edit starts open");
+
+    click(cx, &ids[0]);
+    assert_eq!(height(cx, &ids, 0), open, "open again");
+}
+
 #[gpui_kit::test]
 fn filter_controls_show_saved_and_reset_values(cx: &mut TestAppContext) {
     let dir = std::env::temp_dir().join(format!("nursery-window-{}", std::process::id()));

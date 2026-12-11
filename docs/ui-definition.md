@@ -82,8 +82,10 @@ refused.
   first N children after the header while it is closed, instead of the
   others (the body, shown while open). The default tool template uses it
   for pi-style previews (`item.preview_text`, `item.preview_hint_above`,
-  `item.preview_hint_below`) and for an edit's diff, which shows in both
-  states.
+  `item.preview_hint_below`). An edit block (`item.has_diff`) starts open
+  (`"open": "item.has_diff"`) so its diff shows as in pi; collapsed, it
+  is the header alone. The user's toggle is kept per item key, so it
+  survives new output.
 - **Runs and links**: a `spans` node (`{"type": "spans", "value":
   "$.current.footer.spans", "style": "numeric"}`) draws one line from a
   list of runs `{text, url, tint, quiet}`: a run with a `url` is a link
