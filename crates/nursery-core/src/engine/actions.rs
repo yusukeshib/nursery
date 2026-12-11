@@ -180,8 +180,9 @@ impl Engine {
     /// action. A session that is not a deck session needs a second,
     /// confirming Stop (no other action in between), at least
     /// [`CONFIRM_DELAY`] after the first: a sooner one is the second click
-    /// of a double-click, which lands on the confirming button, and is
-    /// ignored (the Stop stays pending).
+    /// of a double-click, and is ignored (the Stop stays pending). While
+    /// it waits, `$.deck.confirm_stop` names it (the default definition
+    /// asks in a sheet).
     pub(super) fn stop_session(&mut self, session: SessionRef, reply: Reply) {
         let Some(transport) = self.transport.clone() else {
             return self.fail_reply(reply, "cannot stop sessions here (no transport)");
@@ -200,17 +201,8 @@ impl Engine {
                 }
                 Some(_) => {}
                 None => {
-                    // A Stop is kept as an error notice until confirmed
-                    // (or another action cancels it).
-                    self.notify(
-                        NoticeLevel::Error,
-                        format!(
-                            "{} on {} is a {} session nursery did not start: click Confirm Stop to kill it",
-                            session.id,
-                            session.host,
-                            kind.as_str()
-                        ),
-                    );
+                    // Kept until confirmed (or another action cancels it).
+                    self.notice = None;
                     self.pending_stop = Some(PendingStop::new(session));
                     return self.done(reply, Ok(json!({"confirm": true})));
                 }

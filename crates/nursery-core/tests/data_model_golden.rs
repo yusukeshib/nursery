@@ -15,6 +15,10 @@
 //! changes were made to it since, by hand: `$.session.stop_pending` is
 //! gone (the pending Stop is `$.deck.confirm_stop`), and `$.session`
 //! without an open session has its keys in the same order as with one.
+//! It was captured again for the collapsed tool previews, the status
+//! line's `$.current.footer`, the named `$.deck.confirm_stop`, the
+//! notice cleared by a Stop that waits for its confirmation (a state of
+//! its own before it) and tool kinds for pi's built-in tools only.
 //! To capture it again, after a deliberate change of `$`:
 //! `NURSERY_UPDATE_GOLDEN=1 cargo test --workspace --test data_model_golden`.
 

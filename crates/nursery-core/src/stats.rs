@@ -78,6 +78,11 @@ pub struct StatsData {
     /// input, output, cache read and cache write tokens, the latest
     /// message's cache hit rate, the cost, context usage / window.
     pub text: String,
+    /// `text` without the context usage (`↑945k ... $246.322`), which pi
+    /// colors on its own.
+    pub usage_text: String,
+    /// The context usage / window (`54.6%/1.0M (auto)`).
+    pub context_text: String,
     /// `claude-opus-5-5 • high`: the model id and thinking level.
     pub model_text: String,
     /// `text` and `model_text` on one line.
@@ -153,10 +158,12 @@ pub fn data(stats: Option<&Value>, state: Option<&Value>, usage: Option<&Value>)
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let auto = if auto { " (auto)" } else { "" };
-    parts.push(match percent {
+    let usage_text = parts.join(" ");
+    let context_text = match percent {
         Some(p) => format!("{}%/{}{auto}", js_fixed(p, 1), format_tokens(window)),
         None => format!("?/{}{auto}", format_tokens(window)),
-    });
+    };
+    parts.push(context_text.clone());
 
     let model_id = model
         .and_then(|m| m.get("id"))
@@ -183,6 +190,8 @@ pub fn data(stats: Option<&Value>, state: Option<&Value>, usage: Option<&Value>)
         available: true,
         line: format!("{text}  {model_text}"),
         text,
+        usage_text,
+        context_text,
         model_text,
         context_percent: percent,
         context_warning: p > 70.0 && p <= 90.0,

@@ -84,6 +84,13 @@ enum NodeSchema {
         #[serde(flatten)]
         props: TagProps,
     },
+    /// One line of runs, some of them links (`{text, url, tint, quiet}`).
+    Spans {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: SpansProps,
+    },
     /// A borderless button opening a menu.
     MenuButton {
         #[serde(flatten)]
@@ -208,7 +215,8 @@ pub fn json_schema() -> Value {
         "rename_session": "Set a session's title (`session`/`host`, the template item, or the open one) to `value` with babysit title; an empty `value` removes it. Closes the Rename sheet.",
         "toggle_host": "Open or close the sidebar section of host `value` (default: the template item's `host`). Persisted.",
         "set_tag": "Set a session's color tag (`session`/`host`, the template item, or the open one) to `value` (red, orange, yellow, green, blue, purple, gray), replacing another; its current color clears it. One color per session. A menu's `tag` entry sets `value` to the dot clicked. Kept by nursery in state.json.",
-        "stop_session": "Kill a session (`session`/`host`, the template item, or the open one) with babysit kill. Sessions that are not deck sessions need a second, confirming Stop.",
+        "stop_session": "Kill a session (`session`/`host`, the template item, or the open one) with babysit kill. Sessions that are not deck sessions need a second, confirming Stop: the first sets `$.deck.confirm_stop` (the default definition shows a confirmation sheet).",
+        "cancel_stop": "Drop a Stop waiting for its confirmation (`$.deck.confirm_stop`). Any other action drops it too.",
         "send_rpc": "Send `rpc` (interpolated) as a pi RPC command. Never sent to read-only sessions.",
         "set_filter": "Set filter `field` (query, hosts, kinds, running_only, namespace) to `value`; lists are comma-separated, hosts `all` means every host. Persisted.",
         "toggle_filter": "Flip `running_only`, or add/remove `value` in `kinds` or `hosts`. Persisted.",

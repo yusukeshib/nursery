@@ -25,8 +25,8 @@ pub enum SessionKind {
     /// `pi --mode rpc` in namespace `pi-rpc` (how nursery starts sessions):
     /// full control while it runs.
     Deck,
-    /// Another `pi --mode rpc` (e.g. a pi-babysit subagent under
-    /// `pi/<parent>`): read-only transcript.
+    /// Another `pi --mode rpc`, one nursery did not start (e.g. a
+    /// subagent another program runs): read-only transcript.
     PiRpc,
     /// Anything else: read-only Log and Screen views.
     Process,
@@ -53,21 +53,118 @@ impl SessionKind {
     }
 }
 
-/// Whether a command line runs `pi --mode rpc`: an argument whose base name
-/// is `pi`, followed later by `--mode rpc` (two arguments) or `--mode=rpc`.
+/// Whether a command line runs `pi --mode rpc`, however it is wrapped:
 ///
-/// Arguments are not split further, so a shell script that merely mentions
-/// `pi --mode rpc` inside one `-c` string (e.g. a `babysit run` call) is not
-/// a pi RPC session. pi-babysit wraps pi as
-/// `sh -c 'stty …; exec "$0" "$@"' pi --mode rpc …`, so pi is its own
-/// argument there.
+/// - an argument whose base name is `pi`, followed later by `--mode rpc`
+///   (two arguments) or `--mode=rpc` (e.g. `pi --mode rpc`, or a wrapper
+///   such as `sh -c '…exec "$0" "$@"' pi --mode rpc …`), or
+/// - a shell's `-c` script with a simple command that runs `pi` (in
+///   command position, after `exec`, `env`, `command`, `nohup` or variable
+///   assignments) with `--mode rpc` (e.g. `sh -c 'cd x && exec pi --mode
+///   rpc'`).
+///
+/// A script that only passes `pi --mode rpc` to another program (e.g.
+/// `babysit run -- pi --mode rpc`) does not run pi itself, so it is not a
+/// pi RPC session.
 pub fn is_pi_rpc_command(cmd: &[String]) -> bool {
-    let Some(pi) = cmd.iter().position(|a| a.rsplit('/').next() == Some("pi")) else {
+    let words: Vec<&str> = cmd.iter().map(String::as_str).collect();
+    if runs_pi_rpc(&words, true) {
+        return true;
+    }
+    shell_scripts(cmd).any(|script| {
+        simple_commands(script).any(|c| {
+            let words: Vec<&str> = c.iter().map(String::as_str).collect();
+            runs_pi_rpc(&words, false)
+        })
+    })
+}
+
+/// `pi` (by base name) followed by `--mode rpc` / `--mode=rpc`: anywhere
+/// in `words` (`anywhere`), or as the command a simple shell command runs.
+fn runs_pi_rpc(words: &[&str], anywhere: bool) -> bool {
+    let is_pi = |w: &&str| w.rsplit('/').next() == Some("pi");
+    let pi = if anywhere {
+        words.iter().position(is_pi)
+    } else {
+        let first = words
+            .iter()
+            .position(|w| !matches!(*w, "exec" | "env" | "command" | "nohup") && !is_assignment(w));
+        first.filter(|&i| is_pi(&words[i]))
+    };
+    let Some(pi) = pi else {
         return false;
     };
-    let rest = &cmd[pi + 1..];
-    rest.iter().any(|a| a == "--mode=rpc")
-        || rest.windows(2).any(|w| w[0] == "--mode" && w[1] == "rpc")
+    let rest = &words[pi + 1..];
+    rest.contains(&"--mode=rpc") || rest.windows(2).any(|w| w[0] == "--mode" && w[1] == "rpc")
+}
+
+/// `NAME=value`.
+fn is_assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// The `-c` scripts of a shell command line (`sh -c`, `bash -lc`, ...).
+fn shell_scripts(cmd: &[String]) -> impl Iterator<Item = &str> {
+    let shell = cmd.first().is_some_and(|s| {
+        matches!(
+            s.rsplit('/').next(),
+            Some("sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+        )
+    });
+    cmd.windows(2)
+        .filter(move |w| {
+            shell && w[0].starts_with('-') && !w[0].starts_with("--") && w[0].ends_with('c')
+        })
+        .map(|w| w[1].as_str())
+}
+
+/// The simple commands of a shell script as words: split at `;`, `&`,
+/// `|` and newlines, words at blanks, with quotes removed. Enough to find
+/// the program a command runs; not a full shell parser.
+fn simple_commands(script: &str) -> impl Iterator<Item = Vec<String>> {
+    let mut commands = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for c in script.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                in_word = true;
+            }
+            (None, ';' | '&' | '|' | '\n' | '(' | ')') => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+                if !words.is_empty() {
+                    commands.push(std::mem::take(&mut words));
+                }
+            }
+            (None, c) if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            (None, c) => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    if !words.is_empty() {
+        commands.push(words);
+    }
+    commands.into_iter()
 }
 
 /// The kind of a list row: `deck` needs both the `pi-rpc` namespace and a
@@ -168,8 +265,8 @@ pub struct SessionRow<'a> {
     /// `host/id`.
     key: String,
     kind: SessionRowKind,
-    /// deck (namespace pi-rpc), pi_rpc (another `pi --mode rpc`, e.g. a
-    /// pi-babysit subagent) or process (anything else).
+    /// deck (namespace pi-rpc), pi_rpc (another `pi --mode rpc`, one
+    /// nursery did not start) or process (anything else).
     session_kind: SessionKind,
     /// One flag per kind.
     deck: bool,
@@ -506,7 +603,7 @@ mod tests {
             classify(&info(Some("pi-rpc"), &["pi", "--mode", "json"])),
             SessionKind::Process
         );
-        // pi-babysit subagent shape.
+        // pi as the arguments of an exec wrapper, in another namespace.
         let sub = [
             "sh",
             "-c",
@@ -533,6 +630,13 @@ mod tests {
             &["pi", "--mode", "rpc", "--no-session"],
             &["/usr/local/bin/pi", "--model", "m", "--mode", "rpc"],
             &["pi", "--mode=rpc"],
+            &["sh", "-c", "exec pi --mode rpc"],
+            &[
+                "/bin/bash",
+                "-lc",
+                "cd /w && FOO=1 exec /opt/bin/pi --mode rpc --no-session",
+            ],
+            &["zsh", "-c", "env A=b 'pi' --mode=rpc"],
         ] {
             assert!(is_pi_rpc_command(&cmd(args)), "{args:?}");
             assert_eq!(classify(&info(None, args)), SessionKind::PiRpc, "{args:?}");
@@ -541,6 +645,8 @@ mod tests {
         for args in [
             &["sleep", "600"][..],
             &["/bin/zsh", "-c", "babysit run -d -- pi --mode rpc"],
+            &["sh", "-c", "echo pi --mode rpc; pi --mode json"],
+            &["python3", "-c", "pi --mode rpc"],
             &["pi", "--mode", "json"],
             &["pi"],
             &["pip", "--mode", "rpc"],

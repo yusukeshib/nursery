@@ -16,6 +16,7 @@
 //!   protocol.
 //! - [`ui`]: UI definition model, validation, bindings, templates, schema.
 
+pub mod ansi;
 pub mod engine;
 pub mod filter;
 pub mod framing;

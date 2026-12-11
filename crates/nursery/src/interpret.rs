@@ -58,7 +58,7 @@ pub struct Env {
     pub dimmed: bool,
     /// The window is the key window (selection uses the accent color).
     pub window_active: bool,
-    /// Element id of the pressable or `hover_group` container the pointer
+    /// Element id of the pressable the pointer
     /// is over (kept by the view).
     pub hovered: Option<SharedString>,
     /// Inside the hovered container: `hover_only` buttons are shown.
@@ -313,16 +313,9 @@ fn container_node(
             .clone()
             .map(|view| resize_handle(node, width, limits, view, env));
     }
-    if props.hover_group {
-        let (d, inner) = track_hover(d, node, env);
-        d.children(children(node, &inner, cx))
-            .children(handle)
-            .into_any_element()
-    } else {
-        d.children(children(node, env, cx))
-            .children(handle)
-            .into_any_element()
-    }
+    d.children(children(node, env, cx))
+        .children(handle)
+        .into_any_element()
 }
 
 fn resize_handle(
@@ -376,7 +369,7 @@ fn resize_handle(
         .on_mouse_up_out(MouseButton::Left, release)
 }
 
-/// Makes `d` (a pressable or `hover_group` container) report the pointer
+/// Makes `d` (a pressable) report the pointer
 /// entering and leaving it to the view, and returns the environment for its
 /// children, where `hover_only` buttons are shown while it is hovered. The
 /// view re-renders on a change, so a button is laid out and painted in the
@@ -568,14 +561,15 @@ fn content_image(block: &Value) -> Option<ContentImage> {
     })
 }
 
-/// A collapsible block: `header` always, `body` while open. Clicking the
-/// header toggles the open state kept by the view under `key`.
+/// A collapsible block: `header` always, then `body(open)` (the body while
+/// open, a preview or nothing while closed). Clicking the header toggles
+/// the open state kept by the view under `key`.
 fn collapsible(
     key: SharedString,
     open: bool,
     props: &nursery_core::ui::CollapsibleProps,
     header: AnyElement,
-    body: impl FnOnce() -> Vec<AnyElement>,
+    body: impl FnOnce(bool) -> Vec<AnyElement>,
     env: &Env,
     cx: &App,
 ) -> AnyElement {
@@ -614,10 +608,10 @@ fn collapsible(
         });
     }
     let mut c = Collapsible::new().open(open).child(head.test_support());
-    if open {
-        for b in body() {
-            c = c.content(div().pl(px(16.)).child(b));
-        }
+    for b in body(open) {
+        let b = div().pl(px(16.)).child(b);
+        // Closed, the collapsible hides its content: a preview is a child.
+        c = if open { c.content(b) } else { c.child(b) };
     }
     c = c.gap(px(props.gap.unwrap_or(4.)));
     if let Some(v) = props.padding {
@@ -656,7 +650,10 @@ fn untemplated(item: &Value, env: &Env, cx: &App) -> AnyElement {
         open,
         &props,
         header,
-        || {
+        |open| {
+            if !open {
+                return Vec::new();
+            }
             vec![raw_json(
                 env.element_id("untemplated-json"),
                 item,
@@ -735,6 +732,10 @@ fn text_with(
     }
     if mono {
         d = d.font_family(MONO_FONT);
+    }
+    if style == TextStyle::Numeric {
+        // Tabular (monospaced) digits.
+        d = d.font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
     }
     if italic {
         d = d.italic();
@@ -974,6 +975,78 @@ fn with_value(a: &ActionSpec, value: &str) -> ActionSpec {
     ActionSpec::Full(Box::new(call))
 }
 
+/// A `spans` node: one line of runs, cut at the end; runs with a `url`
+/// are links in the link (accent) color.
+fn spans(node: &Node, p: &nursery_core::ui::SpansProps, env: &Env, cx: &App) -> AnyElement {
+    let style = p.style.unwrap_or(TextStyle::Caption);
+    let (size, weight, mono) = text_metrics(style);
+    let size = size * env.scale;
+    let pal = Palette::global(cx);
+    let runs = path::eval(&p.value, env.scope())
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut d = div()
+        .flex()
+        .flex_row()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_size(px(size))
+        .line_height(px((size * 1.35).round()))
+        .font_weight(weight)
+        .text_color(env.text_color(style, None, cx));
+    if mono {
+        d = d.font_family(MONO_FONT);
+    }
+    if style == TextStyle::Numeric {
+        d = d.font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+    }
+    if p.grow {
+        d = d.flex_1();
+    }
+    // Keeps the line's height while it has no runs.
+    d = d.child(div().w(px(0.)).child("\u{200b}"));
+    for (i, run) in runs.iter().enumerate() {
+        let Some(text) = run.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        let tint = run
+            .get("tint")
+            .and_then(|t| serde_json::from_value::<Tint>(t.clone()).ok());
+        let mut s = div().flex_none().child(SharedString::from(text.to_owned()));
+        if let Some(t) = tint {
+            s = s.text_color(pal.tint(t));
+        } else if run.get("quiet").and_then(Value::as_bool) == Some(true) {
+            s = s.text_color(pal.tertiary);
+        }
+        match run.get("url").and_then(Value::as_str) {
+            Some(url) if !url.is_empty() => {
+                let url = url.to_owned();
+                d = d.child(
+                    s.id(SharedString::from(format!(
+                        "{}-{}-{i}",
+                        env.element_id(&node.id),
+                        "run"
+                    )))
+                    .text_color(pal.accent)
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| open_link(&url, cx))
+                    .test_support(),
+                );
+            }
+            _ => d = d.child(s),
+        }
+    }
+    d.into_any_element()
+}
+
+/// Opens a link from a `spans` node: with the system, which hands
+/// `babysit://` URLs to the app registered for them.
+fn open_link(url: &str, cx: &mut App) {
+    cx.open_url(url);
+}
+
 /// A `tag` node: a small dot in the tag's color (none without a tag).
 fn tag_dots(v: &Value, env: &Env, cx: &App) -> AnyElement {
     let pal = Palette::global(cx);
@@ -1091,8 +1164,20 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                     d = d.bg(pal.inactive_selection);
                 }
             }
+            let double = p.double_action.as_ref().and_then(|a| env.on_action(a));
             if let Some(handler) = env.on_action(&p.action) {
-                d = d.on_click(handler);
+                d = d.on_click(move |e: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    // The first click runs `action`; a double click runs
+                    // only `double_action` (when there is one).
+                    match (&double, e.click_count()) {
+                        (Some(double), n) if n >= 2 => {
+                            if n == 2 {
+                                double(e, window, cx);
+                            }
+                        }
+                        _ => handler(e, window, cx),
+                    }
+                });
             }
             // A right click opens the row's context menu (see `menu.rs`).
             if let (Some(entries), Some(view)) = (&p.context_menu, env.view.clone()) {
@@ -1169,9 +1254,14 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 open,
                 p,
                 header,
-                || {
-                    kids.filter(|c| shown(c, env))
-                        .map(|c| render_node(c, env, cx))
+                |open| {
+                    // The first `preview` body children show while it is
+                    // closed, the others while it is open.
+                    let preview = p.preview.unwrap_or(0) as usize;
+                    kids.enumerate()
+                        .filter(|(i, _)| (*i < preview) != open)
+                        .filter(|(_, c)| shown(c, env))
+                        .map(|(_, c)| render_node(c, env, cx))
                         .collect()
                 },
                 env,
@@ -1256,6 +1346,7 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
         }
         NodeKind::MenuButton(p) => menu_button(node, p, env, cx),
         NodeKind::Tag(p) => tag_dots(path::eval(&p.value, env.scope()), env, cx),
+        NodeKind::Spans(p) => spans(node, p, env, cx),
         NodeKind::VirtualList(p) => {
             let Some((state, items)) = env.lists.get(&node.id).cloned() else {
                 return unsupported("virtual_list", "no list state", cx);

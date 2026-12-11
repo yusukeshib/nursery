@@ -309,6 +309,8 @@ impl Engine {
             Action::ToggleFilter { field, value } => {
                 self.change_filter(|f| f.toggle(&field, value.as_deref()))
             }
+            // Cancelled above, as by any other action.
+            Action::CancelStop => Ok(()),
             Action::ResetFilter => self.change_filter(|f| {
                 *f = Filter::default();
                 Ok(())

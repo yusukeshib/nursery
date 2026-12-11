@@ -1,7 +1,7 @@
 //! Read-only views: the replay of sessions nursery does not control, or no
 //! longer controls.
 //!
-//! `pi_rpc` sessions (e.g. pi-babysit subagents) and deck sessions that no
+//! `pi_rpc` sessions (pi RPC sessions nursery did not start) and deck sessions that no
 //! longer run show their transcript, plain processes their log, all read
 //! with `babysit log --raw --since S` ([`crate::transport::Transport::log`]),
 //! which has no way to write to the session. Reading starts near the end of

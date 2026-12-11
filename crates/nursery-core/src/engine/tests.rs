@@ -1157,7 +1157,22 @@ fn stop_needs_a_confirming_call_unless_deck() {
     assert_eq!(d["deck"]["confirm_stop"]["id"], sub_ref.id.as_str());
     assert_eq!(d["session"]["stop_label"], "Confirm Stop");
     assert_eq!(d["deck"]["confirm_stop"]["kind"], "pi_rpc");
-    assert_eq!(d["deck"]["notice"]["level"], "error");
+    // What the confirmation sheet names.
+    assert_eq!(
+        d["deck"]["confirm_stop"]["label"],
+        sub["label"].as_str().unwrap()
+    );
+    assert!(d["deck"]["confirm_stop"]["host_label"].is_string());
+    // The sheet asks; no notice.
+    assert_eq!(d["deck"]["notice"], Value::Null);
+    // cancel_stop drops it.
+    deck.act(json!({"name": "cancel_stop"})).unwrap();
+    assert_eq!(deck.data()["deck"]["confirm_stop"], Value::Null);
+    deck.act(target("stop_session", &sub)).unwrap();
+    assert_eq!(
+        deck.data()["deck"]["confirm_stop"]["id"],
+        sub_ref.id.as_str()
+    );
     // Another action in between cancels it.
     deck.act(json!({"name": "set_filter", "field": "query", "value": ""}))
         .unwrap();

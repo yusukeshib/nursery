@@ -48,7 +48,7 @@ mod tests {
     fn template_selection() {
         let text = r#"{"version": 1, "layout": {"id": "r", "type": "column"}, "templates": [
             {"name": "queue", "match": {"kind": "raw", "type": "queue_update"}, "layout": {"id": "q", "type": "text", "text": "queue"}},
-            {"name": "babysit", "match": {"kind": "tool", "type": "babysit_run"}, "layout": {"id": "b", "type": "text", "text": "{{ item.summary }}"}},
+            {"name": "mine", "match": {"kind": "tool", "type": "my_tool"}, "layout": {"id": "b", "type": "text", "text": "{{ item.summary }}"}},
             {"name": "tool", "match": {"kind": "tool"}, "layout": {"id": "t", "type": "text", "text": "{{ item.tool_name }}"}},
             {"name": "error", "match": {"kind": "assistant", "when": "item.error"}, "layout": {"id": "e", "type": "text", "text": "{{ item.error }}"}},
             {"name": "assistant", "match": {"kind": "assistant"}, "layout": {"id": "a", "type": "markdown", "text": "{{ item.text }}"}},
@@ -69,8 +69,8 @@ mod tests {
         );
         // Tool items match `type` against the tool name.
         assert_eq!(
-            name(json!({"kind": "tool", "tool_name": "babysit_run"})).as_deref(),
-            Some("babysit")
+            name(json!({"kind": "tool", "tool_name": "my_tool"})).as_deref(),
+            Some("mine")
         );
         assert_eq!(
             name(json!({"kind": "tool", "tool_name": "bash"})).as_deref(),

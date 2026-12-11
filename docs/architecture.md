@@ -76,10 +76,13 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   - `deck`: `pi --mode rpc` in namespace `pi-rpc`, as nursery starts it
     (`babysit run -d --namespace pi-rpc -- pi --mode rpc`). Full control
     while it runs. Anything else in that namespace is not a deck session.
-  - `pi_rpc`: any other `pi --mode rpc`, e.g. a pi-babysit subagent.
-    Read-only, because its stdin is the parent pi's RPC channel: anything
-    nursery wrote would be read by pi as if the parent sent it. To instruct
-    a subagent, ask its parent.
+  - `pi_rpc`: any other `pi --mode rpc`, one nursery did not start: its
+    command line runs a `pi` executable with `--mode rpc`, directly, as
+    the arguments of a wrapper, or as a command of a shell's `-c` script
+    (a script that only passes `pi --mode rpc` to another program is a
+    process). Read-only, because its stdin belongs to whoever started it:
+    anything nursery wrote would be read by pi as if its owner sent it.
+    To instruct it, ask its owner.
   - `process`: anything else. Read-only Log and Screen views.
 - **The list** follows one `babysit events` stream per host (`hello`, a
   snapshot, then changes). The list watcher is the one owner of the host

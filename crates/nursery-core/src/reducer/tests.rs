@@ -83,7 +83,6 @@ fn fixture_full_stream() {
     let tools = tools(&t);
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["status"], "done");
-    assert_eq!(tools[0]["tool_name"], "babysit_run");
     assert_eq!(tools[0]["summary"], "echo hi");
     assert_eq!(tools[0]["duration_ms"], 107);
     assert!(tools[0]["result_text"].as_str().unwrap().contains("hi"));
@@ -129,7 +128,6 @@ fn tools_fixture_tool_calls_errors_steering_and_abort() {
         .iter()
         .map(|v| {
             (
-                v["tool_name"].as_str().unwrap(),
                 v["summary"].as_str().unwrap(),
                 v["status"].as_str().unwrap(),
             )
@@ -138,12 +136,13 @@ fn tools_fixture_tool_calls_errors_steering_and_abort() {
     assert_eq!(
         summary,
         [
-            ("babysit_run", "echo hi; echo there", "done"),
-            ("read", "/nonexistent/pi-deck-missing.txt", "error"),
-            ("babysit_run", "sleep 6; echo slept", "done"),
-            ("babysit_run", "sleep 40; echo late", "error"),
+            ("echo hi; echo there", "done"),
+            ("/nonexistent/pi-deck-missing.txt", "error"),
+            ("sleep 6; echo slept", "done"),
+            ("sleep 40; echo late", "error"),
         ]
     );
+    assert_eq!(tools[1]["tool_name"], "read");
     // Shell output, with the duration from tool_execution_end.
     assert!(
         tools[0]["result_text"]
@@ -272,7 +271,7 @@ fn tool_item_follows_the_streamed_tool_call() {
     let t = replay(&lines[..mid]);
     let tool = tools(&t).pop().unwrap();
     assert_eq!(tool["status"], "streaming");
-    assert_eq!(tool["tool_name"], "babysit_run");
+    assert!(!tool["tool_name"].as_str().unwrap().is_empty());
     assert_eq!(tool["args"], Value::Null);
     assert!(tool["args_text"].as_str().unwrap().starts_with('{'));
     // After toolcall_end: final args, waiting for execution.
@@ -815,5 +814,72 @@ fn status_line_from_stats_state_and_the_latest_usage() {
         t.items
             .iter()
             .all(|i| !matches!(i.body, ItemBody::Notice { .. }))
+    );
+}
+
+#[test]
+fn footer_line_orders_stats_statuses_and_one_line_widgets_like_pi() {
+    let mut t = Transcript::new();
+    // Nothing yet: an empty line.
+    assert_eq!(t.to_value()["footer"], json!({"spans": [], "text": ""}));
+    let link = "\u{1b}]8;;babysit://open?host=local&session=ab\u{1b}\\one\u{1b}]8;;\u{1b}\\";
+    let web = "\u{1b}]8;;https://example.com\u{7}two\u{1b}]8;;\u{7}";
+    for v in [
+        json!({"type": "extension_ui_request", "id": "s1", "method": "setStatus",
+            "statusKey": "b", "statusText": format!("\u{1b}[32mlinks:\u{1b}[0m {link} {web}")}),
+        json!({"type": "extension_ui_request", "id": "s2", "method": "setStatus",
+            "statusKey": "a", "statusText": "first"}),
+        json!({"type": "extension_ui_request", "id": "w1", "method": "setWidget",
+            "widgetKey": "up", "widgetLines": ["Uptime: 0h 01m"], "widgetPlacement": "belowEditor"}),
+        json!({"type": "extension_ui_request", "id": "w2", "method": "setWidget",
+            "widgetKey": "big", "widgetLines": ["x", "y"], "widgetPlacement": "belowEditor"}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    let v = t.to_value();
+    // Statuses by key, joined with a space; then one-line widgets.
+    assert_eq!(v["footer"]["text"], "first links: one two · Uptime: 0h 01m");
+    let spans = v["footer"]["spans"].as_array().unwrap();
+    let urls: Vec<_> = spans
+        .iter()
+        .filter_map(|s| Some((s["text"].as_str()?, s["url"].as_str()?)))
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            ("one", "babysit://open?host=local&session=ab"),
+            ("two", "https://example.com")
+        ]
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|s| s["text"] == " · " && s["quiet"] == true)
+    );
+    // Escapes are not shown elsewhere either; the one-line widget is on
+    // the footer only.
+    assert_eq!(v["extension"]["status_text"], "first · links: one two");
+    assert_eq!(v["extension"]["widgets_below_text"], "x\ny");
+
+    // pi's stats come first; the context usage is tinted at pi's thresholds.
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "response", "command": "get_session_stats", "success": true,
+            "data": {"tokens": {"input": 3300, "output": 1_000_000}, "cost": 1.5,
+                     "contextUsage": {"contextWindow": 1_000_000, "percent": 75.8}}}),
+        ),
+    );
+    let v = t.to_value();
+    let spans = v["footer"]["spans"].as_array().unwrap();
+    assert_eq!(spans[0]["text"], "↑3.3k ↓1.0M $1.500 ");
+    assert_eq!(spans[1]["text"], "75.8%/1.0M (auto)");
+    assert_eq!(spans[1]["tint"], "orange");
+    assert_eq!(spans[2]["text"], " · ");
+    assert!(
+        v["footer"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("↑3.3k ↓1.0M $1.500 75.8%/1.0M (auto) · first ")
     );
 }

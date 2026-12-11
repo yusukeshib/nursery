@@ -28,6 +28,8 @@ pub enum Action {
     /// Close the new-session sheet.
     CancelNewSession,
     StopSession(SessionRef),
+    /// Drop a Stop waiting for its confirmation.
+    CancelStop,
     /// Ask for a new title of a session (opens the rename sheet).
     BeginRename(SessionRef),
     /// Close the rename sheet.
@@ -138,6 +140,7 @@ pub fn resolve(
             }
         }
         "reset_filter" => Ok(Action::ResetFilter),
+        "cancel_stop" => Ok(Action::CancelStop),
         "begin_new_session" => call
             .and_then(|c| text(&c.host, scope))
             .or_else(|| current.map(|s| s.host.clone()))
