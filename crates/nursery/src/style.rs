@@ -32,8 +32,92 @@ pub fn load_fonts(cx: &App) {
     });
 }
 
-/// Height of a source-list row.
+/// Height of a source-list row at the default text size.
 pub const ROW_HEIGHT: f32 = 28.;
+
+/// The body text size by default, in points.
+pub const DEFAULT_TEXT_SIZE: f32 = 13.;
+/// The body text sizes ⌘+ and ⌘- step through (as in Mail and Terminal,
+/// whole points up to 16, then 2 pt steps).
+const TEXT_SIZES: [f32; 9] = [10., 11., 12., 13., 14., 15., 16., 18., 20.];
+
+/// The window's text size: the body size every role is scaled from. Text
+/// fields and menus (GPUI Kit's rem-sized controls) follow through the
+/// theme's font size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextSize(pub f32);
+
+impl Global for TextSize {}
+
+impl Default for TextSize {
+    fn default() -> Self {
+        Self(DEFAULT_TEXT_SIZE)
+    }
+}
+
+impl TextSize {
+    /// The window's text size (the default before one is set).
+    pub fn global(cx: &App) -> Self {
+        cx.try_global::<TextSize>().copied().unwrap_or_default()
+    }
+
+    /// `size` limited to the sizes there are steps for.
+    pub fn clamped(size: f32) -> Self {
+        let (min, max) = (TEXT_SIZES[0], TEXT_SIZES[TEXT_SIZES.len() - 1]);
+        Self(if size.is_finite() {
+            size.clamp(min, max)
+        } else {
+            DEFAULT_TEXT_SIZE
+        })
+    }
+
+    /// The next step up, or this size at the largest.
+    pub fn bigger(self) -> Self {
+        Self(
+            TEXT_SIZES
+                .iter()
+                .copied()
+                .find(|s| *s > self.0 + 0.01)
+                .unwrap_or(self.0),
+        )
+    }
+
+    /// The next step down, or this size at the smallest.
+    pub fn smaller(self) -> Self {
+        Self(
+            TEXT_SIZES
+                .iter()
+                .rev()
+                .copied()
+                .find(|s| *s < self.0 - 0.01)
+                .unwrap_or(self.0),
+        )
+    }
+
+    pub fn is_default(self) -> bool {
+        (self.0 - DEFAULT_TEXT_SIZE).abs() < 0.01
+    }
+
+    /// How much larger than the default every text role is.
+    pub fn scale(self) -> f32 {
+        self.0 / DEFAULT_TEXT_SIZE
+    }
+}
+
+/// Sets the window's text size: the roles' sizes and GPUI Kit's theme (text
+/// fields, menus).
+pub fn set_text_size(size: TextSize, cx: &mut App) {
+    cx.set_global(size);
+    apply_theme_text_size(size, cx);
+}
+
+fn apply_theme_text_size(size: TextSize, cx: &mut App) {
+    let scale = size.scale();
+    Theme::update(cx, |t| {
+        t.font_size = px(13. * scale);
+        t.mono_font_size = px(12. * scale);
+    });
+}
 /// Height of the title bar area (traffic lights, pane titles).
 pub const TITLEBAR_HEIGHT: f32 = 52.;
 /// Corner radius of rows, buttons and fields.
@@ -270,8 +354,6 @@ pub fn apply_appearance(accent: Accent, window: &mut Window, cx: &mut App) {
     Theme::update(cx, |t| {
         t.font_family = UI_FONT.into();
         t.mono_font_family = MONO_FONT.into();
-        t.font_size = px(13.);
-        t.mono_font_size = px(12.);
         t.radius = px(RADIUS);
         t.primary = p.accent;
         t.primary_hover = p.accent.opacity(0.9);
@@ -286,4 +368,28 @@ pub fn apply_appearance(accent: Accent, window: &mut Window, cx: &mut App) {
         t.background = p.content;
         t.link = p.accent;
     });
+    apply_theme_text_size(TextSize::global(cx), cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_TEXT_SIZE, TextSize};
+
+    #[test]
+    fn text_size_steps_and_limits() {
+        let d = TextSize::default();
+        assert!(d.is_default());
+        assert_eq!(d.bigger(), TextSize(14.));
+        assert_eq!(d.smaller(), TextSize(12.));
+        assert_eq!(TextSize(16.).bigger(), TextSize(18.));
+        assert_eq!(TextSize(20.).bigger(), TextSize(20.));
+        assert_eq!(TextSize(10.).smaller(), TextSize(10.));
+        // Sizes between steps go to the next step.
+        assert_eq!(TextSize(13.5).bigger(), TextSize(14.));
+        assert_eq!(TextSize(13.5).smaller(), TextSize(13.));
+        assert_eq!(TextSize::clamped(50.), TextSize(20.));
+        assert_eq!(TextSize::clamped(2.), TextSize(10.));
+        assert_eq!(TextSize::clamped(f32::NAN), TextSize(DEFAULT_TEXT_SIZE));
+        assert!((TextSize(26.).scale() - 2.).abs() < 1e-6);
+    }
 }

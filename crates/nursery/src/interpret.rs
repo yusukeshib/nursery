@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::base::{SelectableText, TextSelection};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::input::{Textarea, TextareaState};
@@ -63,6 +64,11 @@ pub struct Env {
     pub in_hover: bool,
     /// Widths the user gave `resizable` containers, by node id.
     pub widths: Rc<HashMap<String, f32>>,
+    /// The window's text size relative to the default (⌘+ / ⌘-).
+    pub scale: f32,
+    /// Text here can be selected and copied (not inside pressables, which
+    /// stay rows to click).
+    pub selectable: bool,
 }
 
 impl Env {
@@ -82,6 +88,10 @@ impl Env {
     }
     fn element_id(&self, id: &str) -> SharedString {
         format!("{}{}", self.prefix, id).into()
+    }
+    /// `size` points at the window's text size.
+    fn size(&self, size: f32) -> Pixels {
+        px(size * self.scale)
     }
     /// A click handler running `action` with `item`.
     fn handler_for(
@@ -123,6 +133,23 @@ impl Env {
 /// start moving the window).
 fn keep_mouse_down<E: InteractiveElement>(e: E) -> E {
     e.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+/// How far the pointer may move between press and release for a click to
+/// toggle a block (farther is a drag that selects text).
+const CLICK_SLOP: f32 = 4.;
+
+/// Whether `e` was a drag rather than a click, or made a text selection
+/// (a drag or a double click on text): such a click does not toggle.
+fn selects_text(e: &ClickEvent, window: &mut Window, cx: &mut App) -> bool {
+    let dragged = match e {
+        ClickEvent::Mouse(m) => {
+            let d = m.up.position - m.down.position;
+            f32::from(d.x).abs() > CLICK_SLOP || f32::from(d.y).abs() > CLICK_SLOP
+        }
+        _ => false,
+    };
+    dragged || TextSelection::has_selection(window, cx)
 }
 
 const LAPTOP_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z"/><path d="M20.054 15.987H3.946"/></svg>"#;
@@ -169,7 +196,7 @@ fn surface(d: Div, s: Option<Surface>, cx: &App) -> Div {
     }
 }
 
-fn container(base: Div, props: &ContainerProps, cx: &App) -> Div {
+fn container(base: Div, props: &ContainerProps, env: &Env, cx: &App) -> Div {
     let p = Palette::global(cx);
     let mut d = base;
     if let Some(g) = props.gap {
@@ -222,13 +249,27 @@ fn container(base: Div, props: &ContainerProps, cx: &App) -> Div {
         d = d.font_family(MONO_FONT);
     }
     if props.drag {
-        d = d.on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, _| {
+        d = d.on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, cx| {
+            // On text, a press selects it instead.
+            if TextSelection::is_selectable_at(e.position, window, cx) {
+                return;
+            }
             if e.click_count == 2 {
                 window.titlebar_double_click();
             } else {
                 window.start_window_move();
             }
         });
+    }
+    if let (Some(input), Some(view)) = (&props.drop_files, env.view.clone()) {
+        let input = input.clone();
+        // Background only: a border would move the contents.
+        let highlight = p.accent.opacity(0.1);
+        d = d
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(highlight))
+            .on_drop(move |paths: &ExternalPaths, window, cx| {
+                let _ = view.update(cx, |v, cx| v.drop_paths(&input, paths.paths(), window, cx));
+            });
     }
     d
 }
@@ -258,7 +299,7 @@ fn container_node(
     env: &Env,
     cx: &App,
 ) -> AnyElement {
-    let mut d = container(base, props, cx);
+    let mut d = container(base, props, env, cx);
     let mut handle = None;
     if let (Some(limits), Some(default)) = (props.resizable, props.width) {
         let width = limits.clamp(env.widths.get(&node.id).copied().unwrap_or(default));
@@ -403,24 +444,35 @@ fn pretty_json(v: &Value, max_lines: Option<u32>) -> String {
     }
 }
 
-fn raw_json(v: &Value, max_lines: Option<u32>, cx: &App) -> AnyElement {
+fn raw_json(
+    id: SharedString,
+    v: &Value,
+    max_lines: Option<u32>,
+    env: &Env,
+    cx: &App,
+) -> AnyElement {
     let p = Palette::global(cx);
     let (size, _, _) = text_metrics(TextStyle::CodeSecondary);
-    div()
+    let text = pretty_json(v, max_lines);
+    let d = div()
         .font_family(MONO_FONT)
-        .text_size(px(size - 1.))
+        .text_size(env.size(size - 1.))
         .text_color(p.secondary)
         .bg(p.code)
         .rounded(px(RADIUS))
         .px(px(8.))
-        .py(px(6.))
-        .child(pretty_json(v, max_lines))
-        .into_any_element()
+        .py(px(6.));
+    if env.selectable {
+        d.child(SelectableText::new(id, text)).into_any_element()
+    } else {
+        d.child(text).into_any_element()
+    }
 }
 
 /// The image blocks of a pi content array, each scaled down to the
-/// available width and `max_height`.
-fn images(v: &Value, max_height: f32) -> AnyElement {
+/// available width and `max_height`. Clicking one opens it in the preview
+/// sheet.
+fn images(node: &Node, v: &Value, max_height: f32, env: &Env) -> AnyElement {
     let blocks = v.as_array().map(Vec::as_slice).unwrap_or_default();
     div()
         .flex()
@@ -430,9 +482,10 @@ fn images(v: &Value, max_height: f32) -> AnyElement {
             blocks
                 .iter()
                 .filter_map(content_image)
-                .map(|(image, size)| {
-                    let el = img(image).max_w_full().rounded(px(RADIUS));
-                    match size {
+                .enumerate()
+                .map(|(i, (image, size))| {
+                    let el = img(image.clone()).max_w_full().rounded(px(RADIUS));
+                    let el = match size {
                         // One image pixel per point, scaled down (never up) to
                         // `max_height`; the aspect ratio keeps the height when the
                         // width is limited by the pane.
@@ -441,7 +494,19 @@ fn images(v: &Value, max_height: f32) -> AnyElement {
                             el.w(px(w * scale)).aspect_ratio(w / h)
                         }
                         _ => el.max_h(px(max_height)).object_fit(ObjectFit::ScaleDown),
+                    };
+                    let mut d = div()
+                        .id(env.element_id(&format!("{}-{i}", node.id)))
+                        .flex_none()
+                        .child(el);
+                    if let Some(view) = env.view.clone() {
+                        d = d.cursor_pointer().on_click(move |_, window, cx| {
+                            let image = image.clone();
+                            let _ =
+                                view.update(cx, |v, cx| v.open_preview(image, size, window, cx));
+                        });
                     }
+                    d.test_support()
                 }),
         )
         .into_any_element()
@@ -516,6 +581,7 @@ fn collapsible(
     } else {
         Symbol::ChevronRight
     };
+    let chevron = 11. * env.scale;
     let mut head = div()
         .id(SharedString::from(format!("{key}-toggle")))
         .flex()
@@ -527,13 +593,17 @@ fn collapsible(
         .child(
             div()
                 .flex_none()
-                .w(px(12.))
-                .child(icon_el(symbol, p.tertiary, 11.)),
+                .w(px(chevron + 1.))
+                .child(icon_el(symbol, p.tertiary, chevron)),
         )
         .child(div().flex_1().min_w_0().child(header));
     if let Some(view) = env.view.clone() {
         let list_item = env.list_item.clone();
-        head = head.on_click(move |_: &ClickEvent, _window: &mut Window, cx: &mut App| {
+        head = head.on_click(move |e: &ClickEvent, window: &mut Window, cx: &mut App| {
+            // A drag (or double click) on the header selects its text.
+            if selects_text(e, window, cx) {
+                return;
+            }
             let _ = view.update(cx, |v, cx| {
                 v.set_expanded(key.clone(), !open, list_item.clone(), cx)
             });
@@ -566,6 +636,7 @@ fn untemplated(item: &Value, env: &Env, cx: &App) -> AnyElement {
     let key = env.element_id("untemplated");
     let open = env.expanded.get(&key).copied().unwrap_or(false);
     let header = text_with(
+        env.element_id("untemplated-text"),
         format!("{kind} (no template)"),
         TextStyle::CodeTertiary,
         None,
@@ -581,7 +652,15 @@ fn untemplated(item: &Value, env: &Env, cx: &App) -> AnyElement {
         open,
         &props,
         header,
-        || vec![raw_json(item, Some(40), cx)],
+        || {
+            vec![raw_json(
+                env.element_id("untemplated-json"),
+                item,
+                Some(40),
+                env,
+                cx,
+            )]
+        },
         env,
         cx,
     )
@@ -596,8 +675,18 @@ fn item_key(item: &Value) -> String {
     }
 }
 
+/// A text run: selectable (with element id `id`) where `env` allows it.
+fn text_run(id: SharedString, text: String, env: &Env) -> AnyElement {
+    if env.selectable {
+        SelectableText::new(id, text).into_any_element()
+    } else {
+        text.into_any_element()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn text_with(
+    id: SharedString,
     text: String,
     style: TextStyle,
     tint: Option<Tint>,
@@ -608,6 +697,7 @@ fn text_with(
     cx: &App,
 ) -> AnyElement {
     let (size, weight, mono) = text_metrics(style);
+    let size = size * env.scale;
     let mut d = div()
         .text_size(px(size))
         .line_height(px((size * 1.35).round()))
@@ -616,7 +706,7 @@ fn text_with(
     if style == TextStyle::Diff {
         // One element per line: added lines green, removed lines red.
         let p = Palette::global(cx);
-        let lines = text.lines().map(|l| {
+        let lines = text.lines().enumerate().map(|(i, l)| {
             let color = if l.starts_with('+') {
                 p.green
             } else if l.starts_with('-') {
@@ -624,7 +714,13 @@ fn text_with(
             } else {
                 p.secondary
             };
-            div().text_color(color).child(l.to_owned())
+            // An empty line still takes a line's height.
+            let line = if l.is_empty() { " " } else { l };
+            div().text_color(color).child(text_run(
+                format!("{id}-{i}").into(),
+                line.to_owned(),
+                env,
+            ))
         });
         return d
             .font_family(MONO_FONT)
@@ -652,7 +748,7 @@ fn text_with(
     if grow {
         d = d.flex_1().min_w_0();
     }
-    d.child(text).into_any_element()
+    d.child(text_run(id, text, env)).into_any_element()
 }
 
 /// A macOS push / borderless button.
@@ -827,7 +923,7 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             };
             container_node(base, node, p, env, cx)
         }
-        NodeKind::Scroll(p) => container(div().flex().flex_col(), p, cx)
+        NodeKind::Scroll(p) => container(div().flex().flex_col(), p, env, cx)
             .id(env.element_id(&node.id))
             .overflow_y_scroll()
             .children(children(node, env, cx))
@@ -860,10 +956,14 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 Some(Justify::Start) | None => d,
             };
             if style == PressStyle::Row || p.direction != Some(Direction::Column) {
-                d = d.h(px(ROW_HEIGHT));
+                // Taller with larger text (rows are never shorter than at
+                // the default size).
+                d = d.h(px((ROW_HEIGHT * env.scale.max(1.)).round()));
             }
             let (mut d, mut inner) = track_hover(d, node, env);
             inner.dimmed = dimmed;
+            // A row is clicked, not selected from.
+            inner.selectable = false;
             if style == PressStyle::Row && selected {
                 if env.window_active {
                     d = d.bg(pal.accent);
@@ -882,6 +982,7 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 .into_any_element()
         }
         NodeKind::Text(p) => text_with(
+            env.element_id(&format!("{}-text", node.id)),
             env.text(&p.text),
             p.style.unwrap_or(TextStyle::Body),
             p.tint,
@@ -901,7 +1002,7 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 .child(icon_el(
                     p.symbol,
                     env.text_color(style, p.tint, cx),
-                    size + 2.,
+                    (size + 2.) * env.scale,
                 ))
                 .into_any_element()
         }
@@ -913,9 +1014,11 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 text
             };
             div()
-                .text_size(px(12.))
+                .text_size(env.size(12.))
                 .text_color(pal.label)
-                .child(TextView::markdown(env.element_id(&node.id), text).selectable(true))
+                .child(
+                    TextView::markdown(env.element_id(&node.id), text).selectable(env.selectable),
+                )
                 .into_any_element()
         }
         NodeKind::Collapsible(p) => {
@@ -944,10 +1047,18 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 cx,
             )
         }
-        NodeKind::RawJson(p) => raw_json(path::eval(&p.value, env.scope()), p.max_lines, cx),
+        NodeKind::RawJson(p) => raw_json(
+            env.element_id(&format!("{}-json", node.id)),
+            path::eval(&p.value, env.scope()),
+            p.max_lines,
+            env,
+            cx,
+        ),
         NodeKind::Images(p) => images(
+            node,
             path::eval(&p.value, env.scope()),
             p.max_height.unwrap_or(300.),
+            env,
         ),
         NodeKind::Textarea(p) => match (env.item.is_none(), env.inputs.get(&node.id)) {
             (true, Some(state)) => {

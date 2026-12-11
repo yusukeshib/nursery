@@ -191,6 +191,13 @@ pub struct ContainerProps {
     /// across restarts. `width` is the default and must lie within them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resizable: Option<Resizable>,
+    /// Id of a textarea in `layout`: files dropped onto this container
+    /// (e.g. from Finder) are inserted into it at the cursor as absolute
+    /// paths, separated by spaces and shell-quoted where needed, while it is
+    /// shown and enabled. The container is highlighted while files are
+    /// dragged over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_files: Option<String>,
 }
 
 /// Width limits of a `resizable` container, in logical pixels.
@@ -398,8 +405,12 @@ pub struct TextareaProps {
     pub max_rows: Option<u32>,
     #[serde(default)]
     pub grow: bool,
-    /// Focus this textarea when the window opens and when a session is
-    /// opened (the first one in layout order wins).
+    /// The window's main text field (the composer): it has keyboard focus
+    /// whenever it is shown and enabled, no sheet is open and no other
+    /// textarea has focus — when the window opens, when a session is
+    /// opened, after a sheet closes and after a click outside text fields.
+    /// Printable keys typed while focus is elsewhere in the window go to it.
+    /// The first one in layout order wins.
     #[serde(default)]
     pub autofocus: bool,
     /// Condition (`path` or `!path`); the textarea is disabled (and its

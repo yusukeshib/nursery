@@ -675,6 +675,13 @@ impl Checker {
                 if let Some(r) = &c.resizable {
                     self.resizable(p, &ty, c.width, r, ctx);
                 }
+                if c.drop_files.is_some() && ctx.in_template() {
+                    self.error(
+                        &format!("{p}/drop_files"),
+                        "`drop_files` cannot be used inside a template",
+                        Some("a container in `layout`".into()),
+                    );
+                }
                 match ty.as_str() {
                     "row" => NodeKind::Row(c),
                     "column" => NodeKind::Column(c),
@@ -1203,6 +1210,17 @@ fn check_inputs(c: &mut Checker, n: &Node, inputs: &Inputs) {
                 check_action_inputs(c, &format!("{ptr}/change"), a, inputs);
             }
         }
+        NodeKind::Row(p) | NodeKind::Column(p) | NodeKind::Scroll(p) => {
+            if let Some(t) = &p.drop_files
+                && !inputs.textareas.contains(t)
+            {
+                c.error(
+                    &format!("{ptr}/drop_files"),
+                    format!("no textarea with id `{t}`"),
+                    Some(format!("one of: {}", inputs.textareas.join(", "))),
+                );
+            }
+        }
         _ => {}
     }
     for ch in &n.children {
@@ -1349,6 +1367,31 @@ mod tests {
             "{:#?}",
             c.issues
         );
+    }
+
+    #[test]
+    fn drop_files_names_a_layout_textarea() {
+        let text = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "in", "type": "textarea"},
+            {"id": "a", "type": "column", "drop_files": "in"},
+            {"id": "b", "type": "row", "drop_files": "nope"}
+        ]}, "templates": [{"name": "t", "match": {"kind": "user"}, "layout":
+            {"id": "t", "type": "column", "drop_files": "in"}}]}"#;
+        let c = check(text);
+        assert!(!c.ok());
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        assert_eq!(
+            pointers(text),
+            vec![
+                e("/templates/0/layout/drop_files"),
+                e("/layout/children/2/drop_files"),
+            ]
+        );
+        assert!(c.issues.iter().all(|i| i.expected.is_some()));
+        // The default definition drops onto its composer.
+        let default = crate::ui::DEFAULT_DEFINITION;
+        assert!(check(default).ok());
+        assert!(default.contains(r#""drop_files": "input""#));
     }
 
     #[test]

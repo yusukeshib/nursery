@@ -736,3 +736,274 @@ fn an_ended_event_stream_is_shown(cx: &mut TestAppContext) {
             .is_some_and(|t| t.contains("engine stopped"))
     });
 }
+
+/// Opens `s1` and makes it live: its composer is enabled.
+fn live_s1(cx: &mut VisualTestContext, view: &Entity<DeckView>, fake: &Fake) {
+    action(
+        cx,
+        view,
+        json!({"name": "open_session", "host": "local", "session": "s1"}),
+        None,
+    );
+    settle(cx, view, "connecting", |_, _| {
+        fake.log(|l| l.writes.iter().any(|w| w["type"] == "get_messages"))
+    });
+    fake.sync();
+    settle(cx, view, "live", |v, _| {
+        v.data()["session"]["connected"] == true
+    });
+}
+
+/// Whether textarea `id` has keyboard focus.
+fn focused(cx: &mut VisualTestContext, view: &Entity<DeckView>, id: &str) -> bool {
+    let state = view.read_with(cx, |v, _| v.inputs[id].clone());
+    use gpui_kit::Focusable as _;
+    cx.update(|window, cx| state.read(cx).focus_handle(cx).is_focused(window))
+}
+
+/// Draws a frame (the view keeps the composer's focus as it renders).
+fn redraw(cx: &mut VisualTestContext, view: &Entity<DeckView>) {
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn the_composer_keeps_focus(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    live_s1(cx, &view, &fake);
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "input"), "after opening a session");
+
+    // Focus on the window itself (a click outside text fields, a closed
+    // sheet): the composer takes it back, and typed keys reach it.
+    cx.update(|window, cx| view.update(cx, |v, cx| window.focus(&v.focus_handle, cx)));
+    cx.simulate_keystrokes("h i");
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "input"));
+    assert_eq!(input_text(cx, &view, "input"), "hi");
+
+    // The Filter keeps focus while the user is in it.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.on_focus_filter(&super::FocusFilter, window, cx)
+        })
+    });
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "filter-query"));
+    assert!(!focused(cx, &view, "input"));
+
+    // A sheet's field has focus while the sheet is open; Esc closes it and
+    // the composer has focus again.
+    action(
+        cx,
+        &view,
+        json!({"name": "begin_new_session", "host": "local"}),
+        None,
+    );
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "new-cwd"));
+    cx.simulate_keystrokes("escape");
+    redraw(cx, &view);
+    assert_eq!(data(cx, &view)["deck"]["new_session"], Value::Null);
+    assert!(focused(cx, &view, "input"));
+    // Cancel (a button or a click outside the sheet) does the same.
+    action(
+        cx,
+        &view,
+        json!({"name": "begin_new_session", "host": "local"}),
+        None,
+    );
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "new-cwd"));
+    action(cx, &view, json!("cancel_new_session"), None);
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "input"));
+}
+
+#[gpui_kit::test]
+fn readline_keys_in_the_composer(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    live_s1(cx, &view, &fake);
+    redraw(cx, &view);
+    cx.simulate_input("ls -la /tmp");
+    // ⌃W cuts the word before the cursor; ⌃Y puts it back.
+    cx.simulate_keystrokes("ctrl-w");
+    assert_eq!(input_text(cx, &view, "input"), "ls -la ");
+    cx.simulate_keystrokes("ctrl-y");
+    assert_eq!(input_text(cx, &view, "input"), "ls -la /tmp");
+    // ⌃A, ⌥F, ⌃K: cut to the end of the line from after the first word.
+    cx.simulate_keystrokes("ctrl-a alt-f ctrl-k");
+    assert_eq!(input_text(cx, &view, "input"), "ls");
+    // ⌃E, ⌃Y: the cut text at the end again.
+    cx.simulate_keystrokes("ctrl-e ctrl-y");
+    assert_eq!(input_text(cx, &view, "input"), "ls -la /tmp");
+    // ⌃B ⌃B, ⌃D: delete forward; ⌃H: backspace; ⌃F moves on.
+    cx.simulate_keystrokes("ctrl-b ctrl-b ctrl-d ctrl-h ctrl-f");
+    assert_eq!(input_text(cx, &view, "input"), "ls -la /p");
+    // ⌃U: cut to the start of the line.
+    cx.simulate_keystrokes("ctrl-u");
+    assert_eq!(input_text(cx, &view, "input"), "");
+    cx.simulate_keystrokes("ctrl-y");
+    assert_eq!(input_text(cx, &view, "input"), "ls -la /p");
+    // ⌥B moves back a word.
+    cx.simulate_keystrokes("alt-b alt-b");
+    cx.simulate_input("X");
+    let t = input_text(cx, &view, "input");
+    assert_ne!(t, "ls -la /pX");
+    assert_eq!(t.replace('X', ""), "ls -la /p");
+    // ⇧Return and ⌥Return insert line breaks; Return sends.
+    set_input(cx, &view, "input", "p");
+    cx.simulate_keystrokes("ctrl-e shift-enter");
+    cx.simulate_input("two");
+    cx.simulate_keystrokes("alt-enter");
+    cx.simulate_input("three");
+    assert_eq!(input_text(cx, &view, "input"), "p\ntwo\nthree");
+    cx.simulate_keystrokes("enter");
+    settle(cx, &view, "the cleared composer", |v, cx| {
+        v.inputs["input"].read(cx).value().is_empty()
+    });
+    let prompts: Vec<Value> = fake.log(|l| {
+        l.writes
+            .iter()
+            .filter(|w| w["type"] == "prompt")
+            .cloned()
+            .collect()
+    });
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["message"], "p\ntwo\nthree");
+    assert!(focused(cx, &view, "input"), "after sending");
+}
+
+#[test]
+fn kill_ranges() {
+    use super::{Kill, kill_range};
+    let t = "one two  \nthree";
+    assert_eq!(kill_range(t, 4, Kill::ToLineEnd), 4..9);
+    // At the end of a line: the line break.
+    assert_eq!(kill_range(t, 9, Kill::ToLineEnd), 9..10);
+    assert_eq!(kill_range(t, t.len(), Kill::ToLineEnd), t.len()..t.len());
+    assert_eq!(kill_range(t, 13, Kill::ToLineStart), 10..13);
+    assert_eq!(kill_range(t, 10, Kill::ToLineStart), 9..10);
+    assert_eq!(kill_range(t, 0, Kill::ToLineStart), 0..0);
+    // The word before the cursor and the spaces after it.
+    assert_eq!(kill_range(t, 9, Kill::WordBackward), 4..9);
+    assert_eq!(kill_range(t, 3, Kill::WordBackward), 0..3);
+    assert_eq!(kill_range("日本 語", 10, Kill::WordBackward), 7..10);
+}
+
+#[test]
+fn dropped_paths_are_shell_words() {
+    use super::paths_text;
+    use std::path::PathBuf;
+    let paths = [
+        PathBuf::from("/tmp/a.png"),
+        PathBuf::from("/Users/me/My Shots/b c.png"),
+        PathBuf::from("/tmp/it's.txt"),
+        PathBuf::from("/tmp/日本語.md"),
+    ];
+    assert_eq!(
+        paths_text(&paths),
+        r"/tmp/a.png '/Users/me/My Shots/b c.png' '/tmp/it'\''s.txt' /tmp/日本語.md"
+    );
+}
+
+#[gpui_kit::test]
+fn dropped_files_go_into_the_composer(cx: &mut TestAppContext) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, point, px};
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    redraw(cx, &view);
+    set_input(cx, &view, "input", "look at");
+    // Dropped onto the transcript (the `main` column), not the sidebar.
+    let paths = ExternalPaths(
+        [
+            std::path::PathBuf::from("/tmp/shot 1.png"),
+            std::path::PathBuf::from("/tmp/b.txt"),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let at = point(px(700.), px(200.));
+    cx.simulate_event(FileDropEvent::Entered {
+        position: at,
+        paths,
+    });
+    cx.simulate_event(FileDropEvent::Pending { position: at });
+    cx.simulate_event(FileDropEvent::Submit { position: at });
+    cx.run_until_parked();
+    // At the cursor: `set_value` left it at the start.
+    let text = input_text(cx, &view, "input");
+    assert_eq!(text, "'/tmp/shot 1.png' /tmp/b.txt look at");
+    assert!(focused(cx, &view, "input"));
+    // Dropped onto the sidebar: nothing.
+    let paths = ExternalPaths([std::path::PathBuf::from("/tmp/c")].into_iter().collect());
+    let at = point(px(100.), px(200.));
+    cx.simulate_event(FileDropEvent::Entered {
+        position: at,
+        paths,
+    });
+    cx.simulate_event(FileDropEvent::Submit { position: at });
+    cx.run_until_parked();
+    assert_eq!(input_text(cx, &view, "input"), text);
+}
+
+#[gpui_kit::test]
+fn image_preview_opens_and_closes(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    live_s1(cx, &view, &fake);
+    redraw(cx, &view);
+    let image = std::sync::Arc::new(gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Png,
+        Vec::new(),
+    ));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_preview(image, Some((40., 20.)), window, cx)
+        })
+    });
+    redraw(cx, &view);
+    view.read_with(cx, |v, _| assert!(v.preview_open()));
+    // Typing does not reach the composer behind the sheet.
+    cx.simulate_keystrokes("x");
+    assert_eq!(input_text(cx, &view, "input"), "");
+    cx.simulate_keystrokes("escape");
+    redraw(cx, &view);
+    view.read_with(cx, |v, _| assert!(!v.preview_open()));
+    assert!(focused(cx, &view, "input"));
+}
+
+#[gpui_kit::test]
+fn text_size_steps_and_is_saved(cx: &mut TestAppContext) {
+    use crate::style::TextSize;
+    let dir = std::env::temp_dir().join(format!("nursery-text-size-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("window.json");
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    view.update(cx, |v, _| {
+        v.keep_window_state(path.clone(), Default::default())
+    });
+    live_s1(cx, &view, &fake);
+    redraw(cx, &view);
+    let size = |cx: &mut VisualTestContext| cx.update(|_, cx| TextSize::global(cx).0);
+    cx.simulate_keystrokes("cmd-= cmd-=");
+    assert_eq!(size(cx), 15.);
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["text_size"], 15.);
+    cx.simulate_keystrokes("cmd--");
+    assert_eq!(size(cx), 14.);
+    cx.simulate_keystrokes("cmd-0");
+    assert_eq!(size(cx), 13.);
+    // The default is not written.
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(saved.get("text_size").is_none(), "{saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

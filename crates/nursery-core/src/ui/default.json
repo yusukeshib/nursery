@@ -111,6 +111,7 @@
         "type": "column",
         "grow": true,
         "surface": "content",
+        "drop_files": "input",
         "children": [
           {
             "id": "header",
