@@ -55,7 +55,10 @@ loaded: what the app would show now.
   template), then `.key` / `[index]`. Conditions are `path` or `!path`;
   strings interpolate `{{ path }}`. There is no expression language.
 - **Templates** render `virtual_list` items: the first whose `match` fits
-  (`kind`, optional `type` and `when`) wins. Items without a template show as
+  (`kind`, optional `type` and `when`) wins. `type` is the record type of a
+  `raw` item, the role of a `message` and the tool name of a `tool` (e.g.
+  `{"kind": "tool", "type": "babysit_run"}` before the generic tool
+  template). Items without a template show as
   a collapsed raw-JSON row, so new pi record types stay visible.
 - **Actions** (a name, or an object with `name` and arguments):
   `send_prompt`, `abort`, `send_rpc`, `open_session`, `new_session`,

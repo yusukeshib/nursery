@@ -1063,6 +1063,7 @@ pub fn select_template<'a>(
                 let actual = item
                     .get("type")
                     .or_else(|| item.get("role"))
+                    .or_else(|| item.get("tool_name"))
                     .and_then(Value::as_str);
                 actual == Some(ty.as_str())
             })
@@ -1954,6 +1955,8 @@ mod tests {
     fn template_selection() {
         let text = r#"{"version": 1, "layout": {"id": "r", "type": "column"}, "templates": [
             {"name": "queue", "match": {"kind": "raw", "type": "queue_update"}, "layout": {"id": "q", "type": "text", "text": "queue"}},
+            {"name": "babysit", "match": {"kind": "tool", "type": "babysit_run"}, "layout": {"id": "b", "type": "text", "text": "{{ item.summary }}"}},
+            {"name": "tool", "match": {"kind": "tool"}, "layout": {"id": "t", "type": "text", "text": "{{ item.tool_name }}"}},
             {"name": "error", "match": {"kind": "assistant", "when": "item.error"}, "layout": {"id": "e", "type": "text", "text": "{{ item.error }}"}},
             {"name": "assistant", "match": {"kind": "assistant"}, "layout": {"id": "a", "type": "markdown", "text": "{{ item.text }}"}},
             {"name": "any", "match": {"kind": "*"}, "layout": {"id": "z", "type": "raw_json", "value": "item"}}
@@ -1970,6 +1973,15 @@ mod tests {
         assert_eq!(
             name(json!({"kind": "raw", "type": "other"})).as_deref(),
             Some("any")
+        );
+        // Tool items match `type` against the tool name.
+        assert_eq!(
+            name(json!({"kind": "tool", "tool_name": "babysit_run"})).as_deref(),
+            Some("babysit")
+        );
+        assert_eq!(
+            name(json!({"kind": "tool", "tool_name": "bash"})).as_deref(),
+            Some("tool")
         );
         assert_eq!(
             name(json!({"kind": "assistant", "error": "boom"})).as_deref(),
