@@ -492,6 +492,19 @@ pub struct RawJsonProps {
     pub max_lines: Option<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImagesProps {
+    /// Path to an array of pi content blocks (e.g. `item.result.content`).
+    /// Each `{"type": "image", "data": <base64>, "mimeType": ...}` block is
+    /// shown; other blocks are skipped.
+    pub value: String,
+    /// Largest height of one image in logical pixels (default 300). Images
+    /// are scaled down to fit, never up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<Px>,
+}
+
 /// Action names known to this build.
 pub const ACTIONS: &[&str] = &[
     "send_prompt",

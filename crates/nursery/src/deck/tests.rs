@@ -200,7 +200,10 @@ fn deck<'a>(
     // The engine runs on its own thread and wakes the window's tasks.
     cx.executor().allow_parking();
     cx.update(gpui_kit::init);
-    let engine = Engine::spawn(SharedTransport::new(fake.clone()), state);
+    let engine = Engine::spawn(
+        SharedTransport::new(fake.clone()),
+        state.map(nursery_core::engine::StateFile::read_write),
+    );
     let (view, cx) = cx.add_window_view(|window, cx| {
         DeckView::new(crate::definition::builtin(), Some(engine), window, cx)
     });

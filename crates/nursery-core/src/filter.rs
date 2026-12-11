@@ -235,6 +235,16 @@ pub struct DeckState {
     pub filter: Filter,
     /// Hosts whose sidebar section is closed.
     pub collapsed_hosts: Vec<String>,
+    /// The session opened last, reopened at the next start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_session: Option<SavedSession>,
+}
+
+/// A session as saved in the state file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSession {
+    pub host: String,
+    pub id: String,
 }
 
 impl DeckState {

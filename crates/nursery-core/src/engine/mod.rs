@@ -44,7 +44,7 @@ use futures::channel::{mpsc, oneshot};
 use futures::future::{Either, select};
 use serde_json::{Value, json};
 
-use crate::filter::{DeckState, Filter};
+use crate::filter::{DeckState, Filter, SavedSession};
 use crate::framing::Frame;
 use crate::protocol::{Line, StreamingBehavior, command};
 use crate::reducer::{NoticeLevel, Transcript, apply};
@@ -348,16 +348,20 @@ pub struct Engine {
     notice: Option<(&'static str, String)>,
     refresh: Option<mpsc::UnboundedSender<()>>,
     pollers: Vec<Task<()>>,
-    /// Session list filter, persisted to `state_path`.
+    /// Session list filter, persisted to `state_file`.
     filter: Filter,
     /// `~/.config/nursery/state.json`; `None`: not persisted.
-    state_path: Option<PathBuf>,
+    state_file: Option<StateFile>,
     /// Hosts whose sidebar section is closed (persisted).
     collapsed_hosts: Vec<String>,
     /// A Stop of a read-only session waiting for its confirming call.
     pending_stop: Option<SessionRef>,
     /// A session to open once the first list tells its kind.
     pending_open: Option<SessionRef>,
+    /// The session opened last (persisted).
+    last_session: Option<SessionRef>,
+    /// `restore_session` waiting for the last session's list row.
+    pending_restore: Option<SessionRef>,
     /// Lines a read-only transcript was built from (to rebuild it when
     /// earlier output is loaded).
     history: Vec<Line>,
@@ -386,14 +390,41 @@ pub struct Engine {
     subscribers: Vec<mpsc::UnboundedSender<Event>>,
 }
 
+/// Where the engine persists its state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateFile {
+    pub path: PathBuf,
+    /// Load only: a headless render must not change the app's saved state.
+    pub read_only: bool,
+}
+
+impl StateFile {
+    /// Loaded at start and saved on every change (the app).
+    pub fn read_write(path: PathBuf) -> Self {
+        Self {
+            path,
+            read_only: false,
+        }
+    }
+
+    /// Loaded at start, never written (`ui render --live`).
+    pub fn read_only(path: PathBuf) -> Self {
+        Self {
+            path,
+            read_only: true,
+        }
+    }
+}
+
 impl Engine {
-    /// Starts an engine on its own thread. With `state_path`, the filter
-    /// is loaded from and saved to it.
-    pub fn spawn(transport: SharedTransport, state_path: Option<PathBuf>) -> EngineHandle {
+    /// Starts an engine on its own thread. With `state`, the persisted
+    /// state (filter, collapsed hosts, last session) is loaded from it, and
+    /// saved to it unless it is read-only.
+    pub fn spawn(transport: SharedTransport, state: Option<StateFile>) -> EngineHandle {
         let (tx, rx) = mpsc::unbounded();
         std::thread::Builder::new()
             .name("nursery-engine".into())
-            .spawn(move || run_thread(transport, state_path, rx))
+            .spawn(move || run_thread(transport, state, rx))
             .expect("spawning the engine thread");
         EngineHandle {
             tx,
@@ -401,10 +432,10 @@ impl Engine {
         }
     }
 
-    fn new(transport: Option<SharedTransport>, state_path: Option<PathBuf>) -> Rc<RefCell<Self>> {
-        let (state, state_error) = match &state_path {
+    fn new(transport: Option<SharedTransport>, state_file: Option<StateFile>) -> Rc<RefCell<Self>> {
+        let (state, state_error) = match &state_file {
             None => (DeckState::default(), None),
-            Some(p) => match std::fs::read_to_string(p) {
+            Some(StateFile { path: p, .. }) => match std::fs::read_to_string(p) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (DeckState::default(), None),
                 Err(e) => (
                     DeckState::default(),
@@ -441,10 +472,12 @@ impl Engine {
                 refresh: None,
                 pollers: Vec::new(),
                 filter: state.filter,
-                state_path,
+                state_file,
                 collapsed_hosts: state.collapsed_hosts,
                 pending_stop: None,
                 pending_open: None,
+                last_session: state.last_session.map(|s| SessionRef::new(s.host, s.id)),
+                pending_restore: None,
                 history: Vec::new(),
                 history_from: None,
                 loading_earlier: None,
@@ -588,6 +621,10 @@ impl Engine {
                 self.open_session(SessionRef::new(host, id));
                 Ok(())
             }
+            Action::RestoreSession => {
+                self.restore_session();
+                Ok(())
+            }
             Action::NewSession { host, cwd } => return self.new_session(host, cwd, reply),
             Action::StopSession { host, id } => {
                 return self.stop_session(SessionRef::new(host, id), reply);
@@ -685,6 +722,7 @@ impl Engine {
                 if self.list_loaded
                     && self.list_error.is_none()
                     && self.pending_open.is_none()
+                    && self.pending_restore.is_none()
                     && rows == self.sessions =>
             {
                 return;
@@ -700,7 +738,39 @@ impl Engine {
         if let Some(s) = self.pending_open.take() {
             self.open_session(s);
         }
+        if let Some(s) = self.pending_restore.take() {
+            if self.is_listed(&s) {
+                self.open_session(s);
+            } else {
+                self.pending_restore = Some(s);
+            }
+        }
         self.mark();
+    }
+
+    /// Reopens the session opened last once the list shows it. Hosts
+    /// report separately, so it waits up to [`PENDING_OPEN_TIMEOUT`] for its
+    /// row; a session no longer listed is not opened.
+    fn restore_session(&mut self) {
+        let Some(session) = self.last_session.clone() else {
+            return;
+        };
+        if self.connection.is_some() || self.pending_open.is_some() {
+            return;
+        }
+        if self.is_listed(&session) {
+            return self.open_session(session);
+        }
+        self.pending_restore = Some(session.clone());
+        self.spawn_task(|weak| async move {
+            Timer::after(PENDING_OPEN_TIMEOUT).await;
+            let Some(e) = weak.upgrade() else { return };
+            let mut e = e.borrow_mut();
+            if e.pending_restore.as_ref() == Some(&session) {
+                e.pending_restore = None;
+            }
+        })
+        .detach();
     }
 
     fn is_listed(&self, session: &SessionRef) -> bool {
@@ -764,6 +834,8 @@ impl Engine {
     /// Opens `session` with the kind of its list row (see [`Self::kind_of`]),
     /// once the first list has arrived.
     fn open_session(&mut self, session: SessionRef) {
+        // Any open replaces a pending restore.
+        self.pending_restore = None;
         // Its kind comes from its list row. Each host's list arrives on its
         // own, so a session not listed yet waits for its row, up to
         // PENDING_OPEN_TIMEOUT (then it opens as what the list says now).
@@ -802,6 +874,11 @@ impl Engine {
             return;
         }
         self.close_session();
+        self.pending_restore = None;
+        if self.last_session.as_ref() != Some(&session) {
+            self.last_session = Some(session.clone());
+            self.save_state();
+        }
         let Some(transport) = self.transport.clone() else {
             self.set_notice("error", "cannot open sessions here (no transport)");
             return self.mark();
@@ -1087,12 +1164,20 @@ impl Engine {
     }
 
     fn save_state(&mut self) {
-        let Some(path) = &self.state_path else {
+        let Some(StateFile {
+            path,
+            read_only: false,
+        }) = &self.state_file
+        else {
             return;
         };
         let state = DeckState {
             filter: self.filter.clone(),
             collapsed_hosts: self.collapsed_hosts.clone(),
+            last_session: self.last_session.as_ref().map(|s| SavedSession {
+                host: s.host.clone(),
+                id: s.id.clone(),
+            }),
         };
         let result = path
             .parent()
@@ -1215,7 +1300,7 @@ impl Engine {
             self.set_notice(
                 "error",
                 format!(
-                    "{} on {} is a {} session nursery did not start: click Stop again to kill it",
+                    "{} on {} is a {} session nursery did not start: click Confirm Stop to kill it",
                     session.id,
                     session.host,
                     kind.as_str()
@@ -1325,6 +1410,7 @@ impl Engine {
                 &self.sidebar_hosts(),
                 &self.collapsed_hosts,
                 current.as_ref(),
+                self.pending_stop.as_ref(),
             ),
             "filter": filter,
             "log": log,
@@ -1349,10 +1435,10 @@ impl Engine {
 /// The engine thread: serves requests until every handle is dropped.
 fn run_thread(
     transport: SharedTransport,
-    state_path: Option<PathBuf>,
+    state_file: Option<StateFile>,
     mut rx: mpsc::UnboundedReceiver<Msg>,
 ) {
-    let engine = Engine::new(Some(transport), state_path);
+    let engine = Engine::new(Some(transport), state_file);
     let ex = engine.borrow().ex.clone();
     engine.borrow_mut().start();
     let serve = {

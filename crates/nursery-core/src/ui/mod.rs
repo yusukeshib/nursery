@@ -45,6 +45,7 @@ pub const PRIMITIVES: &[&str] = &[
     "button",
     "menu_button",
     "raw_json",
+    "images",
     "select",
     "pressable",
     "collapsible",
@@ -115,6 +116,7 @@ pub enum NodeKind {
     Button(ButtonProps),
     MenuButton(MenuButtonProps),
     RawJson(RawJsonProps),
+    Images(ImagesProps),
     Select(SelectProps),
     Pressable(PressableProps),
     Collapsible(CollapsibleProps),
@@ -656,6 +658,11 @@ impl Checker {
                 self.path(&format!("{p}/value"), &t.value, ctx);
                 NodeKind::RawJson(t)
             }
+            "images" => {
+                let t: ImagesProps = self.props(p, &ty, &props)?;
+                self.path(&format!("{p}/value"), &t.value, ctx);
+                NodeKind::Images(t)
+            }
             "collapsible" => {
                 let t: CollapsibleProps = self.props(p, &ty, &props)?;
                 if let Some(o) = &t.open {
@@ -1176,6 +1183,15 @@ enum NodeSchema {
         #[serde(flatten)]
         props: RawJsonProps,
     },
+    /// The images among a bound array of pi content blocks (base64 `data`
+    /// with `mimeType`), scaled down to the available width and
+    /// `max_height`.
+    Images {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: ImagesProps,
+    },
     /// Drop-down choice (only in `layout`). Its value is `$.input.<id>`.
     Select {
         #[serde(flatten)]
@@ -1360,6 +1376,11 @@ struct SessionRowData {
     running: bool,
     /// Ended on its own with a non-zero exit code (not killed).
     failed: bool,
+    /// Stop applies (running, no confirmation pending).
+    can_stop: bool,
+    /// Stop was clicked once for this read-only session; the next Stop
+    /// kills it.
+    stop_pending: bool,
     exit_code: Option<i64>,
     /// RFC 3339 start time.
     started_at: Option<String>,
@@ -1588,6 +1609,9 @@ struct ItemData {
     /// tool (edit): the changes as `- old` / `+ new` lines.
     diff_text: Option<String>,
     has_diff: Option<bool>,
+    /// tool: the result has image blocks (show them with an `images` node
+    /// on `item.result.content`).
+    has_images: Option<bool>,
     /// extension_ui: the request id the response must carry.
     request_id: Option<String>,
     /// extension_ui: select, confirm, input, editor.

@@ -18,8 +18,11 @@ driver = ["gpui-kit/driver"]
 [dependencies]
 nursery-core.workspace = true
 anyhow.workspace = true
+base64 = "0.22"
+imagesize = "0.15"
 clap = { version = "4", features = ["derive"] }
 futures.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 # GPUI Kit on official gpui =0.3.0, upstream main pinned by rev. Its macros
 # crate is replaced via [patch] in the workspace Cargo.toml (see README). `test-support` provides the headless renderer

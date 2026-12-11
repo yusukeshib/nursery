@@ -10,7 +10,7 @@ use anyhow::Result;
 use futures::io::{AsyncRead, AsyncWrite};
 use serde_json::{Value, json};
 
-use super::{Action, Engine, EngineHandle, Event, Method, patch};
+use super::{Action, Engine, EngineHandle, Event, Method, StateFile, patch};
 use crate::protocol::Line;
 use crate::reducer::NoticeLevel;
 use crate::screen::{Screen, parse_screenshot};
@@ -224,7 +224,10 @@ impl Deck {
         Self::with_state(fake, None)
     }
     fn with_state(fake: &Fake, state: Option<std::path::PathBuf>) -> Self {
-        let h = Engine::spawn(SharedTransport::new(fake.clone()), state);
+        let h = Engine::spawn(
+            SharedTransport::new(fake.clone()),
+            state.map(StateFile::read_write),
+        );
         let d = Self {
             fake: fake.clone(),
             h,
@@ -962,8 +965,21 @@ fn stop_needs_a_confirming_call_unless_deck() {
     // A process row also needs two calls, and a Stop of another session
     // does not confirm it.
     let proc_row = row_by_kind(&deck.data(), "process", true);
+    assert_eq!(proc_row["can_stop"], true);
+    assert_eq!(proc_row["stop_pending"], false);
     deck.act(target("stop_session", &proc_row)).unwrap();
     assert_eq!(fake.log(|l| l.kills.len()), 1);
+    // The sidebar row asks for the confirmation, not the open session's
+    // header.
+    let d = deck.data();
+    let pending = sessions(&d)
+        .iter()
+        .find(|r| r["key"] == proc_row["key"])
+        .cloned()
+        .unwrap();
+    assert_eq!(pending["stop_pending"], true);
+    assert_eq!(pending["can_stop"], false);
+    assert_eq!(d["session"]["stop_pending"], false);
     deck.act(json!({"name": "stop_session", "host": "local", "id": "unknown"}))
         .unwrap();
     deck.act(target("stop_session", &proc_row)).unwrap();
@@ -1075,6 +1091,67 @@ fn saved_filter_is_loaded() {
     let rows = sessions(&d);
     assert_eq!(rows.len(), 1, "{rows:#?}");
     assert_eq!(rows[0]["command"], "/bin/zsh -c make test");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn last_session_is_saved_and_restored() {
+    let path = scratch_state("restore");
+    let fake = Fake::new();
+    let deck = Deck::with_state(&fake, Some(path.clone()));
+    deck.open("local", "s1");
+    let saved = crate::filter::DeckState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved.last_session,
+        Some(crate::filter::SavedSession {
+            host: "local".into(),
+            id: "s1".into()
+        })
+    );
+    drop(deck);
+
+    // The next start reopens it.
+    let deck = Deck::with_state(&fake, Some(path.clone()));
+    deck.act(json!({"name": "restore_session"})).unwrap();
+    let d = deck.data();
+    assert_eq!(d["session"]["open"], true);
+    assert_eq!(d["session"]["id"], "s1");
+    drop(deck);
+
+    // A read-only state file (`ui render --live`) is loaded, never written.
+    let before = std::fs::read_to_string(&path).unwrap();
+    let h = Engine::spawn(
+        SharedTransport::new(fake.clone()),
+        Some(StateFile::read_only(path.clone())),
+    );
+    futures::executor::block_on(h.call(Method::Action(Action::OpenSession {
+        host: "local".into(),
+        id: "s2".into(),
+    })))
+    .unwrap();
+    // Wait until it has opened (after the first list), when the app would
+    // save it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let d = futures::executor::block_on(h.call(Method::State)).unwrap();
+        if d["session"]["id"] == "s2" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "s2 did not open");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drop(h);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    // A session that is gone is not opened.
+    std::fs::write(
+        &path,
+        r#"{"last_session": {"host": "local", "id": "gone"}}"#,
+    )
+    .unwrap();
+    let deck = Deck::with_state(&fake, Some(path.clone()));
+    deck.act(json!({"name": "restore_session"})).unwrap();
+    assert_eq!(deck.data()["session"]["open"], false);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 

@@ -87,6 +87,10 @@ pub enum Action {
         host: String,
         id: String,
     },
+    /// Reopen the session opened last (saved in the state file), once the
+    /// list shows it. Nothing happens when it is no longer listed or another
+    /// session is opened first.
+    RestoreSession,
     /// Start `pi --mode rpc` on `host` (in `cwd`), then open it.
     NewSession {
         host: String,

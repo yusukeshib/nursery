@@ -7,6 +7,7 @@ mod deck;
 mod definition;
 mod interpret;
 mod style;
+mod window_state;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -25,7 +26,7 @@ use nursery_core::ui;
 
 use deck::DeckView;
 use definition::DefinitionStore;
-use nursery_core::engine::{self, Connection, Engine};
+use nursery_core::engine::{self, Connection, Engine, StateFile};
 
 actions!(nursery, [Quit]);
 
@@ -240,7 +241,10 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
 
             let first = store.definition.clone();
             let first_errors = store.errors.clone();
-            let bounds = Bounds::centered(None, size(px(1200.), px(820.)), cx);
+            let window_path = window_state::path();
+            let window_bounds = window_state::load(&window_path, cx).unwrap_or_else(|| {
+                WindowBounds::Windowed(Bounds::centered(None, size(px(1200.), px(820.)), cx))
+            });
             let opening = gpui_kit::open_window(
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
@@ -250,21 +254,27 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                     }),
                     window_background: WindowBackgroundAppearance::Blurred,
                     window_min_size: Some(size(px(640.), px(400.))),
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(window_bounds),
                     ..Default::default()
                 },
                 cx,
                 move |window, cx| {
                     cx.new(|cx| {
                         let state = definition::config_dir().join("state.json");
-                        let engine = Engine::spawn(transport, Some(state));
+                        let engine = Engine::spawn(transport, Some(StateFile::read_write(state)));
                         let mut v = DeckView::new(first, Some(engine), window, cx);
                         if !first_errors.is_empty() {
                             v.set_ui_errors(first_errors, cx);
                         }
-                        if let Some(session) = preselect {
-                            v.open_session(session, cx);
+                        match preselect {
+                            Some(session) => v.open_session(session, cx),
+                            None => v.restore_session(cx),
                         }
+                        // Remember where the window is for the next start.
+                        cx.observe_window_bounds(window, move |_, window, _| {
+                            window_state::save(&window_path, window.window_bounds());
+                        })
+                        .detach();
                         v
                     })
                 },
@@ -357,7 +367,12 @@ fn live_data(session: Option<&str>, wait: Duration) -> Result<serde_json::Value>
         .transpose()?;
     let cli = CliTransport::new();
     let state = definition::config_dir().join("state.json");
-    let engine = Engine::spawn(SharedTransport::new(cli.clone()), Some(state));
+    // Read-only: rendering must not change the app's saved state (e.g. the
+    // last session when `--session` is given).
+    let engine = Engine::spawn(
+        SharedTransport::new(cli.clone()),
+        Some(StateFile::read_only(state)),
+    );
     let result = (|| {
         let block = |m: Method| futures::executor::block_on(engine.call(m));
         if let Some(s) = &session {

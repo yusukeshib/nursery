@@ -228,6 +228,11 @@ impl DeckView {
         );
     }
 
+    /// Reopens the session opened last, if it is still listed.
+    pub fn restore_session(&mut self, cx: &mut Context<Self>) {
+        self.send_action(Action::RestoreSession, Then::Nothing, cx);
+    }
+
     // -- Engine data ----------------------------------------------------------
 
     fn set_engine_data(&mut self, rev: u64, data: Value) {
