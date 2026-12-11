@@ -59,12 +59,26 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     resolves every binding path against the data model), the data model's
     schema (from the types `$` is built from) and shape (`data`), the
     definition JSON Schema (`schema`),
-    template selection (`template`) and bindings (`path`); see
-    [ui-definition.md](ui-definition.md).
+    template selection (`template`), bindings (`path`) and actions
+    (`action`); see [ui-definition.md](ui-definition.md).
+  - `ui::action`: `ActionSpec`, one tagged enum with a variant per
+    definition action and typed arguments (`Text` for interpolated text,
+    `FilterField`, `Bound<View>` for a view or a `{{ path }}` giving one),
+    is the single definition of the actions. The action names, each
+    action's arguments (the catalog `ui check` validates against) and the
+    schema's `Action` and `x-actions` are derived from its JSON Schema;
+    rules the types cannot express (e.g. `host` without `session`) are
+    `ActionSpec::problems`. `resolve` evaluates an action's bindings into
+    an `engine::protocol::Action` (actions on the open session name it)
+    or a window-only `LocalAction` (the sheets, reading the composer for
+    `send_prompt`, and `apply_update`). A definition's action prop is an
+    `ActionProp`: the parsed action, or the JSON as written when it does
+    not parse, so `ui check` can say why.
 - **`crates/nursery`**: the GPUI app. The window holds only view state
   (scroll, expanded blocks, focus, hover, draft text, the New Session sheet).
   It applies engine events to its copy of `$`, resolves the definition's
-  bindings, and sends resolved actions. Appearance comes from `style.rs`
+  bindings, and sends resolved actions (`ui::action::resolve`; it carries
+  out the `LocalAction`s itself). Appearance comes from `style.rs`
   (see [design.md](design.md)).
 
 No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,

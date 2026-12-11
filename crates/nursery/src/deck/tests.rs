@@ -18,7 +18,7 @@ use nursery_core::transport::{
     Attachment, LogStream, RunSpec, SessionInfo, SessionRef, SessionState, SessionStatus,
     SharedTransport, Transport, parse_list,
 };
-use nursery_core::ui::ActionSpec;
+use nursery_core::ui::ActionProp;
 use serde_json::{Value, json};
 
 use super::DeckView;
@@ -309,7 +309,7 @@ fn settle(
 }
 
 fn action(cx: &mut VisualTestContext, view: &Entity<DeckView>, spec: Value, item: Option<Value>) {
-    let spec: ActionSpec = serde_json::from_value(spec).unwrap();
+    let spec: ActionProp = serde_json::from_value(spec).unwrap();
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.run_action(&spec, None, item.as_ref(), window, cx)

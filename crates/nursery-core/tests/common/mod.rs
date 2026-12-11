@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use futures::io::AsyncRead;
-use nursery_core::engine::{Action, Engine, EngineHandle, Method};
+use nursery_core::engine::{Action, Engine, EngineHandle, Method, View};
+use nursery_core::filter::FilterField;
 use nursery_core::screen::{Screen, parse_screenshot};
 use nursery_core::tail::TRANSCRIPT_STEP_BYTES;
 use nursery_core::transport::{
@@ -205,11 +206,14 @@ pub fn engine_states_with(uses: DataUses) -> Vec<Value> {
         d["deck"]["list_loaded"] == true
     }));
     // Every session, a closed host section.
-    for (field, value) in [("kinds", "deck,pi_rpc,process"), ("running_only", "false")] {
+    for (field, value) in [
+        (FilterField::Kinds, "deck,pi_rpc,process"),
+        (FilterField::RunningOnly, "false"),
+    ] {
         act(
             &h,
             Action::SetFilter {
-                field: field.into(),
+                field,
                 value: value.into(),
             },
         )
@@ -304,7 +308,7 @@ pub fn engine_states_with(uses: DataUses) -> Vec<Value> {
         Action::SetView {
             host: process.host,
             id: process.id,
-            view: "screen".into(),
+            view: View::Screen,
         },
     )
     .unwrap();

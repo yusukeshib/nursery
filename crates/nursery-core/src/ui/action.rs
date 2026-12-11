@@ -1,82 +1,808 @@
-//! Resolving a definition's action against the data model: what to do, with
-//! every binding evaluated. Pure; the app executes the result.
+//! The actions of a UI definition: [`ActionSpec`] is the one definition of
+//! every action and its typed arguments. The rest is derived from it:
+//!
+//! - its JSON form (a definition writes `"name"` or `{"name": ..., <args>}`),
+//! - the action names and the arguments of each ([`catalog`]), from its JSON
+//!   Schema, which `ui check` validates against and `nursery schema` shows,
+//! - what an action does: [`resolve`] evaluates its bindings and yields an
+//!   engine [`Action`] or a window-only [`LocalAction`].
+//!
+//! Resolving is pure; the window executes the result.
 
-use serde_json::Value;
+use std::borrow::Cow;
+use std::marker::PhantomData;
+use std::sync::OnceLock;
 
-use super::model::ActionSpec;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema, schema_for};
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value, json};
+
 use super::path::{self, Scope};
+use crate::engine::{Action, View};
+use crate::filter::{FilterField, parse_kind};
+use crate::sessions::SessionKind;
+use crate::tags::TagColor;
 use crate::transport::SessionRef;
 
-/// A resolved action.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Action {
-    /// Send the text of textarea `input` (the action's `input`, or the
-    /// textarea that submitted it).
+/// Text with `{{ path }}` interpolation, evaluated when the action runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Text(pub String);
+
+impl Text {
+    /// The interpolated text as is.
+    fn raw(&self, scope: Scope<'_>) -> String {
+        path::interpolate(&self.0, scope)
+    }
+    /// The interpolated text, trimmed; `None` when empty.
+    fn text(&self, scope: Scope<'_>) -> Option<String> {
+        Some(self.raw(scope).trim().to_owned()).filter(|s| !s.is_empty())
+    }
+}
+
+impl From<&str> for Text {
+    fn from(s: &str) -> Self {
+        Text(s.to_owned())
+    }
+}
+
+impl JsonSchema for Text {
+    fn inline_schema() -> bool {
+        true
+    }
+    fn schema_name() -> Cow<'static, str> {
+        "Text".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type": "string", "x-template": true})
+    }
+}
+
+/// A typed argument: a literal `T` (checked when the definition loads), or
+/// text with `{{ path }}` interpolation that must give one when the action
+/// runs.
+pub struct Bound<T> {
+    text: String,
+    _t: PhantomData<fn() -> T>,
+}
+
+impl<T> Bound<T> {
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+impl<T: DeserializeOwned> Bound<T> {
+    /// Interpolates the text and reads it as a `T`.
+    pub fn eval(&self, scope: Scope<'_>) -> Result<T, String> {
+        let text = path::interpolate(&self.text, scope).trim().to_owned();
+        serde_json::from_value(Value::String(text.clone())).map_err(|_| format!("`{text}`"))
+    }
+}
+
+impl<T: Serialize> From<T> for Bound<T> {
+    fn from(value: T) -> Self {
+        let text = match serde_json::to_value(value) {
+            Ok(Value::String(s)) => s,
+            other => panic!("a bound literal serializes to a string, not {other:?}"),
+        };
+        Bound {
+            text,
+            _t: PhantomData,
+        }
+    }
+}
+
+impl<T> Clone for Bound<T> {
+    fn clone(&self) -> Self {
+        Bound {
+            text: self.text.clone(),
+            _t: PhantomData,
+        }
+    }
+}
+
+impl<T> PartialEq for Bound<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl<T> std::fmt::Debug for Bound<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.text.fmt(f)
+    }
+}
+
+impl<T> Serialize for Bound<T> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.text.serialize(s)
+    }
+}
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Bound<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        if !text.contains("{{") {
+            serde_json::from_value::<T>(Value::String(text.clone())).map_err(D::Error::custom)?;
+        }
+        Ok(Bound {
+            text,
+            _t: PhantomData,
+        })
+    }
+}
+
+impl<T: JsonSchema> JsonSchema for Bound<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+    fn schema_name() -> Cow<'static, str> {
+        format!("Bound_{}", T::schema_name()).into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let literal = generator.subschema_for::<T>();
+        json_schema!({
+            "anyOf": [literal, {"type": "string", "pattern": "\\{\\{"}],
+            "x-template": true,
+        })
+    }
+}
+
+/// An action of a UI definition, with its arguments. In a definition it is
+/// written as its name (when it needs no argument) or as an object with
+/// `name` and the arguments. Session arguments (`session`, `host`) default to
+/// the template item's `id` and `host`.
+///
+/// Each variant's documentation is the action's description in the schema
+/// (`x-actions`); each field's is the argument's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "name", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ActionSpec {
+    /// Send the input textarea's text as `prompt` (with streamingBehavior
+    /// `steer` while streaming); clears it.
     SendPrompt {
+        /// Id of the textarea whose text is sent (and cleared). Default: the
+        /// textarea that runs the action.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         input: Option<String>,
     },
-    Abort,
-    /// A pi RPC command, interpolated.
-    SendRpc(Value),
-    OpenSession(SessionRef),
-    NewSession {
-        host: String,
-        cwd: Option<String>,
+    /// Send `abort`.
+    Abort {},
+    /// Open a session: `session` (and `host`), or the template item's
+    /// `host`/`id`. Closes the previously open session's connection (the
+    /// session keeps running). Deck sessions get full control; pi_rpc
+    /// sessions a read-only transcript; processes read-only Log and Screen
+    /// views.
+    OpenSession {
+        /// Host of `session` (default `local`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<Text>,
+        /// Session id. Default: the template item's `host` and `id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Text>,
     },
+    /// Start `pi --mode rpc` under babysit on `host` (namespace pi-rpc,
+    /// optional `cwd`), then open it. Closes the new-session sheet.
+    NewSession {
+        /// babysit host (`local`, `ts://<name>`, ...), e.g.
+        /// `{{ $.input.<select id> }}`.
+        host: Text,
+        /// Working directory on the host (empty: the host's default).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<Text>,
+    },
+    /// Open the new-session sheet for `host` (default: the open session's
+    /// host, else local); `$.deck.new_session` is set while it is open.
+    BeginNewSession {
+        /// babysit host (`local`, `ts://<name>`, ...).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<Text>,
+    },
+    /// Close the new-session sheet.
+    CancelNewSession {},
+    /// Kill a session (`session`/`host`, the template item, or the open
+    /// one) with babysit kill. Sessions that are not deck sessions need a
+    /// second, confirming Stop: the first sets `$.deck.confirm_stop` (the
+    /// default definition shows a confirmation sheet).
+    StopSession {
+        /// Host of `session` (default `local`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<Text>,
+        /// Session id. Default: the template item's, else the open session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Text>,
+    },
+    /// Drop a Stop waiting for its confirmation (`$.deck.confirm_stop`).
+    /// Any other action drops it too.
+    CancelStop {},
+    /// Open the Rename sheet for a session (`session`/`host`, the template
+    /// item, or the open one); `$.deck.rename` is set while it is open.
+    BeginRename {
+        /// Host of `session` (default `local`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<Text>,
+        /// Session id. Default: the template item's, else the open session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Text>,
+    },
+    /// Close the Rename sheet.
+    CancelRename {},
+    /// Set a session's title (`session`/`host`, the template item, or the
+    /// open one) to `value` with babysit title; an empty `value` removes it.
+    /// Closes the Rename sheet.
+    RenameSession {
+        /// Host of `session` (default `local`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<Text>,
+        /// Session id. Default: the template item's, else the open session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Text>,
+        /// The new title (empty removes it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<Text>,
+    },
+    /// Send `rpc` (interpolated) as a pi RPC command. Never sent to
+    /// read-only sessions.
+    SendRpc {
+        /// The command: an object with a string `type`. Strings are
+        /// interpolated; a string that is exactly one `{{ path }}` takes the
+        /// bound JSON value. The `id` is assigned by nursery.
+        rpc: Value,
+    },
+    /// Set filter `field` (query, hosts, kinds, running_only, namespace) to
+    /// `value`; lists are comma-separated, hosts `all` means every host.
+    /// Persisted.
+    SetFilter {
+        /// The filter field.
+        field: FilterField,
+        /// The new value (not trimmed: a query may end in a space while the
+        /// user types).
+        value: Text,
+    },
+    /// Flip `running_only`, or add/remove `value` in `kinds` or `hosts`.
+    /// Persisted.
+    ToggleFilter {
+        /// The filter field: running_only, kinds or hosts.
+        field: FilterField,
+        /// `kinds` / `hosts`: the kind or host to add or remove.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<Text>,
+    },
+    /// Restore the default filter (deck + pi_rpc, running only).
+    ResetFilter {},
+    /// Open or close the sidebar section of host `value` (default: the
+    /// template item's `host`). Persisted.
+    ToggleHost {
+        /// The host whose section opens or closes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<Text>,
+    },
+    /// Set a session's color tag (`session`/`host`, the template item, or
+    /// the open one) to `value` (red, orange, yellow, green, blue, purple,
+    /// gray), replacing another; its current color clears it. One color per
+    /// session. A menu's `tag` entry sets `value` to the dot clicked. Kept
+    /// by nursery in state.json.
+    SetTag {
+        /// Host of `session` (default `local`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<Text>,
+        /// Session id. Default: the template item's, else the open session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Text>,
+        /// The color (red, orange, yellow, green, blue, purple, gray; any
+        /// case, `grey` is gray). Set by a menu's `tag` entry; needed
+        /// elsewhere.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<Text>,
+    },
+    /// Switch the open session's view to `value`: transcript, log or screen
+    /// (log and screen are for process sessions).
+    SetView {
+        /// The view.
+        value: Bound<View>,
+    },
+    /// Install the verified update in `$.deck.update` (replaces
+    /// nursery.app) and restart nursery. Only from a click: nursery never
+    /// restarts on its own.
+    ApplyUpdate {},
+}
+
+/// An action prop as written in a definition: a known action with valid
+/// arguments, or anything else (kept as written; `ui check` says what is
+/// wrong, and an unknown action renders its node as a placeholder).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActionProp {
+    Valid(ActionSpec),
+    Invalid(Value),
+}
+
+impl ActionProp {
+    /// The action, when it is valid.
+    pub fn spec(&self) -> Option<&ActionSpec> {
+        match self {
+            ActionProp::Valid(s) => Some(s),
+            ActionProp::Invalid(_) => None,
+        }
+    }
+
+    /// The action name as written, if any.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            ActionProp::Valid(s) => Some(s.name()),
+            ActionProp::Invalid(Value::String(s)) => Some(s),
+            ActionProp::Invalid(v) => v.get("name").and_then(Value::as_str),
+        }
+    }
+
+    /// The action with its `value` argument set to `value` (e.g. the color
+    /// of the dot clicked in a menu's `tag` entry).
+    pub fn with_value(&self, value: &str) -> ActionProp {
+        let mut v = match serde_json::to_value(self) {
+            Ok(Value::String(name)) => json!({ "name": name }),
+            Ok(v) => v,
+            Err(_) => return self.clone(),
+        };
+        if let Some(o) = v.as_object_mut() {
+            o.insert("value".into(), json!(value));
+        }
+        ActionProp::parse(v)
+    }
+
+    /// Reads a prop: a name or an object with `name`.
+    pub fn parse(raw: Value) -> Self {
+        let object = match &raw {
+            Value::String(s) => json!({ "name": s }),
+            v => v.clone(),
+        };
+        match serde_json::from_value(object) {
+            Ok(spec) => ActionProp::Valid(spec),
+            Err(_) => ActionProp::Invalid(raw),
+        }
+    }
+}
+
+impl From<ActionSpec> for ActionProp {
+    fn from(spec: ActionSpec) -> Self {
+        ActionProp::Valid(spec)
+    }
+}
+
+impl<'de> Deserialize<'de> for ActionProp {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d).map(ActionProp::parse)
+    }
+}
+
+impl Serialize for ActionProp {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ActionProp::Valid(spec) => spec.serialize(s),
+            ActionProp::Invalid(raw) => raw.serialize(s),
+        }
+    }
+}
+
+impl JsonSchema for ActionProp {
+    fn schema_name() -> Cow<'static, str> {
+        "Action".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let spec = generator.subschema_for::<ActionSpec>();
+        let bare: Vec<&str> = catalog()
+            .iter()
+            .filter(|a| a.args.iter().all(|x| !x.required))
+            .map(|a| a.name.as_str())
+            .collect();
+        json_schema!({
+            "description": "An action: its name (when it needs no argument), or an object with `name` and its arguments.",
+            "anyOf": [{"type": "string", "enum": bare}, spec],
+        })
+    }
+}
+
+/// An action as its schema describes it (see [`catalog`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionInfo {
+    pub name: String,
+    pub description: String,
+    pub args: Vec<ArgInfo>,
+}
+
+impl ActionInfo {
+    pub fn arg(&self, name: &str) -> Option<&ArgInfo> {
+        self.args.iter().find(|a| a.name == name)
+    }
+    /// The argument names, for messages.
+    pub fn arg_list(&self) -> String {
+        if self.args.is_empty() {
+            "no arguments".to_owned()
+        } else {
+            let names: Vec<&str> = self.args.iter().map(|a| a.name.as_str()).collect();
+            names.join(", ")
+        }
+    }
+}
+
+/// An argument of an action.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArgInfo {
+    pub name: String,
+    pub required: bool,
+    pub description: String,
+    pub kind: ArgKind,
+}
+
+/// What an argument takes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArgKind {
+    /// Text with `{{ path }}` interpolation ([`Text`]).
+    Text,
+    /// One of `values` (a `what`, e.g. "filter field"), or with `template`
+    /// a `{{ path }}` text that gives one ([`Bound`]).
+    Choice {
+        what: String,
+        values: Vec<String>,
+        template: bool,
+    },
+    /// A plain string, not interpolated (e.g. a node id).
+    Plain,
+    /// Any JSON; its strings are interpolated.
+    Json,
+}
+
+impl ArgInfo {
+    /// What would be valid, for messages.
+    pub fn expected(&self) -> String {
+        match &self.kind {
+            ArgKind::Choice {
+                values, template, ..
+            } => {
+                let values = values.join(", ");
+                if *template {
+                    format!("{values} (or a `{{{{ path }}}}` giving one)")
+                } else {
+                    values
+                }
+            }
+            _ => self.description.clone(),
+        }
+    }
+}
+
+/// Every action (in the order of [`ActionSpec`]) and its arguments (by
+/// name), from the JSON Schema of [`ActionSpec`].
+pub fn catalog() -> &'static [ActionInfo] {
+    static CATALOG: OnceLock<Vec<ActionInfo>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let schema = serde_json::to_value(schema_for!(ActionSpec)).expect("schema");
+        let empty = Map::new();
+        let defs = schema
+            .get("$defs")
+            .and_then(Value::as_object)
+            .unwrap_or(&empty);
+        schema["oneOf"]
+            .as_array()
+            .expect("ActionSpec is a tagged enum")
+            .iter()
+            .map(|v| action_info(v, defs))
+            .collect()
+    })
+}
+
+/// The action named `name`.
+pub fn info(name: &str) -> Option<&'static ActionInfo> {
+    catalog().iter().find(|a| a.name == name)
+}
+
+/// Every action name.
+pub fn names() -> Vec<&'static str> {
+    catalog().iter().map(|a| a.name.as_str()).collect()
+}
+
+fn action_info(variant: &Value, defs: &Map<String, Value>) -> ActionInfo {
+    let props = variant["properties"]
+        .as_object()
+        .expect("an action has properties");
+    let name = const_str(&props["name"])
+        .expect("an action's `name` is a constant")
+        .to_owned();
+    let required: Vec<&str> = variant["required"]
+        .as_array()
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut args: Vec<ArgInfo> = props
+        .iter()
+        .filter(|(k, _)| *k != "name")
+        .map(|(k, v)| ArgInfo {
+            name: k.clone(),
+            required: required.contains(&k.as_str()),
+            description: description(v),
+            kind: arg_kind(v, defs),
+        })
+        .collect();
+    // By name, whatever order the JSON map keeps.
+    args.sort_by(|a, b| a.name.cmp(&b.name));
+    ActionInfo {
+        name,
+        description: description(variant),
+        args,
+    }
+}
+
+fn description(v: &Value) -> String {
+    v.get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .replace('\n', " ")
+}
+
+fn const_str(v: &Value) -> Option<&str> {
+    v.get("const")
+        .and_then(Value::as_str)
+        .or_else(|| v.get("enum")?.get(0)?.as_str())
+}
+
+fn arg_kind(v: &Value, defs: &Map<String, Value>) -> ArgKind {
+    let template = v.get("x-template") == Some(&Value::Bool(true));
+    let def = |r: &str| {
+        let name = r.rsplit('/').next().unwrap_or(r);
+        (words(name), defs.get(name))
+    };
+    // A typed template: `anyOf` with the literal's schema first.
+    let alternatives = v.get("anyOf").and_then(Value::as_array);
+    if let Some(alts) = alternatives {
+        let not_null: Vec<&Value> = alts
+            .iter()
+            .filter(|a| a.get("type") != Some(&json!("null")))
+            .collect();
+        match not_null.as_slice() {
+            [one] => {
+                let mut kind = arg_kind(one, defs);
+                if let ArgKind::Choice { template: t, .. } = &mut kind {
+                    *t |= template;
+                }
+                return if template && kind == ArgKind::Plain {
+                    ArgKind::Text
+                } else {
+                    kind
+                };
+            }
+            [literal, ..] if template => {
+                if let ArgKind::Choice { what, values, .. } = arg_kind(literal, defs) {
+                    return ArgKind::Choice {
+                        what,
+                        values,
+                        template: true,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    if template {
+        return ArgKind::Text;
+    }
+    if let Some(r) = v.get("$ref").and_then(Value::as_str) {
+        let (what, def) = def(r);
+        return match def.map(choices) {
+            Some(values) if !values.is_empty() => ArgKind::Choice {
+                what,
+                values,
+                template: false,
+            },
+            _ => ArgKind::Json,
+        };
+    }
+    let ty = v.get("type");
+    if ty == Some(&json!("string")) || ty == Some(&json!(["string", "null"])) {
+        ArgKind::Plain
+    } else {
+        ArgKind::Json
+    }
+}
+
+/// The values of a string enum's schema.
+fn choices(def: &Value) -> Vec<String> {
+    if let Some(e) = def.get("enum").and_then(Value::as_array) {
+        return e
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+    def.get("oneOf")
+        .and_then(Value::as_array)
+        .map(|alts| {
+            alts.iter()
+                .filter_map(const_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `FilterField` → `filter field`.
+fn words(type_name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in type_name.chars().enumerate() {
+        if c.is_uppercase() && i > 0 {
+            out.push(' ');
+        }
+        out.extend(c.to_lowercase());
+    }
+    out
+}
+
+/// A problem with a valid action's arguments that its types do not rule
+/// out (see [`ActionSpec::problems`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Problem {
+    /// The argument, or `None` for the action as a whole.
+    pub arg: Option<&'static str>,
+    pub message: String,
+    pub expected: String,
+}
+
+impl ActionSpec {
+    /// The action name.
+    pub fn name(&self) -> &'static str {
+        let v = serde_json::to_value(self).expect("an action serializes");
+        let name = v["name"].as_str().unwrap_or_default();
+        info(name).map(|i| i.name.as_str()).unwrap_or_default()
+    }
+
+    /// Its schema description.
+    pub fn info(&self) -> &'static ActionInfo {
+        info(self.name()).expect("every action is in the catalog")
+    }
+
+    /// The arguments given, with what they take.
+    pub fn args(&self) -> Vec<(&'static ArgInfo, Value)> {
+        let info = self.info();
+        let Ok(Value::Object(v)) = serde_json::to_value(self) else {
+            return Vec::new();
+        };
+        v.into_iter()
+            .filter_map(|(k, v)| Some((info.arg(&k)?, v)))
+            .collect()
+    }
+
+    /// What `ui check` reports beyond the argument types.
+    pub fn problems(&self) -> Vec<Problem> {
+        let mut out = Vec::new();
+        let mut problem = |arg, message: String, expected: &str| {
+            out.push(Problem {
+                arg,
+                message,
+                expected: expected.to_owned(),
+            })
+        };
+        // A `host` names the host of a `session`: alone it is ignored.
+        if let ActionSpec::OpenSession { host, session }
+        | ActionSpec::StopSession { host, session }
+        | ActionSpec::BeginRename { host, session }
+        | ActionSpec::RenameSession { host, session, .. }
+        | ActionSpec::SetTag { host, session, .. } = self
+            && host.is_some()
+            && session.is_none()
+        {
+            problem(
+                Some("host"),
+                format!(
+                    "`host` without `session` has no effect on `{}`",
+                    self.name()
+                ),
+                "`session` with `host`, or neither (use the item)",
+            );
+        }
+        match self {
+            ActionSpec::SendRpc { rpc } if !rpc.get("type").is_some_and(Value::is_string) => {
+                problem(
+                    Some("rpc"),
+                    "send_rpc needs an `rpc` object with a string `type`".into(),
+                    r#"{"type": "<pi command>", ...}"#,
+                )
+            }
+            ActionSpec::ToggleFilter { field, .. } if field.is_text() => problem(
+                Some("field"),
+                format!("`{}` is text and cannot be toggled", field.as_str()),
+                "running_only, kinds, hosts (or set_filter)",
+            ),
+            ActionSpec::ToggleFilter { field, value: None } if field.is_list() => problem(
+                None,
+                format!("toggle_filter `{}` needs a `value`", field.as_str()),
+                "\"value\": \"...\" ({{ path }} interpolation)",
+            ),
+            ActionSpec::SetTag {
+                value: Some(Text(v)),
+                ..
+            } if !v.contains("{{") && TagColor::parse(v).is_none() => problem(
+                Some("value"),
+                format!("unknown tag color `{v}`"),
+                &TagColor::names(),
+            ),
+            _ => {}
+        }
+        // Kinds written as they are must be session kinds.
+        let kinds = match self {
+            ActionSpec::SetFilter {
+                field: FilterField::Kinds,
+                value,
+            } => Some(value),
+            ActionSpec::ToggleFilter {
+                field: FilterField::Kinds,
+                value: Some(value),
+            } => Some(value),
+            _ => None,
+        };
+        if let Some(Text(v)) = kinds
+            && !v.contains("{{")
+        {
+            let all: Vec<&str> = SessionKind::ALL.iter().map(|k| k.as_str()).collect();
+            for k in v.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+                if parse_kind(k).is_err() {
+                    problem(
+                        Some("value"),
+                        format!("unknown session kind `{k}`"),
+                        &all.join(", "),
+                    );
+                }
+            }
+        }
+        out
+    }
+}
+
+/// An action only the window carries out: its sheets, reading the
+/// composer, and installing an update.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LocalAction {
+    /// Send the text of textarea `input` to the open session: the window
+    /// sends [`Action::SendPrompt`] and clears the textarea once it is
+    /// written.
+    SendPrompt { input: String },
     /// Ask where to start a new session on `host` (opens the sheet).
-    BeginNewSession(String),
+    BeginNewSession { host: String },
     /// Close the new-session sheet.
     CancelNewSession,
-    StopSession(SessionRef),
-    /// Drop a Stop waiting for its confirmation.
-    CancelStop,
     /// Ask for a new title of a session (opens the rename sheet).
     BeginRename(SessionRef),
     /// Close the rename sheet.
     CancelRename,
-    /// Set the session's title; an empty title removes it.
-    RenameSession {
-        session: SessionRef,
-        title: String,
-    },
-    /// Open or close the sidebar section of a host.
-    ToggleHost(String),
-    /// Set (or, with its current color, clear) a session's color tag.
-    SetTag {
-        session: SessionRef,
-        color: String,
-    },
-    /// Set filter `field` to `value` (see [`crate::filter::Filter::set`]).
-    SetFilter {
-        field: String,
-        value: String,
-    },
-    /// Toggle filter `field` (or `value` in it).
-    ToggleFilter {
-        field: String,
-        value: Option<String>,
-    },
-    ResetFilter,
-    /// Switch the open session's view (transcript, log, screen).
-    SetView(String),
     /// Install the verified update and restart.
     ApplyUpdate,
 }
 
-fn text(template: &Option<String>, scope: Scope<'_>) -> Option<String> {
-    template
-        .as_deref()
-        .map(|t| path::interpolate(t, scope).trim().to_owned())
-        .filter(|s| !s.is_empty())
+/// What a resolved action does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Resolved {
+    /// Send it to the engine.
+    Engine(Action),
+    /// Carry it out in the window.
+    Local(LocalAction),
 }
 
-/// The session an action names: its `host` / `session` arguments, else the
-/// template item's `host` / `id`.
-fn target(spec: &ActionSpec, scope: Scope<'_>) -> Option<SessionRef> {
-    if let Some(call) = spec.call()
-        && let Some(id) = text(&call.session, scope)
-    {
-        let host = text(&call.host, scope).unwrap_or_else(|| "local".to_owned());
+/// Where an action runs.
+#[derive(Debug, Clone, Copy)]
+pub struct Context<'a> {
+    /// The data model (with `$.input`) and the template `item`, if any.
+    pub scope: Scope<'a>,
+    /// The session the window shows open.
+    pub current: Option<&'a SessionRef>,
+    /// The textarea that runs the action, if one does.
+    pub textarea: Option<&'a str>,
+}
+
+/// The session an action names: its `session` (and `host`), else the
+/// template item's `id` (and `host`).
+fn target(host: &Option<Text>, session: &Option<Text>, scope: Scope<'_>) -> Option<SessionRef> {
+    if let Some(id) = session.as_ref().and_then(|s| s.text(scope)) {
+        let host = host
+            .as_ref()
+            .and_then(|h| h.text(scope))
+            .unwrap_or_else(|| "local".to_owned());
         return Some(SessionRef::new(host, id));
     }
     let item = scope.item?;
@@ -85,119 +811,337 @@ fn target(spec: &ActionSpec, scope: Scope<'_>) -> Option<SessionRef> {
     Some(SessionRef::new(host, id))
 }
 
-/// Resolves `spec` in `scope` (with `item` when it runs inside a template).
-/// `current` is the open session. Errors are messages for the user.
-pub fn resolve(
-    spec: &ActionSpec,
-    scope: Scope<'_>,
-    current: Option<&SessionRef>,
-) -> Result<Action, String> {
-    let call = spec.call();
-    match spec.name() {
-        "send_prompt" => Ok(Action::SendPrompt {
-            input: spec.input().map(str::to_owned),
+/// Resolves `spec` in `cx`: evaluates its bindings. Errors are messages for
+/// the user.
+pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
+    use Resolved::{Engine, Local};
+    let scope = cx.scope;
+    let text = |t: &Option<Text>| t.as_ref().and_then(|t| t.text(scope));
+    // Actions on the open session name the session this window shows: the
+    // engine refuses them when it has opened another one meanwhile.
+    let open = || {
+        cx.current
+            .cloned()
+            .ok_or_else(|| format!("{}: no session is open", spec.name()))
+    };
+    let target_or_open = |host, session, missing: &str| {
+        target(host, session, scope)
+            .or_else(|| cx.current.cloned())
+            .ok_or_else(|| format!("{}: {missing}", spec.name()))
+    };
+    Ok(match spec {
+        ActionSpec::SendPrompt { input } => Local(LocalAction::SendPrompt {
+            input: input
+                .as_deref()
+                .or(cx.textarea)
+                .ok_or("send_prompt: no input textarea")?
+                .to_owned(),
         }),
-        "abort" => Ok(Action::Abort),
-        "send_rpc" => spec
-            .rpc()
-            .map(|rpc| Action::SendRpc(path::interpolate_value(rpc, scope)))
-            .ok_or_else(|| "send_rpc: no `rpc` command".to_owned()),
-        "open_session" => target(spec, scope)
-            .map(Action::OpenSession)
-            .ok_or_else(|| "open_session: no session (needs `session` or a session item)".into()),
-        "stop_session" => target(spec, scope)
-            .or_else(|| current.cloned())
-            .map(Action::StopSession)
-            .ok_or_else(|| "stop_session: no session is open".into()),
-        "new_session" => {
-            let host = call
-                .and_then(|c| text(&c.host, scope))
-                .ok_or_else(|| "new_session: choose a host".to_owned())?;
-            Ok(Action::NewSession {
-                host,
-                cwd: call.and_then(|c| text(&c.cwd, scope)),
+        ActionSpec::Abort {} => {
+            let s = open()?;
+            Engine(Action::Abort {
+                host: s.host,
+                id: s.id,
             })
         }
-        "set_filter" | "toggle_filter" => {
-            let field = call
-                .and_then(|c| text(&c.field, scope))
-                .ok_or_else(|| format!("{}: no `field`", spec.name()))?;
-            // The value is not trimmed: a query may end in a space while
-            // the user types.
-            let value = call
-                .and_then(|c| c.value.as_deref())
-                .map(|t| path::interpolate(t, scope));
-            if spec.name() == "set_filter" {
-                Ok(Action::SetFilter {
-                    field,
-                    value: value.unwrap_or_default(),
+        ActionSpec::SendRpc { rpc } => {
+            let rpc = path::interpolate_value(rpc, scope);
+            let s = open()?;
+            Engine(Action::SendRpc {
+                host: s.host,
+                id: s.id,
+                rpc,
+            })
+        }
+        ActionSpec::OpenSession { host, session } => {
+            let s = target(host, session, scope)
+                .ok_or("open_session: no session (needs `session` or a session item)".to_owned())?;
+            Engine(Action::OpenSession {
+                host: s.host,
+                id: s.id,
+            })
+        }
+        ActionSpec::NewSession { host, cwd } => Engine(Action::NewSession {
+            host: host.text(scope).ok_or("new_session: choose a host")?,
+            cwd: text(cwd),
+        }),
+        ActionSpec::BeginNewSession { host } => Local(LocalAction::BeginNewSession {
+            host: text(host)
+                .or_else(|| cx.current.map(|s| s.host.clone()))
+                .unwrap_or_else(|| "local".to_owned()),
+        }),
+        ActionSpec::CancelNewSession {} => Local(LocalAction::CancelNewSession),
+        ActionSpec::StopSession { host, session } => {
+            let s = target_or_open(host, session, "no session is open")?;
+            Engine(Action::StopSession {
+                host: s.host,
+                id: s.id,
+            })
+        }
+        ActionSpec::CancelStop {} => Engine(Action::CancelStop),
+        ActionSpec::BeginRename { host, session } => Local(LocalAction::BeginRename(
+            target_or_open(host, session, "no session is open")?,
+        )),
+        ActionSpec::CancelRename {} => Local(LocalAction::CancelRename),
+        ActionSpec::ApplyUpdate {} => Local(LocalAction::ApplyUpdate),
+        ActionSpec::RenameSession {
+            host,
+            session,
+            value,
+        } => {
+            let s = target_or_open(host, session, "no session")?;
+            Engine(Action::RenameSession {
+                host: s.host,
+                id: s.id,
+                title: text(value),
+            })
+        }
+        ActionSpec::SetFilter { field, value } => Engine(Action::SetFilter {
+            field: *field,
+            value: value.raw(scope),
+        }),
+        ActionSpec::ToggleFilter { field, value } => Engine(Action::ToggleFilter {
+            field: *field,
+            value: value
+                .as_ref()
+                .map(|v| v.raw(scope))
+                .filter(|v| !v.trim().is_empty()),
+        }),
+        ActionSpec::ResetFilter {} => Engine(Action::ResetFilter),
+        ActionSpec::ToggleHost { value } => Engine(Action::ToggleHost {
+            host: text(value)
+                .or_else(|| {
+                    scope
+                        .item
+                        .and_then(|i| i.get("host"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
                 })
-            } else {
-                Ok(Action::ToggleFilter {
-                    field,
-                    value: value.filter(|v| !v.trim().is_empty()),
-                })
-            }
-        }
-        "reset_filter" => Ok(Action::ResetFilter),
-        "cancel_stop" => Ok(Action::CancelStop),
-        "begin_new_session" => call
-            .and_then(|c| text(&c.host, scope))
-            .or_else(|| current.map(|s| s.host.clone()))
-            .or_else(|| Some("local".to_owned()))
-            .map(Action::BeginNewSession)
-            .ok_or_else(|| "begin_new_session: no host".to_owned()),
-        "cancel_new_session" => Ok(Action::CancelNewSession),
-        "begin_rename" => target(spec, scope)
-            .or_else(|| current.cloned())
-            .map(Action::BeginRename)
-            .ok_or_else(|| "begin_rename: no session is open".into()),
-        "cancel_rename" => Ok(Action::CancelRename),
-        "apply_update" => Ok(Action::ApplyUpdate),
-        "rename_session" => {
-            let session = target(spec, scope)
-                .or_else(|| current.cloned())
-                .ok_or_else(|| "rename_session: no session".to_owned())?;
-            Ok(Action::RenameSession {
-                session,
-                title: call.and_then(|c| text(&c.value, scope)).unwrap_or_default(),
+                .ok_or("toggle_host: no host (needs `value` or a host item)")?,
+        }),
+        ActionSpec::SetTag {
+            host,
+            session,
+            value,
+        } => {
+            let s = target_or_open(host, session, "no session")?;
+            Engine(Action::SetTag {
+                host: s.host,
+                id: s.id,
+                color: text(value).ok_or("set_tag: no `value` (a color)")?,
             })
         }
-        "toggle_host" => call
-            .and_then(|c| text(&c.value, scope))
-            .or_else(|| {
-                scope
-                    .item
-                    .and_then(|i| i.get("host"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
+        ActionSpec::SetView { value } => {
+            let view = value
+                .eval(scope)
+                .map_err(|v| format!("set_view: {v} is not a view (transcript, log, screen)"))?;
+            let s = open()?;
+            Engine(Action::SetView {
+                host: s.host,
+                id: s.id,
+                view,
             })
-            .map(Action::ToggleHost)
-            .ok_or_else(|| "toggle_host: no host (needs `value` or a host item)".to_owned()),
-        "set_tag" => {
-            let session = target(spec, scope)
-                .or_else(|| current.cloned())
-                .ok_or_else(|| "set_tag: no session".to_owned())?;
-            let color = call
-                .and_then(|c| text(&c.value, scope))
-                .ok_or_else(|| "set_tag: no `value` (a color)".to_owned())?;
-            Ok(Action::SetTag { session, color })
         }
-        "set_view" => call
-            .and_then(|c| text(&c.value, scope))
-            .map(Action::SetView)
-            .ok_or_else(|| "set_view: no `value` (transcript, log, screen)".to_owned()),
-        other => Err(format!("unknown action `{other}`")),
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn spec(v: Value) -> ActionSpec {
-        serde_json::from_value(v).unwrap()
+        match ActionProp::parse(v.clone()) {
+            ActionProp::Valid(s) => s,
+            ActionProp::Invalid(_) => panic!("invalid action {v}"),
+        }
+    }
+
+    fn cx<'a>(scope: Scope<'a>, current: Option<&'a SessionRef>) -> Context<'a> {
+        Context {
+            scope,
+            current,
+            textarea: None,
+        }
+    }
+
+    fn engine(r: Result<Resolved, String>) -> Action {
+        match r {
+            Ok(Resolved::Engine(a)) => a,
+            other => panic!("not an engine action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_catalog_lists_every_action_with_its_arguments() {
+        assert_eq!(
+            names(),
+            [
+                "send_prompt",
+                "abort",
+                "open_session",
+                "new_session",
+                "begin_new_session",
+                "cancel_new_session",
+                "stop_session",
+                "cancel_stop",
+                "begin_rename",
+                "cancel_rename",
+                "rename_session",
+                "send_rpc",
+                "set_filter",
+                "toggle_filter",
+                "reset_filter",
+                "toggle_host",
+                "set_tag",
+                "set_view",
+                "apply_update",
+            ]
+        );
+        let args = |name: &str| -> Vec<(String, bool, ArgKind)> {
+            info(name)
+                .unwrap()
+                .args
+                .iter()
+                .map(|a| (a.name.clone(), a.required, a.kind.clone()))
+                .collect()
+        };
+        assert_eq!(args("abort"), []);
+        assert_eq!(
+            args("send_prompt"),
+            [("input".into(), false, ArgKind::Plain)]
+        );
+        assert_eq!(args("send_rpc"), [("rpc".into(), true, ArgKind::Json)]);
+        assert_eq!(
+            args("new_session"),
+            [
+                ("cwd".into(), false, ArgKind::Text),
+                ("host".into(), true, ArgKind::Text)
+            ]
+        );
+        let fields = ["query", "hosts", "kinds", "running_only", "namespace"].map(String::from);
+        assert_eq!(
+            args("set_filter"),
+            [
+                (
+                    "field".into(),
+                    true,
+                    ArgKind::Choice {
+                        what: "filter field".into(),
+                        values: fields.to_vec(),
+                        template: false
+                    }
+                ),
+                ("value".into(), true, ArgKind::Text)
+            ]
+        );
+        assert_eq!(
+            args("toggle_filter")[1],
+            ("value".into(), false, ArgKind::Text)
+        );
+        assert_eq!(
+            args("set_view"),
+            [(
+                "value".into(),
+                true,
+                ArgKind::Choice {
+                    what: "view".into(),
+                    values: ["transcript", "log", "screen"].map(String::from).to_vec(),
+                    template: true
+                }
+            )]
+        );
+        for a in catalog() {
+            assert!(!a.description.is_empty(), "{} has no description", a.name);
+            for arg in &a.args {
+                assert!(!arg.description.is_empty(), "{}.{}", a.name, arg.name);
+            }
+        }
+    }
+
+    #[test]
+    fn names_and_objects_parse_and_bad_arguments_do_not() {
+        assert_eq!(spec(json!("abort")), ActionSpec::Abort {});
+        assert_eq!(spec(json!({"name": "abort"})), ActionSpec::Abort {});
+        assert_eq!(
+            spec(json!({"name": "set_view", "value": "{{ $.x }}"})),
+            ActionSpec::SetView {
+                value: Bound {
+                    text: "{{ $.x }}".into(),
+                    _t: PhantomData
+                }
+            }
+        );
+        for bad in [
+            json!("teleport"),
+            json!("new_session"),
+            json!({"name": "abort", "cwd": "/"}),
+            json!({"name": "reset_filter", "field": "query"}),
+            json!({"name": "set_filter", "field": "color", "value": "x"}),
+            json!({"name": "set_view", "value": "movie"}),
+            json!({"value": "x"}),
+            json!(3),
+        ] {
+            assert!(
+                matches!(ActionProp::parse(bad.clone()), ActionProp::Invalid(_)),
+                "{bad}"
+            );
+        }
+        // Back to the same JSON (a name becomes an object).
+        let a = json!({"name": "toggle_filter", "field": "kinds", "value": "deck"});
+        assert_eq!(serde_json::to_value(spec(a.clone())).unwrap(), a);
+        assert_eq!(
+            serde_json::to_value(ActionProp::parse(json!("abort"))).unwrap(),
+            json!({"name": "abort"})
+        );
+        assert_eq!(
+            serde_json::to_value(ActionProp::parse(json!("fly"))).unwrap(),
+            json!("fly")
+        );
+    }
+
+    #[test]
+    fn problems_beyond_the_types() {
+        let p = |v: Value| -> Vec<(Option<&str>, String)> {
+            spec(v)
+                .problems()
+                .into_iter()
+                .map(|p| (p.arg, p.message))
+                .collect()
+        };
+        assert!(p(json!({"name": "toggle_filter", "field": "kinds", "value": "deck"})).is_empty());
+        assert!(
+            p(json!({"name": "set_filter", "field": "kinds", "value": "{{ $.input.k }}"}))
+                .is_empty()
+        );
+        assert_eq!(
+            p(json!({"name": "toggle_filter", "field": "query", "value": "x"})),
+            [(
+                Some("field"),
+                "`query` is text and cannot be toggled".into()
+            )]
+        );
+        assert_eq!(
+            p(json!({"name": "toggle_filter", "field": "hosts"})),
+            [(None, "toggle_filter `hosts` needs a `value`".into())]
+        );
+        assert_eq!(
+            p(json!({"name": "set_filter", "field": "kinds", "value": "deck, robot"})),
+            [(Some("value"), "unknown session kind `robot`".into())]
+        );
+        assert_eq!(
+            p(json!({"name": "send_rpc", "rpc": {"x": 1}})),
+            [(
+                Some("rpc"),
+                "send_rpc needs an `rpc` object with a string `type`".into()
+            )]
+        );
+        assert_eq!(
+            p(json!({"name": "stop_session", "host": "local"})),
+            [(
+                Some("host"),
+                "`host` without `session` has no effect on `stop_session`".into()
+            )]
+        );
     }
 
     #[test]
@@ -208,111 +1152,215 @@ mod tests {
         let scope = Scope::new(&data);
         let in_item = scope.with_item(&item);
         let current = SessionRef::new("local", "cur");
+        let open = |host: &str, id: &str| Action::OpenSession {
+            host: host.into(),
+            id: id.into(),
+        };
+        let stop = |host: &str, id: &str| Action::StopSession {
+            host: host.into(),
+            id: id.into(),
+        };
 
         assert_eq!(
-            resolve(&spec(json!("open_session")), in_item, None),
-            Ok(Action::OpenSession(SessionRef::new("ts://h1", "abc")))
+            engine(resolve(&spec(json!("open_session")), cx(in_item, None))),
+            open("ts://h1", "abc")
         );
-        assert!(resolve(&spec(json!("open_session")), scope, Some(&current)).is_err());
+        assert!(resolve(&spec(json!("open_session")), cx(scope, Some(&current))).is_err());
         assert_eq!(
-            resolve(
+            engine(resolve(
                 &spec(json!({"name": "open_session", "session": "x1"})),
-                in_item,
-                None
-            ),
-            Ok(Action::OpenSession(SessionRef::new("local", "x1")))
+                cx(in_item, None)
+            )),
+            open("local", "x1")
         );
         assert_eq!(
-            resolve(&spec(json!("stop_session")), in_item, Some(&current)),
-            Ok(Action::StopSession(SessionRef::new("ts://h1", "abc")))
+            engine(resolve(
+                &spec(json!("stop_session")),
+                cx(in_item, Some(&current))
+            )),
+            stop("ts://h1", "abc")
         );
         assert_eq!(
-            resolve(&spec(json!("stop_session")), scope, Some(&current)),
-            Ok(Action::StopSession(current.clone()))
+            engine(resolve(
+                &spec(json!("stop_session")),
+                cx(scope, Some(&current))
+            )),
+            stop("local", "cur")
         );
-        assert!(resolve(&spec(json!("stop_session")), scope, None).is_err());
+        assert!(resolve(&spec(json!("stop_session")), cx(scope, None)).is_err());
+        assert_eq!(
+            engine(resolve(&spec(json!("cancel_stop")), cx(scope, None))),
+            Action::CancelStop
+        );
 
         let new = spec(json!({"name": "new_session",
             "host": "{{ $.input.new-host }}", "cwd": "{{ $.input.new-cwd }}"}));
         assert_eq!(
-            resolve(&new, scope, None),
-            Ok(Action::NewSession {
+            engine(resolve(&new, cx(scope, None))),
+            Action::NewSession {
                 host: "ts://h2".into(),
                 cwd: Some("/srv/app".into())
-            })
+            }
         );
         let no_host = spec(json!({"name": "new_session", "host": "{{ $.input.empty }}"}));
-        assert!(resolve(&no_host, scope, None).is_err());
+        assert!(resolve(&no_host, cx(scope, None)).is_err());
         let no_cwd =
             spec(json!({"name": "new_session", "host": "local", "cwd": "{{ $.input.empty }}"}));
         assert_eq!(
-            resolve(&no_cwd, scope, None),
-            Ok(Action::NewSession {
+            engine(resolve(&no_cwd, cx(scope, None))),
+            Action::NewSession {
                 host: "local".into(),
                 cwd: None
-            })
+            }
+        );
+
+        // Renaming: an empty title removes it.
+        let rename = |v: &str| spec(json!({"name": "rename_session", "value": v}));
+        assert_eq!(
+            engine(resolve(&rename(" New "), cx(in_item, Some(&current)))),
+            Action::RenameSession {
+                host: "ts://h1".into(),
+                id: "abc".into(),
+                title: Some("New".into())
+            }
+        );
+        assert_eq!(
+            engine(resolve(
+                &rename("{{ $.input.empty }}"),
+                cx(scope, Some(&current))
+            )),
+            Action::RenameSession {
+                host: "local".into(),
+                id: "cur".into(),
+                title: None
+            }
+        );
+        assert_eq!(
+            engine(resolve(&spec(json!("toggle_host")), cx(in_item, None))),
+            Action::ToggleHost {
+                host: "ts://h1".into()
+            }
+        );
+        assert!(resolve(&spec(json!("toggle_host")), cx(scope, None)).is_err());
+    }
+
+    #[test]
+    fn sheet_actions_are_local() {
+        let data = json!({});
+        let scope = Scope::new(&data);
+        let item = json!({"kind": "session", "host": "ts://h1", "id": "abc"});
+        let current = SessionRef::new("ts://c", "cur");
+        let local = |v: Value, scope, current| match resolve(&spec(v), cx(scope, current)) {
+            Ok(Resolved::Local(l)) => l,
+            other => panic!("not local: {other:?}"),
+        };
+        assert_eq!(
+            local(json!("begin_new_session"), scope, Some(&current)),
+            LocalAction::BeginNewSession {
+                host: "ts://c".into()
+            }
+        );
+        assert_eq!(
+            local(json!("begin_new_session"), scope, None),
+            LocalAction::BeginNewSession {
+                host: "local".into()
+            }
+        );
+        assert_eq!(
+            local(
+                json!({"name": "begin_new_session", "host": "ts://x"}),
+                scope,
+                None
+            ),
+            LocalAction::BeginNewSession {
+                host: "ts://x".into()
+            }
+        );
+        assert_eq!(
+            local(json!("cancel_new_session"), scope, None),
+            LocalAction::CancelNewSession
+        );
+        assert_eq!(
+            local(
+                json!("begin_rename"),
+                scope.with_item(&item),
+                Some(&current)
+            ),
+            LocalAction::BeginRename(SessionRef::new("ts://h1", "abc"))
+        );
+        assert!(resolve(&spec(json!("begin_rename")), cx(scope, None)).is_err());
+        assert_eq!(
+            local(json!("cancel_rename"), scope, None),
+            LocalAction::CancelRename
+        );
+        assert_eq!(
+            local(json!("apply_update"), scope, None),
+            LocalAction::ApplyUpdate
         );
     }
 
     #[test]
     fn filter_and_view_actions() {
-        let data = json!({"input": {"q": "abc ", "h": "ts://a"}});
+        let data = json!({"input": {"q": "abc ", "h": "ts://a", "v": "log", "bad": "movie"}});
         let scope = Scope::new(&data);
         let item = json!({"kind": "x", "k": "deck"});
+        let current = SessionRef::new("local", "s");
         assert_eq!(
-            resolve(
+            engine(resolve(
                 &spec(json!({"name": "set_filter", "field": "query", "value": "{{ $.input.q }}"})),
-                scope,
-                None
-            ),
-            Ok(Action::SetFilter {
-                field: "query".into(),
+                cx(scope, None)
+            )),
+            Action::SetFilter {
+                field: FilterField::Query,
                 value: "abc ".into()
-            })
+            }
         );
         assert_eq!(
-            resolve(
+            engine(resolve(
                 &spec(json!({"name": "toggle_filter", "field": "kinds", "value": "{{ item.k }}"})),
-                scope.with_item(&item),
-                None
-            ),
-            Ok(Action::ToggleFilter {
-                field: "kinds".into(),
+                cx(scope.with_item(&item), None)
+            )),
+            Action::ToggleFilter {
+                field: FilterField::Kinds,
                 value: Some("deck".into())
-            })
+            }
         );
         assert_eq!(
-            resolve(
+            engine(resolve(
                 &spec(json!({"name": "toggle_filter", "field": "running_only"})),
-                scope,
-                None
-            ),
-            Ok(Action::ToggleFilter {
-                field: "running_only".into(),
+                cx(scope, None)
+            )),
+            Action::ToggleFilter {
+                field: FilterField::RunningOnly,
                 value: None
-            })
-        );
-        assert!(
-            resolve(
-                &spec(json!({"name": "set_filter", "value": "x"})),
-                scope,
-                None
-            )
-            .is_err()
+            }
         );
         assert_eq!(
-            resolve(&spec(json!("reset_filter")), scope, None),
-            Ok(Action::ResetFilter)
+            engine(resolve(&spec(json!("reset_filter")), cx(scope, None))),
+            Action::ResetFilter
+        );
+        let view = |v: &str| spec(json!({"name": "set_view", "value": v}));
+        assert_eq!(
+            engine(resolve(&view("screen"), cx(scope, Some(&current)))),
+            Action::SetView {
+                host: "local".into(),
+                id: "s".into(),
+                view: View::Screen
+            }
         );
         assert_eq!(
-            resolve(
-                &spec(json!({"name": "set_view", "value": "screen"})),
-                scope,
-                None
-            ),
-            Ok(Action::SetView("screen".into()))
+            engine(resolve(&view("{{ $.input.v }}"), cx(scope, Some(&current)))),
+            Action::SetView {
+                host: "local".into(),
+                id: "s".into(),
+                view: View::Log
+            }
         );
-        assert!(resolve(&spec(json!("set_view")), scope, None).is_err());
+        assert!(resolve(&view("{{ $.input.bad }}"), cx(scope, Some(&current))).is_err());
+        assert_eq!(
+            resolve(&view("screen"), cx(scope, None)),
+            Err("set_view: no session is open".into())
+        );
     }
 
     #[test]
@@ -322,43 +1370,85 @@ mod tests {
         let item = json!({"kind": "session", "host": "ts://h", "id": "s"});
         let current = SessionRef::new("local", "cur");
         let red = spec(json!({"name": "set_tag", "value": "red"}));
+        let tag = |host: &str, id: &str| Action::SetTag {
+            host: host.into(),
+            id: id.into(),
+            color: "red".into(),
+        };
         assert_eq!(
-            resolve(&red, scope.with_item(&item), Some(&current)),
-            Ok(Action::SetTag {
-                session: SessionRef::new("ts://h", "s"),
-                color: "red".into()
-            })
+            engine(resolve(&red, cx(scope.with_item(&item), Some(&current)))),
+            tag("ts://h", "s")
         );
         assert_eq!(
-            resolve(&red, scope, Some(&current)),
-            Ok(Action::SetTag {
-                session: current.clone(),
-                color: "red".into()
-            })
+            engine(resolve(&red, cx(scope, Some(&current)))),
+            tag("local", "cur")
         );
-        assert!(resolve(&spec(json!("set_tag")), scope, Some(&current)).is_err());
+        assert!(resolve(&spec(json!("set_tag")), cx(scope, Some(&current))).is_err());
+        // A menu's `tag` entry sets the color it runs with.
+        let bare = ActionProp::parse(json!("set_tag"));
+        assert_eq!(bare.with_value("red"), ActionProp::Valid(red.clone()));
+        assert_eq!(
+            ActionProp::Valid(red).with_value("blue"),
+            ActionProp::parse(json!({"name": "set_tag", "value": "blue"}))
+        );
+        // Colors are checked as `TagColor::parse` reads them.
+        let p = |v: &str| spec(json!({"name": "set_tag", "value": v})).problems();
+        assert!(p("Grey").is_empty());
+        assert!(p("{{ item.c }}").is_empty());
+        assert_eq!(p("pink")[0].message, "unknown tag color `pink`");
     }
 
     #[test]
     fn prompt_abort_and_rpc() {
         let data = json!({"session": {"id": "s"}});
         let scope = Scope::new(&data);
+        let current = SessionRef::new("local", "s");
         assert_eq!(
-            resolve(&spec(json!("send_prompt")), scope, None),
-            Ok(Action::SendPrompt { input: None })
-        );
-        assert_eq!(
-            resolve(&spec(json!("abort")), scope, None),
-            Ok(Action::Abort)
+            resolve(
+                &spec(json!("send_prompt")),
+                Context {
+                    textarea: Some("composer"),
+                    ..cx(scope, None)
+                }
+            ),
+            Ok(Resolved::Local(LocalAction::SendPrompt {
+                input: "composer".into()
+            }))
         );
         assert_eq!(
             resolve(
-                &spec(json!({"name": "send_rpc", "rpc": {"type": "x", "s": "{{ $.session.id }}"}})),
-                scope,
-                None
+                &spec(json!({"name": "send_prompt", "input": "other"})),
+                Context {
+                    textarea: Some("composer"),
+                    ..cx(scope, None)
+                }
             ),
-            Ok(Action::SendRpc(json!({"type": "x", "s": "s"})))
+            Ok(Resolved::Local(LocalAction::SendPrompt {
+                input: "other".into()
+            }))
         );
-        assert!(resolve(&spec(json!("teleport")), scope, None).is_err());
+        assert!(resolve(&spec(json!("send_prompt")), cx(scope, None)).is_err());
+        assert_eq!(
+            engine(resolve(&spec(json!("abort")), cx(scope, Some(&current)))),
+            Action::Abort {
+                host: "local".into(),
+                id: "s".into()
+            }
+        );
+        assert_eq!(
+            resolve(&spec(json!("abort")), cx(scope, None)),
+            Err("abort: no session is open".into())
+        );
+        assert_eq!(
+            engine(resolve(
+                &spec(json!({"name": "send_rpc", "rpc": {"type": "x", "s": "{{ $.session.id }}"}})),
+                cx(scope, Some(&current))
+            )),
+            Action::SendRpc {
+                host: "local".into(),
+                id: "s".into(),
+                rpc: json!({"type": "x", "s": "s"})
+            }
+        );
     }
 }

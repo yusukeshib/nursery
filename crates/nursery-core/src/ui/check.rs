@@ -14,6 +14,7 @@ use schemars::{JsonSchema, schema_for};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use super::action::{self, ActionProp, ActionSpec, ArgKind};
 use super::data::{self, Miss, MissReason, Shape};
 use super::model::*;
 use super::path::{self, Path, Root, Segment};
@@ -27,29 +28,6 @@ const CONTAINERS: &[&str] = &[
     "sheet",
     "pressable",
     "collapsible",
-];
-
-/// Which action takes which arguments (besides `name`).
-const ACTION_ARGS: &[(&str, &[&str])] = &[
-    ("send_prompt", &["input"]),
-    ("abort", &[]),
-    ("send_rpc", &["rpc"]),
-    ("open_session", &["host", "session"]),
-    ("stop_session", &["host", "session"]),
-    ("cancel_stop", &[]),
-    ("new_session", &["host", "cwd"]),
-    ("begin_new_session", &["host"]),
-    ("cancel_new_session", &[]),
-    ("begin_rename", &["host", "session"]),
-    ("cancel_rename", &[]),
-    ("apply_update", &[]),
-    ("rename_session", &["host", "session", "value"]),
-    ("toggle_host", &["value"]),
-    ("set_tag", &["host", "session", "value"]),
-    ("set_filter", &["field", "value"]),
-    ("toggle_filter", &["field", "value"]),
-    ("reset_filter", &[]),
-    ("set_view", &["value"]),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -399,171 +377,152 @@ impl Checker {
         }
     }
 
-    /// Returns false when the action is unknown (the node becomes a placeholder).
-    fn action(&mut self, ptr: &str, a: &ActionSpec, ctx: Ctx<'_>) -> bool {
-        let name = a.name();
-        if !ACTIONS.contains(&name) {
-            self.warning(
-                &format!(
-                    "{ptr}{}",
-                    if matches!(a, ActionSpec::Full(_)) {
-                        "/name"
-                    } else {
-                        ""
-                    }
-                ),
-                format!("unknown action `{name}`; the node renders as unsupported"),
-                Some(ACTIONS.join(", ")),
-            );
-            return false;
+    /// Checks an action prop at `ptr`. Returns false when the action is
+    /// unknown (the node becomes a placeholder).
+    fn action(&mut self, ptr: &str, a: &ActionProp, ctx: Ctx<'_>) -> bool {
+        match a {
+            ActionProp::Valid(spec) => {
+                self.valid_action(ptr, spec, ctx);
+                true
+            }
+            ActionProp::Invalid(raw) => self.invalid_action(ptr, raw),
         }
-        if let Some(call) = a.call() {
-            let allowed = ACTION_ARGS
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, args)| *args)
-                .unwrap_or_default();
-            let given = [
-                ("input", call.input.is_some()),
-                ("rpc", call.rpc.is_some()),
-                ("host", call.host.is_some()),
-                ("session", call.session.is_some()),
-                ("cwd", call.cwd.is_some()),
-                ("field", call.field.is_some()),
-                ("value", call.value.is_some()),
-            ];
-            for (arg, present) in given {
-                if present && !allowed.contains(&arg) {
-                    self.error(
-                        &format!("{ptr}/{arg}"),
-                        format!("`{name}` takes no `{arg}`"),
-                        Some(if allowed.is_empty() {
-                            "no arguments".to_owned()
-                        } else {
-                            allowed.join(", ")
-                        }),
-                    );
-                }
-            }
-            for (arg, value) in [
-                ("host", &call.host),
-                ("session", &call.session),
-                ("cwd", &call.cwd),
-                ("value", &call.value),
-            ] {
-                if let Some(v) = value {
-                    self.template_string(&format!("{ptr}/{arg}"), v, ctx);
-                }
-            }
-            if name == "new_session" && call.host.is_none() {
-                self.error(
-                    ptr,
-                    "new_session needs a `host`",
-                    Some("\"host\": \"{{ $.input.<select id> }}\" or a host name".into()),
-                );
-            }
-            if call.host.is_some()
-                && call.session.is_none()
-                && !matches!(name, "new_session" | "begin_new_session")
-            {
-                self.error(
-                    &format!("{ptr}/host"),
-                    format!("`host` without `session` has no effect on `{name}`"),
-                    Some("`session` with `host`, or neither (use the item)".into()),
-                );
-            }
-        } else if name == "new_session" {
-            self.error(
-                ptr,
-                "new_session needs a `host`",
-                Some(r#"{"name": "new_session", "host": "...", "cwd": "..."}"#.into()),
-            );
-        }
-        self.filter_and_view_args(ptr, name, a.call());
-        if name == "send_rpc" {
-            match a.rpc() {
-                Some(Value::Object(o)) if o.get("type").is_some_and(Value::is_string) => {
-                    self.rpc_strings(&format!("{ptr}/rpc"), &Value::Object(o.clone()), ctx);
-                }
-                _ => self.error(
-                    &format!("{ptr}/rpc"),
-                    "send_rpc needs an `rpc` object with a string `type`",
-                    Some(r#"{"type": "<pi command>", ...}"#.into()),
-                ),
-            }
-        }
-        true
     }
 
-    /// `set_filter` / `toggle_filter` need a known literal `field` (and a
-    /// `value` where it matters); `set_view` needs a view.
-    fn filter_and_view_args(&mut self, ptr: &str, name: &str, call: Option<&ActionCall>) {
-        let field = call.and_then(|c| c.field.as_deref());
-        let value = call.and_then(|c| c.value.as_deref());
-        match name {
-            "set_filter" | "toggle_filter" => {
-                let fields = crate::filter::FILTER_FIELDS;
-                let Some(field) = field else {
-                    self.error(
-                        ptr,
-                        format!("{name} needs a `field`"),
-                        Some(fields.join(", ")),
-                    );
-                    return;
-                };
-                if !fields.contains(&field) {
-                    self.error(
-                        &format!("{ptr}/field"),
-                        format!("unknown filter field `{field}`"),
-                        Some(fields.join(", ")),
-                    );
-                    return;
+    /// Resolves the bindings in a valid action's arguments and reports what
+    /// its types do not rule out.
+    fn valid_action(&mut self, ptr: &str, spec: &ActionSpec, ctx: Ctx<'_>) {
+        for (arg, value) in spec.args() {
+            let at = format!("{ptr}/{}", escape(&arg.name));
+            match (&arg.kind, &value) {
+                (ArgKind::Text | ArgKind::Choice { template: true, .. }, Value::String(s)) => {
+                    self.template_string(&at, s, ctx)
                 }
-                let needs_value = match name {
-                    "set_filter" => true,
-                    _ => matches!(field, "kinds" | "hosts"),
-                };
-                if needs_value && value.is_none() {
-                    self.error(
-                        ptr,
-                        format!("{name} `{field}` needs a `value`"),
-                        Some("\"value\": \"...\" ({{ path }} interpolation)".into()),
-                    );
-                }
-                if name == "toggle_filter" && matches!(field, "query" | "namespace") {
-                    self.error(
-                        &format!("{ptr}/field"),
-                        format!("`{field}` is text and cannot be toggled"),
-                        Some("running_only, kinds, hosts (or set_filter)".into()),
-                    );
-                }
-            }
-            // A menu's `tag` entry gives the color of the dot clicked.
-            "set_tag" => match value {
-                None if !self.in_tag_entry => self.error(
-                    ptr,
-                    "set_tag needs a `value` (a color) outside a menu's `tag` entry",
-                    Some(crate::tags::TagColor::names()),
-                ),
-                Some(v) if !v.contains("{{") && crate::tags::TagColor::parse(v).is_none() => self
-                    .error(
-                        &format!("{ptr}/value"),
-                        format!("unknown tag color `{v}`"),
-                        Some(crate::tags::TagColor::names()),
-                    ),
+                (ArgKind::Json, v) => self.rpc_strings(&at, v, ctx),
                 _ => {}
-            },
-            "set_view" => match value {
-                None => self.error(ptr, "set_view needs a `value`", Some(VIEWS.join(", "))),
-                Some(v) if !v.contains("{{") && !VIEWS.contains(&v) => self.error(
-                    &format!("{ptr}/value"),
-                    format!("unknown view `{v}`"),
-                    Some(VIEWS.join(", ")),
-                ),
-                Some(_) => {}
-            },
-            _ => {}
+            }
         }
+        // A menu's `tag` entry gives the color of the dot clicked.
+        if let ActionSpec::SetTag { value: None, .. } = spec
+            && !self.in_tag_entry
+        {
+            self.error(
+                ptr,
+                "set_tag needs a `value` (a color) outside a menu's `tag` entry",
+                Some(crate::tags::TagColor::names()),
+            );
+        }
+        for p in spec.problems() {
+            let at = match p.arg {
+                Some(arg) => format!("{ptr}/{arg}"),
+                None => ptr.to_owned(),
+            };
+            self.error(&at, p.message, Some(p.expected));
+        }
+    }
+
+    /// Says what is wrong with an action that does not parse: an unknown
+    /// name (a warning; returns false), or arguments that do not fit its
+    /// [`ActionSpec`] variant (errors).
+    fn invalid_action(&mut self, ptr: &str, raw: &Value) -> bool {
+        let names = action::names();
+        let (name, args, name_ptr) = match raw {
+            Value::String(s) => (s.as_str(), None, ptr.to_owned()),
+            Value::Object(o) => match o.get("name") {
+                Some(Value::String(s)) => (s.as_str(), Some(o), format!("{ptr}/name")),
+                _ => {
+                    self.error(
+                        ptr,
+                        "an action needs a string `name`",
+                        Some(names.join(", ")),
+                    );
+                    return true;
+                }
+            },
+            _ => {
+                self.error(
+                    ptr,
+                    "an action is a name or an object with `name` and arguments",
+                    Some(r#""<name>" or {"name": "<name>", ...}"#.into()),
+                );
+                return true;
+            }
+        };
+        let Some(info) = action::info(name) else {
+            let owned: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+            let hint = data::nearest(name, &owned)
+                .map(|n| format!("; did you mean `{n}`?"))
+                .unwrap_or_default();
+            self.warning(
+                &name_ptr,
+                format!("unknown action `{name}`; the node renders as unsupported{hint}"),
+                Some(names.join(", ")),
+            );
+            return false;
+        };
+        let before = self.issues.len();
+        let empty = Map::new();
+        let args = args.unwrap_or(&empty);
+        let known: Vec<String> = info.args.iter().map(|a| a.name.clone()).collect();
+        for (key, value) in args.iter().filter(|(k, _)| *k != "name") {
+            let at = format!("{ptr}/{}", escape(key));
+            let Some(arg) = info.arg(key) else {
+                let hint = data::nearest(key, &known)
+                    .map(|n| format!("; did you mean `{n}`?"))
+                    .unwrap_or_default();
+                self.error(
+                    &at,
+                    format!("`{name}` takes no `{key}`{hint}"),
+                    Some(info.arg_list()),
+                );
+                continue;
+            };
+            match (&arg.kind, value) {
+                (ArgKind::Json, _) => {}
+                (
+                    ArgKind::Choice {
+                        what,
+                        values,
+                        template,
+                    },
+                    Value::String(v),
+                ) => {
+                    if !(values.contains(v) || *template && v.contains("{{")) {
+                        self.error(&at, format!("unknown {what} `{v}`"), Some(arg.expected()));
+                    }
+                }
+                (_, Value::String(_)) => {}
+                _ => self.error(
+                    &at,
+                    format!("`{key}` of `{name}` must be a string"),
+                    Some(arg.expected()),
+                ),
+            }
+        }
+        for arg in info.args.iter().filter(|a| a.required) {
+            if !args.contains_key(&arg.name) {
+                self.error(
+                    ptr,
+                    format!("`{name}` needs a `{}`", arg.name),
+                    Some(format!("\"{}\": {}", arg.name, arg.expected())),
+                );
+            }
+        }
+        if self.issues.len() == before {
+            // Whatever else serde found.
+            let mut object = args.clone();
+            object.insert("name".into(), Value::String(name.to_owned()));
+            let why = serde_json::from_value::<ActionSpec>(Value::Object(object))
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            self.error(
+                ptr,
+                format!("invalid `{name}` action: {why}"),
+                Some(info.arg_list()),
+            );
+        }
+        true
     }
 
     fn rpc_strings(&mut self, ptr: &str, v: &Value, ctx: Ctx<'_>) {
@@ -784,7 +743,7 @@ impl Checker {
                     Some(a) if !self.action(&format!("{p}/dismiss"), a, ctx) => {
                         NodeKind::Unsupported {
                             type_name: ty.clone(),
-                            reason: format!("unknown action `{}`", a.name()),
+                            reason: format!("unknown action `{}`", a.name().unwrap_or_default()),
                         }
                     }
                     _ => NodeKind::Sheet(t),
@@ -890,7 +849,7 @@ impl Checker {
                     .into_iter()
                     .filter_map(|(k, a)| Some((k, a.as_ref()?)))
                     .filter(|(k, a)| !self.action(&format!("{p}/{k}"), a, ctx))
-                    .map(|(_, a)| a.name().to_owned())
+                    .map(|(_, a)| a.name().unwrap_or_default().to_owned())
                     .collect::<Vec<_>>();
                 match unknown.first() {
                     Some(name) => NodeKind::Unsupported {
@@ -916,7 +875,7 @@ impl Checker {
                     Some(a) if !self.action(&format!("{p}/change"), a, ctx) => {
                         NodeKind::Unsupported {
                             type_name: ty.clone(),
-                            reason: format!("unknown action `{}`", a.name()),
+                            reason: format!("unknown action `{}`", a.name().unwrap_or_default()),
                         }
                     }
                     _ => NodeKind::Select(t),
@@ -945,14 +904,14 @@ impl Checker {
                 {
                     NodeKind::Unsupported {
                         type_name: ty.clone(),
-                        reason: format!("unknown action `{}`", a.name()),
+                        reason: format!("unknown action `{}`", a.name().unwrap_or_default()),
                     }
                 } else if self.action(&format!("{p}/action"), &t.action, ctx) {
                     NodeKind::Pressable(t)
                 } else {
                     NodeKind::Unsupported {
                         type_name: ty.clone(),
-                        reason: format!("unknown action `{}`", t.action.name()),
+                        reason: format!("unknown action `{}`", t.action.name().unwrap_or_default()),
                     }
                 }
             }
@@ -974,7 +933,7 @@ impl Checker {
                 } else {
                     NodeKind::Unsupported {
                         type_name: ty.clone(),
-                        reason: format!("unknown action `{}`", t.action.name()),
+                        reason: format!("unknown action `{}`", t.action.name().unwrap_or_default()),
                     }
                 }
             }
@@ -1237,8 +1196,11 @@ fn input_refs(template: &str) -> Vec<String> {
         .collect()
 }
 
-fn check_action_inputs(c: &mut Checker, ptr: &str, a: &ActionSpec, inputs: &Inputs) {
-    if let Some(input) = a.input()
+/// The textareas and selects an action names: `send_prompt`'s `input`, and
+/// `$.input.<id>` in its interpolated arguments.
+fn check_action_inputs(c: &mut Checker, ptr: &str, a: &ActionProp, inputs: &Inputs) {
+    let Some(spec) = a.spec() else { return };
+    if let ActionSpec::SendPrompt { input: Some(input) } = spec
         && !inputs.textareas.iter().any(|t| t == input)
     {
         c.error(
@@ -1247,17 +1209,16 @@ fn check_action_inputs(c: &mut Checker, ptr: &str, a: &ActionSpec, inputs: &Inpu
             Some(format!("one of: {}", inputs.textareas.join(", "))),
         );
     }
-    let Some(call) = a.call() else { return };
-    for (arg, value) in [
-        ("host", &call.host),
-        ("session", &call.session),
-        ("cwd", &call.cwd),
-        ("value", &call.value),
-    ] {
-        for key in value.as_deref().map(input_refs).unwrap_or_default() {
+    for (arg, value) in spec.args() {
+        let (ArgKind::Text | ArgKind::Choice { template: true, .. }, Value::String(text)) =
+            (&arg.kind, &value)
+        else {
+            continue;
+        };
+        for key in input_refs(text) {
             if !inputs.all().contains(&key) {
                 c.error(
-                    &format!("{ptr}/{arg}"),
+                    &format!("{ptr}/{}", arg.name),
                     format!("no textarea or select with id `{key}`"),
                     Some(format!("one of: {}", inputs.all().join(", "))),
                 );
@@ -1629,6 +1590,104 @@ mod tests {
             c.definition.unwrap().layout.children[0].kind,
             NodeKind::Unsupported { .. }
         ));
+    }
+
+    /// Action issues point at the action or the argument, say what is
+    /// wrong and what would be valid, with a close name where there is one.
+    #[test]
+    fn action_issues_name_the_argument_and_suggest() {
+        let text = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "a", "type": "button", "label": "x", "action": "stop_sesion"},
+            {"id": "b", "type": "button", "label": "x", "action": {"name": "teleport", "to": "mars"}},
+            {"id": "c", "type": "button", "label": "x", "action": {"name": "abort", "cwd": "/"}},
+            {"id": "d", "type": "button", "label": "x", "action": {"name": "new_session", "hots": "local"}},
+            {"id": "e", "type": "button", "label": "x", "action": {"name": "set_filter", "field": "color", "value": "x"}},
+            {"id": "f", "type": "button", "label": "x", "action": {"name": "set_view", "value": "movie"}},
+            {"id": "g", "type": "button", "label": "x", "action": {"name": "set_view", "value": "{{ $.session.view }}"}},
+            {"id": "h", "type": "button", "label": "x", "action": {"name": "toggle_filter", "field": "kinds", "value": "robot"}},
+            {"id": "i", "type": "button", "label": "x", "action": {"name": "open_session", "session": 3}},
+            {"id": "j", "type": "button", "label": "x", "action": {"value": "x"}},
+            {"id": "k", "type": "button", "label": "x", "action": {"name": "send_rpc"}},
+            {"id": "l", "type": "button", "label": "x", "action": {"name": "rename_session", "value": "{{ $.nope }}"}}
+        ]}}"#;
+        let c = check(text);
+        assert!(!c.ok());
+        let issue = |ptr: &str| {
+            c.issues
+                .iter()
+                .find(|i| i.pointer == ptr)
+                .unwrap_or_else(|| panic!("no issue at {ptr}: {:#?}", c.issues))
+        };
+        let has = |ptr: &str, severity: Severity, message: &str, expected: &str| {
+            let i = issue(ptr);
+            assert_eq!(i.severity, severity, "{i:?}");
+            assert!(i.message.contains(message), "{i:?}");
+            assert!(
+                i.expected.as_deref().unwrap_or_default().contains(expected),
+                "{i:?}"
+            );
+        };
+        let w = Severity::Warning;
+        let e = Severity::Error;
+        let at = |i: usize, rest: &str| format!("/layout/children/{i}/action{rest}");
+        has(
+            &at(0, ""),
+            w,
+            "unknown action `stop_sesion`; the node renders as unsupported; did you mean `stop_session`?",
+            "send_prompt, abort, open_session",
+        );
+        has(&at(1, "/name"), w, "unknown action `teleport`", "set_view");
+        has(&at(2, "/cwd"), e, "`abort` takes no `cwd`", "no arguments");
+        has(
+            &at(3, "/hots"),
+            e,
+            "`new_session` takes no `hots`; did you mean `host`?",
+            "cwd, host",
+        );
+        has(
+            &at(3, ""),
+            e,
+            "`new_session` needs a `host`",
+            "babysit host",
+        );
+        has(
+            &at(4, "/field"),
+            e,
+            "unknown filter field `color`",
+            "query, hosts, kinds, running_only, namespace",
+        );
+        has(
+            &at(5, "/value"),
+            e,
+            "unknown view `movie`",
+            "transcript, log, screen",
+        );
+        has(
+            &at(7, "/value"),
+            e,
+            "unknown session kind `robot`",
+            "deck, pi_rpc, process",
+        );
+        has(&at(8, "/session"), e, "must be a string", "Session id");
+        has(&at(9, ""), e, "needs a string `name`", "send_prompt");
+        has(&at(10, ""), e, "`send_rpc` needs a `rpc`", "\"rpc\"");
+        // Bindings in arguments resolve against the data model.
+        has(
+            &at(11, "/value"),
+            e,
+            "unknown data root `nope`",
+            "$.session",
+        );
+        // A view from a binding is checked when it runs.
+        assert!(!c.issues.iter().any(|i| i.pointer.starts_with(&at(6, ""))));
+        // Unknown actions make placeholders; the others are rejected.
+        assert_eq!(
+            c.issues.iter().filter(|i| i.severity == w).count(),
+            2,
+            "{:#?}",
+            c.issues
+        );
+        assert!(c.issues.iter().all(|i| i.expected.is_some()));
     }
 
     #[test]

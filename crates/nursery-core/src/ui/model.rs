@@ -1,4 +1,5 @@
-//! Typed props of every primitive, actions and templates.
+//! Typed props of every primitive and templates (actions are in
+//! [`super::action`]).
 //!
 //! These types are the source of the JSON Schema printed by `nursery schema`
 //! (doc comments become descriptions), and validation deserializes node props
@@ -11,7 +12,8 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+
+use super::action::ActionProp;
 
 /// Spacing in logical pixels.
 pub type Px = f32;
@@ -242,12 +244,12 @@ pub enum PressStyle {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PressableProps {
-    pub action: ActionSpec,
+    pub action: ActionProp,
     /// Run on a double click, after `action` ran for its first click
     /// (e.g. open a session, then rename it). The double click runs
     /// nothing else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub double_action: Option<ActionSpec>,
+    pub double_action: Option<ActionProp>,
     /// Look (default `row`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<PressStyle>,
@@ -327,7 +329,7 @@ pub struct SelectProps {
     /// Action run when the user picks a value (the new value is
     /// `$.input.<id>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub change: Option<ActionSpec>,
+    pub change: Option<ActionProp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -443,7 +445,7 @@ pub struct TextareaProps {
     /// Action run on Enter (Shift+Enter inserts a newline). Its `input` defaults
     /// to this textarea.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub submit: Option<ActionSpec>,
+    pub submit: Option<ActionProp>,
     /// Grow with content up to this many rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rows: Option<u32>,
@@ -468,7 +470,7 @@ pub struct TextareaProps {
     /// Action run after every edit by the user (the text is
     /// `$.input.<id>`), e.g. `set_filter`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub change: Option<ActionSpec>,
+    pub change: Option<ActionProp>,
 }
 
 /// macOS button kinds.
@@ -496,7 +498,7 @@ pub struct ButtonProps {
     /// Help tag shown on hover (`{{ path }}` interpolation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tooltip: Option<String>,
-    pub action: ActionSpec,
+    pub action: ActionProp,
     /// Look (default `bordered`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<ButtonVariant>,
@@ -536,7 +538,7 @@ pub struct MenuEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action: Option<ActionSpec>,
+    pub action: Option<ActionProp>,
     /// Path to an array: one item per element, with the element as `item`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub for_each: Option<String>,
@@ -566,7 +568,7 @@ pub struct MenuButtonProps {
 pub struct SheetProps {
     /// Action run on Escape or a click outside the sheet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dismiss: Option<ActionSpec>,
+    pub dismiss: Option<ActionProp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<Px>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -594,118 +596,6 @@ pub struct ImagesProps {
     /// are scaled down to fit, never up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_height: Option<Px>,
-}
-
-/// Action names known to this build.
-pub const ACTIONS: &[&str] = &[
-    "send_prompt",
-    "abort",
-    "open_session",
-    "new_session",
-    "begin_new_session",
-    "cancel_new_session",
-    "stop_session",
-    "cancel_stop",
-    "begin_rename",
-    "cancel_rename",
-    "rename_session",
-    "send_rpc",
-    "set_filter",
-    "toggle_filter",
-    "reset_filter",
-    "toggle_host",
-    "set_tag",
-    "set_view",
-    "apply_update",
-];
-
-/// Views of the open session `set_view` accepts.
-pub const VIEWS: &[&str] = &["transcript", "log", "screen"];
-
-/// An action: a name, or an object with arguments.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum ActionSpec {
-    /// Just the action name.
-    Name(String),
-    Full(Box<ActionCall>),
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ActionCall {
-    /// One of: send_prompt, abort, open_session, new_session,
-    /// begin_new_session, cancel_new_session, stop_session, cancel_stop,
-    /// begin_rename, cancel_rename, rename_session, send_rpc, set_filter,
-    /// toggle_filter, reset_filter, toggle_host, set_tag, set_view,
-    /// apply_update.
-    pub name: String,
-    /// `send_prompt`: id of the textarea whose text is sent (and cleared).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<String>,
-    /// `send_rpc`: the command to send. Strings are interpolated; a string
-    /// that is exactly one `{{ path }}` takes the bound JSON value. The `id`
-    /// is assigned by nursery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rpc: Option<Value>,
-    /// `new_session` / `begin_new_session`: babysit host (`local`,
-    /// `ts://<name>`, ...);
-    /// `open_session` / `stop_session` / `set_tag`: host of `session`
-    /// (default `local`).
-    /// `{{ path }}` interpolation, e.g. `{{ $.input.new-host }}`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
-    /// `open_session` / `stop_session` / `set_tag`: session id (`{{ path
-    /// }}` interpolation). Without it the template `item`'s `host` and `id`
-    /// are used; `stop_session` and `set_tag` fall back to the open
-    /// session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
-    /// `new_session`: working directory on the host (`{{ path }}`
-    /// interpolation; empty means the host's default).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    /// `set_filter` / `toggle_filter`: the filter field (query, hosts,
-    /// kinds, running_only, namespace).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub field: Option<String>,
-    /// `set_filter`: the new value (`{{ path }}` interpolation; lists are
-    /// comma-separated, `hosts` takes `all` for every host);
-    /// `toggle_filter`: the kind or host to add or remove; `set_view`:
-    /// transcript, log or screen; `toggle_host`: the host whose section
-    /// opens or closes; `rename_session`: the new title (empty clears it);
-    /// `set_tag`: the color (red, orange, yellow, green, blue, purple,
-    /// gray; set by a menu's `tag` entry); the session's current color
-    /// clears it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-}
-
-impl ActionSpec {
-    pub fn name(&self) -> &str {
-        match self {
-            ActionSpec::Name(n) => n,
-            ActionSpec::Full(c) => &c.name,
-        }
-    }
-    pub fn input(&self) -> Option<&str> {
-        match self {
-            ActionSpec::Name(_) => None,
-            ActionSpec::Full(c) => c.input.as_deref(),
-        }
-    }
-    pub fn rpc(&self) -> Option<&Value> {
-        match self {
-            ActionSpec::Name(_) => None,
-            ActionSpec::Full(c) => c.rpc.as_ref(),
-        }
-    }
-    pub fn call(&self) -> Option<&ActionCall> {
-        match self {
-            ActionSpec::Name(_) => None,
-            ActionSpec::Full(c) => Some(c.as_ref()),
-        }
-    }
 }
 
 /// When a template applies to a transcript item.
