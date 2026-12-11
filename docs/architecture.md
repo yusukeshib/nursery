@@ -9,7 +9,7 @@
 ┌────────────────┴─────────────────┐
 │ engine (nursery-core, no GPUI)   │  all state and behavior
 └────────────────┬─────────────────┘
-                 │  protocol: state, subscribe, action
+                 │  EngineHandle (in-process): state, action, uses; subscribe
               window (GPUI)
 ```
 
@@ -29,8 +29,9 @@ check with `ui check` and `ui render`, which renders recorded data or, with
   - `engine`: owns the session list, the open session, its transcript,
     filters, notices and the actions, and builds the data model (`$`). It
     runs on its own thread with a single-threaded executor.
-  - `engine::protocol`: requests (`state`, `subscribe`, `action`, `uses`,
-    `screenshot`), responses and events. A subscription gets a snapshot,
+  - `engine::protocol`: the in-process API of `EngineHandle`: requests
+    (`state`, `action`, `uses`), each with one response, and the events of
+    `EngineHandle::subscribe`. A subscription gets a snapshot,
     then patches: `set` for a changed key, `splice` for the long lists
     (transcript items, sessions, log lines). Patches are coalesced (at most
     about 30 per second). They are built from what changed, not by
@@ -43,8 +44,11 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     others are left out of `$`.
   - `reducer`: turns pi RPC records into transcript items; pure and tested
     against recorded sessions.
-  - `ui`: the UI definition model, validation and bindings (see
-    [ui-definition.md](ui-definition.md)).
+  - `ui`: the UI definition model (`model`), validation (`check`, which
+    resolves every binding path against the data model), the data model's
+    schema and shape (`data`), the definition JSON Schema (`schema`),
+    template selection (`template`) and bindings (`path`); see
+    [ui-definition.md](ui-definition.md).
 - **`crates/nursery`**: the GPUI app. The window holds only view state
   (scroll, expanded blocks, focus, hover, draft text, the New Session sheet).
   It applies engine events to its copy of `$`, resolves the definition's

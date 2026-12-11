@@ -54,5 +54,6 @@ jobs:
           babysit --version
           cargo test -p nursery-core
 
-      - name: App check
-        run: cargo check -p nursery --all-targets
+      # The window tests run on GPUI's test platform: no display needed.
+      - name: App tests
+        run: cargo test -p nursery

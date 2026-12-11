@@ -1,12 +1,12 @@
-//! The engine's control protocol: requests, responses and events. The same
-//! JSON is used in-process (through [`super::EngineHandle`]) and, as JSON
-//! lines, on the control socket.
+//! The engine's in-process API, used through [`super::EngineHandle`]:
 //!
-//! - Request: `{"id": n, "method": "state"|"subscribe"|"action"|"uses"|
-//!   "screenshot", "params": {...}}`.
-//! - Response: `{"id": n, "result": ...}` or `{"id": n, "error": {"message"}}`.
-//! - Events after `subscribe`: a `snapshot` of the data model, then `patch`es
-//!   (see [`super::patch`]).
+//! - a [`Request`] (the data model, an [`Action`], or the fields in use)
+//!   gets one [`Response`];
+//! - a subscription ([`super::EngineHandle::subscribe`]) gets [`Event`]s: a
+//!   snapshot of the data model, then patches (see [`super::patch`]).
+//!
+//! Actions, events and patch ops have a JSON form (actions are tagged by
+//! `name`, events by `event`, ops by `op`).
 //!
 //! Actions are resolved: every binding of a UI definition (`$.input`,
 //! `item`) was evaluated by the client that owns it.
@@ -17,8 +17,7 @@ use serde_json::Value;
 use crate::ui::DataUses;
 
 /// A request to the engine.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "RawRequest", into = "RawRequest")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Request {
     pub id: u64,
     pub method: Method,
@@ -29,8 +28,6 @@ pub struct Request {
 pub enum Method {
     /// The data model (`$` without the client's `input` and view keys).
     State,
-    /// Events: a snapshot, then patches.
-    Subscribe,
     /// Run an action. The result is `{"rev": n}`: the revision whose patch
     /// (or snapshot) shows the action's effect.
     Action(Action),
@@ -38,52 +35,6 @@ pub enum Method {
     /// (see [`DataUses`]); the others are left out from then on. Until a
     /// client says, every field is there. The result is `{"rev": n}`.
     Uses(DataUses),
-    /// An offscreen rendering (served by the window side, not the engine).
-    Screenshot(Value),
-}
-
-#[derive(Serialize, Deserialize)]
-struct RawRequest {
-    id: u64,
-    method: String,
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    params: Value,
-}
-
-impl TryFrom<RawRequest> for Request {
-    type Error = String;
-    fn try_from(r: RawRequest) -> Result<Self, String> {
-        let method = match r.method.as_str() {
-            "state" => Method::State,
-            "subscribe" => Method::Subscribe,
-            "action" => Method::Action(
-                serde_json::from_value(r.params).map_err(|e| format!("action: {e}"))?,
-            ),
-            "uses" => {
-                Method::Uses(serde_json::from_value(r.params).map_err(|e| format!("uses: {e}"))?)
-            }
-            "screenshot" => Method::Screenshot(r.params),
-            other => return Err(format!("unknown method `{other}`")),
-        };
-        Ok(Request { id: r.id, method })
-    }
-}
-
-impl From<Request> for RawRequest {
-    fn from(r: Request) -> Self {
-        let (method, params) = match r.method {
-            Method::State => ("state", Value::Null),
-            Method::Subscribe => ("subscribe", Value::Null),
-            Method::Action(a) => ("action", serde_json::to_value(a).expect("serializable")),
-            Method::Uses(u) => ("uses", serde_json::to_value(u).expect("serializable")),
-            Method::Screenshot(p) => ("screenshot", p),
-        };
-        RawRequest {
-            id: r.id,
-            method: method.to_owned(),
-            params,
-        }
-    }
 }
 
 /// A resolved action.
@@ -190,54 +141,10 @@ impl Action {
 }
 
 /// The engine's answer to a request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "RawResponse", into = "RawResponse")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Response {
     pub id: u64,
     pub result: Result<Value, String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct RawResponse {
-    id: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    result: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    error: Option<ErrorBody>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ErrorBody {
-    message: String,
-}
-
-impl TryFrom<RawResponse> for Response {
-    type Error = String;
-    fn try_from(r: RawResponse) -> Result<Self, String> {
-        let result = match (r.result, r.error) {
-            (_, Some(e)) => Err(e.message),
-            (Some(v), None) => Ok(v),
-            (None, None) => return Err("response without `result` or `error`".into()),
-        };
-        Ok(Response { id: r.id, result })
-    }
-}
-
-impl From<Response> for RawResponse {
-    fn from(r: Response) -> Self {
-        match r.result {
-            Ok(v) => RawResponse {
-                id: r.id,
-                result: Some(v),
-                error: None,
-            },
-            Err(message) => RawResponse {
-                id: r.id,
-                result: None,
-                error: Some(ErrorBody { message }),
-            },
-        }
-    }
 }
 
 /// An event of a subscription.
@@ -273,67 +180,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn request(v: Value) -> Result<Request, String> {
-        serde_json::from_value(v).map_err(|e| e.to_string())
-    }
-
     fn action(v: Value) -> Action {
-        match request(json!({"id": 1, "method": "action", "params": v}))
-            .unwrap()
-            .method
-        {
-            Method::Action(a) => a,
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn decodes_requests() {
-        assert_eq!(
-            request(json!({"id": 3, "method": "state"})).unwrap(),
-            Request {
-                id: 3,
-                method: Method::State
-            }
-        );
-        assert_eq!(
-            request(json!({"id": 4, "method": "subscribe", "params": {}}))
-                .unwrap()
-                .method,
-            Method::Subscribe
-        );
-        assert_eq!(
-            request(json!({"id": 5, "method": "screenshot", "params": {"width": 800}}))
-                .unwrap()
-                .method,
-            Method::Screenshot(json!({"width": 800}))
-        );
-        let uses = request(json!({"id": 8, "method": "uses", "params": {"result": false}}))
-            .unwrap()
-            .method;
-        assert_eq!(
-            uses,
-            Method::Uses(DataUses {
-                result: false,
-                ..DataUses::ALL
-            })
-        );
-        let back: Request = serde_json::from_value(
-            serde_json::to_value(Request {
-                id: 8,
-                method: uses.clone(),
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(back.method, uses);
-        assert!(
-            request(json!({"id": 6, "method": "teleport"}))
-                .unwrap_err()
-                .contains("unknown method")
-        );
-        assert!(request(json!({"method": "state"})).is_err(), "id required");
-        assert!(request(json!({"id": 7, "method": "action", "params": {"name": "fly"}})).is_err());
+        serde_json::from_value(v).unwrap()
     }
 
     #[test]
@@ -441,36 +289,17 @@ mod tests {
             json!({"name": "abort"}),
             json!({"name": "send_prompt", "text": "hi"}),
             json!({"name": "load_earlier"}),
+            json!({"name": "fly"}),
         ] {
             assert!(
-                request(json!({"id": 1, "method": "action", "params": bad})).is_err(),
+                serde_json::from_value::<Action>(bad.clone()).is_err(),
                 "{bad}"
             );
         }
     }
 
     #[test]
-    fn responses_and_events_round_trip() {
-        let ok = Response {
-            id: 1,
-            result: Ok(json!({"rev": 3})),
-        };
-        let err = Response {
-            id: 2,
-            result: Err("nope".into()),
-        };
-        assert_eq!(
-            serde_json::to_value(&ok).unwrap(),
-            json!({"id": 1, "result": {"rev": 3}})
-        );
-        assert_eq!(
-            serde_json::to_value(&err).unwrap(),
-            json!({"id": 2, "error": {"message": "nope"}})
-        );
-        for r in [ok, err] {
-            let back: Response = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
-            assert_eq!(back, r);
-        }
+    fn events_round_trip() {
         let patch = Event::Patch {
             rev: 2,
             ops: vec![
