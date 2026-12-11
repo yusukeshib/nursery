@@ -140,7 +140,8 @@ refused.
   dots: the color set now is checked, and a click runs the action with
   the color as its `value`. `set_tag` sets a session's one color, or
   clears it when it is the current one. `ui check` reports a `tag` entry
-  without an action, `set_tag` without a `value` outside such an entry,
+  without an action or with an action that takes no `value` (the schema
+  says which do), `set_tag` without a `value` outside such an entry,
   and unknown colors.
 - **Double clicks**: a `pressable` can have a `double_action`: its first
   click runs `action` as usual, the double click runs only
@@ -216,12 +217,15 @@ refused.
   placeholder; a close name is suggested), and as errors an argument the
   action does not take (with the ones it does), a missing required
   argument, a value that is not one of the allowed ones (e.g. a filter
-  field, a view, a session kind in a `kinds` value, or a tag color),
-  `host` without `session`, toggling a text filter field, `set_tag`
+  field, a view, a session kind in a `kinds` value, or a tag color;
+  `set_filter` takes a comma-separated list of kinds, `toggle_filter`
+  exactly one), `host` without `session`, toggling a text filter field, `set_tag`
   without a `value` outside a menu's `tag` entry, and an `input` or
   `$.input.<id>` naming no textarea or select. The window resolves the
   bindings in the arguments and sends the result to the engine (see
-  [architecture.md](architecture.md)). `send_prompt`, `abort`, `dequeue`,
+  [architecture.md](architecture.md)); an action that still does not
+  parse runs nothing, and `$.view.notice` says why (an unknown action, or
+  the arguments a known one rejects). `send_prompt`, `abort`, `dequeue`,
   `send_rpc`, `set_view` and `load_earlier` act on the session the window
   shows open (from the engine's session header): the window adds it, and
   the engine refuses the action when another session is open by then.

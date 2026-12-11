@@ -1077,8 +1077,8 @@ impl DeckView {
         cx: &mut Context<Self>,
     ) {
         let Some(spec) = prop.spec() else {
-            let name = prop.name().unwrap_or_default();
-            return self.set_local_notice(format!("unknown action `{name}`"), cx);
+            let reason = prop.invalid_reason().unwrap_or_default();
+            return self.set_local_notice(reason, cx);
         };
         let input = self.input_values(cx);
         let mut scope = Scope::new(&self.data).with_input(&input);

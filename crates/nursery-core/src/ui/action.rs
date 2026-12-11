@@ -355,8 +355,12 @@ impl ActionProp {
     }
 
     /// The action with its `value` argument set to `value` (e.g. the color
-    /// of the dot clicked in a menu's `tag` entry).
+    /// of the dot clicked in a menu's `tag` entry). An action without a
+    /// `value` argument (or an unknown one) is left as it is.
     pub fn with_value(&self, value: &str) -> ActionProp {
+        if !self.name().is_some_and(takes_value) {
+            return self.clone();
+        }
         let mut v = match serde_json::to_value(self) {
             Ok(Value::String(name)) => json!({ "name": name }),
             Ok(v) => v,
@@ -366,6 +370,29 @@ impl ActionProp {
             o.insert("value".into(), json!(value));
         }
         ActionProp::parse(v)
+    }
+
+    /// Why an invalid prop does not run, for a notice: an unknown action,
+    /// or arguments that do not fit a known one. `None` when it is valid.
+    pub fn invalid_reason(&self) -> Option<String> {
+        let ActionProp::Invalid(raw) = self else {
+            return None;
+        };
+        let Some(name) = self.name() else {
+            return Some("invalid action: it needs a string `name`".into());
+        };
+        if info(name).is_none() {
+            return Some(format!("unknown action `{name}`"));
+        }
+        let object = match raw {
+            Value::String(s) => json!({ "name": s }),
+            v => v.clone(),
+        };
+        let why = match serde_json::from_value::<ActionSpec>(object) {
+            Err(e) => e.to_string(),
+            Ok(_) => "invalid arguments".into(),
+        };
+        Some(format!("`{name}`: {why}"))
     }
 
     /// Reads a prop: a name or an object with `name`.
@@ -517,6 +544,12 @@ pub fn info(name: &str) -> Option<&'static ActionInfo> {
 /// Every action name.
 pub fn names() -> Vec<&'static str> {
     catalog().iter().map(|a| a.name.as_str()).collect()
+}
+
+/// Whether the action named `name` takes a `value` argument (what a menu's
+/// `tag` entry sets to the color clicked).
+pub fn takes_value(name: &str) -> bool {
+    info(name).is_some_and(|i| i.arg("value").is_some())
 }
 
 fn action_info(variant: &Value, defs: &Map<String, Value>) -> ActionInfo {
@@ -743,31 +776,43 @@ impl ActionSpec {
             ),
             _ => {}
         }
-        // Kinds written as they are must be session kinds.
-        let kinds = match self {
+        // Kinds written as they are must be session kinds: a list for
+        // set_filter, exactly one for toggle_filter.
+        let all: Vec<&str> = SessionKind::ALL.iter().map(|k| k.as_str()).collect();
+        let all = all.join(", ");
+        let unknown = |k: &str| (format!("unknown session kind `{k}`"), all.clone());
+        let kinds: Vec<(String, String)> = match self {
             ActionSpec::SetFilter {
                 field: FilterField::Kinds,
-                value,
-            } => Some(value),
+                value: Text(v),
+            } if !v.contains("{{") => v
+                .split(',')
+                .map(str::trim)
+                .filter(|k| !k.is_empty() && parse_kind(k).is_err())
+                .map(unknown)
+                .collect(),
             ActionSpec::ToggleFilter {
                 field: FilterField::Kinds,
-                value: Some(value),
-            } => Some(value),
-            _ => None,
-        };
-        if let Some(Text(v)) = kinds
-            && !v.contains("{{")
-        {
-            let all: Vec<&str> = SessionKind::ALL.iter().map(|k| k.as_str()).collect();
-            for k in v.split(',').map(str::trim).filter(|k| !k.is_empty()) {
-                if parse_kind(k).is_err() {
-                    problem(
-                        Some("value"),
-                        format!("unknown session kind `{k}`"),
-                        &all.join(", "),
-                    );
+                value: Some(Text(v)),
+            } if !v.contains("{{") => {
+                let v = v.trim();
+                if v.contains(',') {
+                    vec![(
+                        format!(
+                            "toggle_filter `kinds` adds or removes one kind, not the list `{v}`"
+                        ),
+                        format!("one of {all} (set_filter takes a list)"),
+                    )]
+                } else if !v.is_empty() && parse_kind(v).is_err() {
+                    vec![unknown(v)]
+                } else {
+                    Vec::new()
                 }
             }
+            _ => Vec::new(),
+        };
+        for (message, expected) in kinds {
+            problem(Some("value"), message, &expected);
         }
         out
     }
@@ -1180,6 +1225,32 @@ mod tests {
     }
 
     #[test]
+    fn invalid_props_say_why_they_do_not_run() {
+        let why = |v: Value| ActionProp::parse(v).invalid_reason();
+        assert_eq!(why(json!("stop_session")), None);
+        assert_eq!(
+            why(json!("teleport")),
+            Some("unknown action `teleport`".into())
+        );
+        assert_eq!(
+            why(json!({"name": "teleport", "value": "x"})),
+            Some("unknown action `teleport`".into())
+        );
+        // A known action with arguments it does not take is not "unknown".
+        let r = why(json!({"name": "stop_session", "value": "red"})).unwrap();
+        assert!(r.starts_with("`stop_session`: "), "{r}");
+        assert!(r.contains("`value`"), "{r}");
+        assert!(!r.contains("unknown action"), "{r}");
+        let r = why(json!("set_filter")).unwrap();
+        assert!(r.starts_with("`set_filter`: "), "{r}");
+        assert!(r.contains("`field`"), "{r}");
+        assert_eq!(
+            why(json!({"value": 1})),
+            Some("invalid action: it needs a string `name`".into())
+        );
+    }
+
+    #[test]
     fn problems_beyond_the_types() {
         let p = |v: Value| -> Vec<(Option<&str>, String)> {
             spec(v)
@@ -1207,6 +1278,40 @@ mod tests {
         assert_eq!(
             p(json!({"name": "set_filter", "field": "kinds", "value": "deck, robot"})),
             [(Some("value"), "unknown session kind `robot`".into())]
+        );
+        // set_filter takes a list of kinds; toggle_filter exactly one, as
+        // `Filter::toggle` reads it.
+        assert!(
+            p(json!({"name": "set_filter", "field": "kinds", "value": "deck,pi_rpc"})).is_empty()
+        );
+        for list in ["deck,pi_rpc", "deck,", " deck , robot "] {
+            let toggle = json!({"name": "toggle_filter", "field": "kinds", "value": list});
+            assert_eq!(
+                p(toggle.clone()),
+                [(
+                    Some("value"),
+                    format!(
+                        "toggle_filter `kinds` adds or removes one kind, not the list `{}`",
+                        list.trim()
+                    )
+                )]
+            );
+            let ActionSpec::ToggleFilter { field, value } = spec(toggle) else {
+                unreachable!()
+            };
+            let mut f = crate::filter::Filter::default();
+            assert!(
+                f.toggle(field, value.as_ref().map(|t| t.0.as_str()))
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            p(json!({"name": "toggle_filter", "field": "kinds", "value": " robot "})),
+            [(Some("value"), "unknown session kind `robot`".into())]
+        );
+        assert!(
+            p(json!({"name": "toggle_filter", "field": "kinds", "value": "{{ item.kinds }}"}))
+                .is_empty()
         );
         assert_eq!(
             p(json!({"name": "send_rpc", "rpc": {"x": 1}})),
@@ -1517,6 +1622,24 @@ mod tests {
             ActionProp::Valid(red).with_value("blue"),
             ActionProp::parse(json!({"name": "set_tag", "value": "blue"}))
         );
+        // An action without a `value` argument is left as it is (it runs,
+        // the color ignored); so is an unknown one.
+        for a in [
+            json!("stop_session"),
+            json!({"name": "open_session", "session": "s"}),
+            json!("teleport"),
+        ] {
+            let prop = ActionProp::parse(a);
+            assert_eq!(prop.with_value("red"), prop);
+        }
+        assert!(
+            ActionProp::parse(json!({"name": "set_view", "value": "log"}))
+                .with_value("red")
+                .spec()
+                .is_none()
+        );
+        assert!(takes_value("set_tag") && takes_value("toggle_filter"));
+        assert!(!takes_value("stop_session") && !takes_value("teleport"));
         // Colors are checked as `TagColor::parse` reads them.
         let p = |v: &str| spec(json!({"name": "set_tag", "value": v})).problems();
         assert!(p("Grey").is_empty());
