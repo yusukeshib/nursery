@@ -1086,6 +1086,71 @@ fn an_ended_event_stream_is_shown(cx: &mut TestAppContext) {
     });
 }
 
+/// A deck session nursery controls has its composer while it runs (also
+/// while not connected) and a note instead once it ended (here its row says
+/// it died): ⌘., Esc and ⌥↑ then write nothing.
+#[gpui_kit::test]
+fn an_ended_deck_session_has_no_composer(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = deck(cx, &fake, None);
+    let shown = |cx: &mut VisualTestContext, id: &str| {
+        view.read_with(cx, |v, _| {
+            let mut out = Vec::new();
+            super::shown_nodes(
+                &v.definition.layout,
+                nursery_core::ui::path::Scope::new(v.data()),
+                &mut out,
+            );
+            out.iter().any(|n| n.id == id)
+        })
+    };
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "local", "session": "s1"}),
+        None,
+    );
+    settle(cx, &view, "connecting", |v, _| {
+        v.data()["session"]["status"] == "connecting"
+    });
+    redraw(cx, &view);
+    assert!(shown(cx, "input") && shown(cx, "not-connected-text"));
+    assert!(!shown(cx, "session-ended"));
+    live_s1(cx, &view, &fake);
+    fake.output(&json!({"type": "agent_start"}));
+    settle(cx, &view, "the run", |v, _| {
+        v.data()["session"]["can_abort"] == true
+    });
+    redraw(cx, &view);
+    assert!(shown(cx, "input") && shown(cx, "abort"));
+    assert!(!shown(cx, "read-only-note"));
+
+    // s1 dies during the run.
+    {
+        let mut rows = fake.rows.lock().unwrap();
+        let row = rows.iter_mut().find(|r| r.id == "s1").unwrap();
+        let mut raw = row.raw.clone();
+        raw["status"] = json!("dead");
+        *row = SessionInfo::from_value(raw).unwrap();
+    }
+    fake.changed("local");
+    settle(cx, &view, "s1 exited", |v, _| {
+        v.data()["session"]["status"] == "exited"
+    });
+    redraw(cx, &view);
+    let d = data(cx, &view);
+    assert_eq!(d["session"]["writable"], false);
+    assert_eq!(d["session"]["can_abort"], false);
+    assert!(!shown(cx, "input") && !shown(cx, "abort"));
+    assert!(shown(cx, "session-ended") && !shown(cx, "read-only-pi"));
+    let writes = fake.log(|l| l.writes.len());
+    for key in ["cmd-.", "escape", "alt-up"] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+    }
+    assert_eq!(fake.log(|l| l.writes.len()), writes);
+}
+
 /// Opens `s1` and makes it live: its composer is enabled.
 fn live_s1(cx: &mut VisualTestContext, view: &Entity<DeckView>, fake: &Fake) {
     action(
@@ -1439,6 +1504,40 @@ fn definition_keys(cx: &mut TestAppContext) {
     cx.dispatch_action(super::NewSessionSheet);
     redraw(cx, &view);
     assert_eq!(data(cx, &view)["view"]["new_session"]["host"], "local");
+}
+
+/// File > New Session… shows ⌘N from launch: the app sets the menus
+/// before a window exists, and macOS takes an item's key from the keymap
+/// at that moment (the first binding of the item's action).
+#[gpui_kit::test]
+fn new_session_menu_item_has_its_key_at_launch(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        super::set_menus(&crate::definition::builtin(), cx);
+        let menus = cx.get_menus().expect("menus");
+        let action = menus
+            .iter()
+            .filter(|m| m.name == "File")
+            .flat_map(|m| &m.items)
+            .find_map(|i| match i {
+                gpui_kit::OwnedMenuItem::Action { name, action, .. } if name == "New Session…" => {
+                    Some(action.boxed_clone())
+                }
+                _ => None,
+            })
+            .expect("File > New Session…");
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let binding = keymap
+            .bindings_for_action(action.as_ref())
+            .next()
+            .expect("New Session… has no key binding when the menus are set");
+        let [k] = binding.keystrokes() else {
+            panic!("one keystroke");
+        };
+        let k = k.inner();
+        assert_eq!(k.key, "n");
+        assert!(k.modifiers.platform && !k.modifiers.shift && !k.modifiers.alt);
+    });
 }
 
 /// Every key the window binds itself (and GPUI Kit's text fields) is one a

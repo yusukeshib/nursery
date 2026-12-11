@@ -94,9 +94,10 @@ pub struct SessionData {
     can_abort: bool,
     /// deck, pi_rpc or process (empty when none is open).
     kind: &'static str,
-    /// nursery controls this kind of session (deck): prompts, abort,
-    /// dialogs, while `connected`. A deck session that no longer runs is
-    /// replayed from its output and never `connected`.
+    /// A deck session (the kind nursery controls) that has not ended:
+    /// prompts, abort, dialogs, while `connected`. False once it exited or
+    /// its row says it ended (killed, dead): such a session is replayed
+    /// from its output, never `connected`, and shows no composer.
     writable: bool,
     /// nursery only reads this session (kinds pi_rpc and process).
     read_only: bool,
@@ -204,7 +205,8 @@ impl Connection {
     }
 
     /// `$.session` (without the title, which comes from the list row).
-    fn data(&self, streaming: bool, view: View, stop_pending: bool) -> SessionData {
+    /// `ended`: the session's row says it ended.
+    fn data(&self, streaming: bool, view: View, stop_pending: bool, ended: bool) -> SessionData {
         let (status, status_text) = self.status();
         let (exit_state, exit_code) = match &self.state {
             ConnState::Exited(s) => (
@@ -217,12 +219,13 @@ impl Connection {
             _ => (None, None),
         };
         let live = self.is_live();
-        // The kind nursery controls. Commands can be sent only while it is
-        // `connected`: never to a deck session that no longer runs (it is
-        // replayed read-only), so the composer shows why it is disabled.
-        let writable = !self.kind.is_read_only();
-        let connected = live && self.control;
         let exited = status == Status::Exited;
+        // The kind nursery controls, while it runs. Commands can be sent
+        // only while it is `connected` (the composer shows why it is
+        // disabled while connecting or reconnecting); a deck session that
+        // no longer runs is replayed read-only and has no composer.
+        let writable = !self.kind.is_read_only() && !exited && !ended;
+        let connected = writable && live && self.control;
         SessionData {
             open: true,
             host_label: sessions::host_label(&self.host),
@@ -243,7 +246,7 @@ impl Connection {
             can_abort: connected && streaming,
             kind: self.kind.as_str(),
             writable,
-            read_only: !writable,
+            read_only: self.kind.is_read_only(),
             is_process: self.kind == SessionKind::Process,
             view,
             view_transcript: view == View::Transcript,
@@ -493,9 +496,16 @@ impl Engine {
             .pending_stop
             .as_ref()
             .is_some_and(|p| p.session == open.session);
-        let mut session = open
-            .conn
-            .data(open.transcript.streaming, open.body.view(), stop_pending);
+        let ended = self
+            .list
+            .row(&open.session)
+            .is_some_and(|r| r.ended_status().is_some());
+        let mut session = open.conn.data(
+            open.transcript.streaming,
+            open.body.view(),
+            stop_pending,
+            ended,
+        );
         // The title comes from the list row; the label falls back to the id.
         let title = self.list.title_of(&open.session);
         session.title = title.map(str::to_owned);

@@ -97,7 +97,8 @@ refused.
   definition binds ⌘N (`shortcuts`), ⌘F (the Filter), ⌘. (the Interrupt
   button, shown only while `$.session.can_abort`), and in the composer
   Esc (`abort` while `$.session.can_abort`) and ⌥↑ (`dequeue`); File > New
-  Session… runs the key bound to `begin_new_session` and shows it.
+  Session… runs the key bound to `begin_new_session` and shows it (the
+  definition's keys are bound before the menus are set, from launch on).
 - **Selectable text**: `text`, `markdown` and `raw_json` can be selected
   and copied (⌘C), except inside a `pressable`. A collapsible's header
   toggles on a click, not on a drag that selects its text.
@@ -247,8 +248,12 @@ refused.
   click of a double-click); the Stop stays pending.
 - **Data model**: `$.sessions` (the sidebar: a `host` item per host, then
   its filtered `session` rows, with their color `tag`), `$.session` (the
-  open session and its state, its `tag`; a deck session that no longer runs is replayed read-only:
-  `$.session.connected` is false, so its composer is disabled),
+  open session and its state, its `tag`; a deck session that no longer runs
+  (exited, or its row says it ended) is replayed read-only:
+  `$.session.writable` and `$.session.connected` are false, so the default
+  definition shows "This session has ended." instead of its composer; one
+  that runs keeps `writable` while it connects or reconnects, its composer
+  disabled),
   `$.current` (its transcript items, by `kind`; `$.current.stats` is
   pi's footer status line; item keys stay the same
   when earlier output is loaded, and `$.current.prepended` is how far the

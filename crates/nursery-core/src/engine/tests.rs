@@ -379,6 +379,7 @@ impl Deck {
         let on_open = [
             "send_prompt",
             "abort",
+            "dequeue",
             "send_rpc",
             "set_view",
             "load_earlier",
@@ -542,6 +543,35 @@ fn disabled(data: &Value, id: &str) -> bool {
     }
     .unwrap_or_else(|| panic!("{id} has no disabled condition"));
     path::condition(&cond, Scope::new(data))
+}
+
+/// A node of the built-in layout is shown with `data`: its `visible`
+/// condition and its ancestors' hold.
+fn shown(data: &Value, id: &str) -> bool {
+    fn walk(n: &Node, id: &str, scope: Scope<'_>) -> Option<bool> {
+        let visible = n.visible.as_ref().is_none_or(|c| path::condition(c, scope));
+        if n.id == id {
+            return Some(visible);
+        }
+        let found = n.children.iter().find_map(|c| walk(c, id, scope))?;
+        Some(visible && found)
+    }
+    walk(&builtin().layout, id, Scope::new(data)).unwrap_or_else(|| panic!("no node {id}"))
+}
+
+/// The composer of a deck session shows while it runs (disabled while not
+/// connected); one that ended has a note instead. Read-only kinds have
+/// their own note.
+fn assert_composer(d: &Value, composer: bool) {
+    assert_eq!(d["session"]["writable"], composer, "{:#}", d["session"]);
+    assert_eq!(shown(d, "input"), composer, "the composer");
+    assert_eq!(shown(d, "read-only-note"), !composer, "the note");
+    let ended = !composer && d["session"]["read_only"] == false;
+    assert_eq!(shown(d, "session-ended"), ended, "the ended note");
+    if !composer {
+        assert_eq!(d["session"]["can_abort"], false);
+        assert_eq!(d["session"]["connected"], false);
+    }
 }
 
 #[test]
@@ -1042,6 +1072,8 @@ fn prompts_are_sent_only_while_connected() {
     for id in ["input", "steer"] {
         assert!(disabled(&d, id), "{id} enabled while reconnecting");
     }
+    // It still runs: the composer stays (disabled).
+    assert_composer(&d, true);
     // Refused at once, with the reason in the transcript; never queued.
     let e = deck
         .act(json!({"name": "send_prompt", "text": "later"}))
@@ -1078,6 +1110,20 @@ fn prompts_are_sent_only_while_connected() {
     assert_eq!(d["session"]["status_text"], "session killed, exit code 143");
     assert_eq!(d["current"]["streaming"], false);
     assert!(disabled(&d, "input"));
+    // Ended: no composer, a note instead; nothing is sent.
+    assert_composer(&d, false);
+    assert_eq!(d["session"]["read_only"], false);
+    for a in [
+        json!({"name": "send_prompt", "text": "after"}),
+        json!({"name": "abort"}),
+        json!({"name": "dequeue"}),
+    ] {
+        let e = deck.act(a.clone()).unwrap_err();
+        assert!(e.starts_with("not connected (session killed"), "{a}: {e}");
+    }
+    assert_eq!(writes_of(&fake, "prompt").len(), 2);
+    assert!(writes_of(&fake, "abort").is_empty());
+    assert!(writes_of(&fake, "clear_queue").is_empty());
 
     // A driver error.
     deck.inject(vec![Update::State(ConnState::Error(
@@ -1147,8 +1193,9 @@ fn read_only_kinds_never_attach_or_write() {
             .iter()
             .any(|i| i["text"] == "working")
     );
-    // The composer is disabled and every writing action is refused.
-    assert!(disabled(&d, "input"));
+    // No composer (the read-only note instead) and every writing action is
+    // refused.
+    assert_composer(&d, false);
     for a in [
         json!({"name": "send_prompt", "text": "hello"}),
         json!({"name": "abort"}),
@@ -2253,17 +2300,20 @@ fn dead_sessions_are_replayed_not_followed() {
     assert_eq!(d["session"]["kind"], "deck");
     assert_eq!(d["session"]["exit_state"], "dead");
     assert_eq!(d["session"]["running"], false);
-    // nursery's kind (the composer shows), never connected.
-    assert_eq!(d["session"]["writable"], true);
-    assert_eq!(d["session"]["connected"], false);
-    assert_eq!(d["session"]["can_abort"], false);
+    // nursery's kind, but ended: no composer (a note instead), never
+    // connected, and not one of the read-only kinds.
+    assert_composer(&d, false);
+    assert_eq!(d["session"]["read_only"], false);
     assert!(has_text(&d, "what happened?") && has_text(&d, "it died"));
-    // The definition disables the composer through `$.session`.
-    assert!(disabled(&d, "input"));
-    let e = deck
-        .act(json!({"name": "send_prompt", "text": "hello"}))
-        .unwrap_err();
-    assert!(e.starts_with("read-only session"), "{e}");
+    assert_eq!(d["session"]["show_transcript"], true);
+    for a in [
+        json!({"name": "send_prompt", "text": "hello"}),
+        json!({"name": "abort"}),
+        json!({"name": "dequeue"}),
+    ] {
+        let e = deck.act(a.clone()).unwrap_err();
+        assert!(e.starts_with("read-only session"), "{a}: {e}");
+    }
     assert!(fake.log(|l| l.writes.is_empty()));
 }
 
@@ -2284,7 +2334,7 @@ fn exited_deck_sessions_replay_their_transcript() {
     assert!(has_text(&d, "hello") && has_text(&d, "hi there"), "{d:#}");
     assert_eq!(d["session"]["connected"], false);
     assert_eq!(d["session"]["show_transcript"], true);
-    assert!(disabled(&d, "input"));
+    assert_composer(&d, false);
     assert_eq!(fake.log(|l| l.attaches.len()), 0);
 }
 
@@ -2313,8 +2363,7 @@ fn a_session_whose_row_dies_stops_being_followed() {
     assert_eq!(deck.data()["session"]["connected"], true);
     fake.put_row(row_json("s1", "pi-rpc", PI, "running", "dead"));
     let d = deck.wait_data("s1 exited", |d| d["session"]["status"] == "exited");
-    assert_eq!(d["session"]["connected"], false);
-    assert!(disabled(&d, "input"));
+    assert_composer(&d, false);
     wait_for("the attachment to end", || fake.open() == 0);
 }
 
@@ -2419,6 +2468,8 @@ fn an_observing_engine_never_writes() {
     assert_eq!(d["session"]["kind"], "deck");
     assert_eq!(d["session"]["connected"], false);
     assert!(disabled(&d, "input"));
+    // It runs: the composer shows (disabled), as in the window.
+    assert_composer(&d, true);
     assert_eq!(fake.log(|l| l.follows.clone()), [true]);
     for a in [
         json!({"name": "send_prompt", "text": "hi"}),
