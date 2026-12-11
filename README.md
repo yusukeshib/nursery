@@ -33,6 +33,17 @@ filter, collapsed hosts and the session opened last, which reopens at the
 next start unless `--session` is given; `window.json` for the window's
 position and size; `ui.json` for a custom UI definition).
 
+To open nursery like any Mac app (double-click, Dock, Spotlight), build and
+install the bundle:
+
+```sh
+scripts/bundle.sh --install   # -> ~/Applications/nursery.app
+```
+
+Started this way the app gets launchd's minimal `PATH`. When `babysit` is not
+on it and `NURSERY_BABYSIT` is unset, nursery takes `PATH` from your login
+shell (`$SHELL -l -i`), as a terminal would have it.
+
 ## Development
 
 ```sh
