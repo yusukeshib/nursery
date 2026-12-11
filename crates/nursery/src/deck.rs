@@ -1293,10 +1293,25 @@ impl DeckView {
         });
         let mut list_nodes = Vec::new();
         collect_lists(&self.definition.layout, &mut list_nodes);
+        // While a read-only backlog is replayed, the transcript and log lists
+        // stay empty: filling them at every progress redraw showed the
+        // history scrolling by from the start. They are filled once the
+        // replay reaches the end.
+        let loading = self
+            .connection
+            .as_ref()
+            .is_some_and(|c| c.catch_up.is_some());
         for (id, items_path) in list_nodes {
             let Some(entry) = self.lists.get_mut(&id) else {
                 continue;
             };
+            if loading && !items_path.trim().starts_with("$.sessions") {
+                if !entry.items.is_empty() {
+                    entry.state.reset(0);
+                    entry.items = Rc::new(Vec::new());
+                }
+                continue;
+            }
             let new_items: Vec<Value> = path::eval(&items_path, Scope::new(&data))
                 .as_array()
                 .cloned()
