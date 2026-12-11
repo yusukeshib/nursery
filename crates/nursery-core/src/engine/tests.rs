@@ -33,6 +33,8 @@ const ALL_KINDS: &[u8] = include_bytes!("../../tests/fixtures/babysit-list-all-k
 #[derive(Default)]
 struct Log {
     attaches: Vec<SessionRef>,
+    /// The offset of each attach.
+    attach_since: Vec<u64>,
     /// `log` calls: session and offset.
     logs: Vec<(SessionRef, u64)>,
     /// Whether each `log` call follows the output.
@@ -49,8 +51,10 @@ struct Log {
 }
 
 /// A transport without processes and without `babysit events` (every
-/// host's list is polled). Attachments never produce output; their writes
-/// are recorded (or fail while `fail_writes` is set) and `open` counts
+/// host's list is polled). Attachments read a session's `outputs` from
+/// their offset (none by default) and then wait for more, which never
+/// comes; one past the end of the outputs ends at once, as babysit's does.
+/// Their writes are recorded (or fail while `fail_writes` is set) and `open` counts
 /// attachments and log streams not yet dropped. `babysit log` reads a
 /// session's `outputs` (empty by default) and then, when following, waits
 /// forever. `babysit status` says what the row's babysit `state` says (as
@@ -128,18 +132,6 @@ impl Fake {
     }
     fn open(&self) -> usize {
         self.open.load(Ordering::SeqCst)
-    }
-}
-
-struct Silent;
-
-impl AsyncRead for Silent {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _: &mut TaskContext<'_>,
-        _: &mut [u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Poll::Pending
     }
 }
 
@@ -259,11 +251,27 @@ impl Transport for Fake {
             guard: Box::new(()),
         })
     }
-    fn attach(&self, session: &SessionRef, _since: u64) -> Result<Attachment> {
-        self.log.lock().unwrap().attaches.push(session.clone());
+    fn attach(&self, session: &SessionRef, since: u64) -> Result<Attachment> {
+        {
+            let mut l = self.log.lock().unwrap();
+            l.attaches.push(session.clone());
+            l.attach_since.push(since);
+        }
         self.open.fetch_add(1, Ordering::SeqCst);
+        let output = self.outputs.lock().unwrap().get(session).cloned();
+        let output = output.unwrap_or_default();
+        let reader = match output.get(since as usize..) {
+            Some(rest) => Output {
+                bytes: rest.to_vec(),
+                follow: true,
+            },
+            None => Output {
+                bytes: Vec::new(),
+                follow: false,
+            },
+        };
         Ok(Attachment {
-            reader: Box::pin(Silent),
+            reader: Box::pin(reader),
             writer: Box::pin(Recorder {
                 session: session.clone(),
                 log: self.log.clone(),
@@ -3018,4 +3026,167 @@ fn the_host_set_follows_babysit_hosts() {
         sessions(d).iter().any(|r| r["host"] == "ts://h3")
             && !sessions(d).iter().any(|r| r["host"] == "ts://yusuke-t4-3")
     });
+}
+
+// -- Switching back to a session ----------------------------------------------
+
+/// The commands written to `session` from the `from`th write on.
+fn types_since(fake: &Fake, session: &SessionRef, from: usize) -> Vec<String> {
+    fake.log(|l| {
+        l.writes[from..]
+            .iter()
+            .filter(|(s, _)| s == session)
+            .map(|(_, v)| v["type"].as_str().unwrap().to_owned())
+            .collect()
+    })
+}
+
+fn output_len(fake: &Fake, session: &SessionRef) -> u64 {
+    fake.outputs
+        .lock()
+        .unwrap()
+        .get(session)
+        .map_or(0, |o| o.len() as u64)
+}
+
+/// Opens `local/s1` with output `before`, synced with one user message
+/// `from A` at its end (as its snapshot would be), then switches to
+/// `local/s2`.
+fn sync_s1_then_open_s2(deck: &Deck, before: Vec<u8>) -> u64 {
+    let a = SessionRef::new("local", "s1");
+    deck.fake.set_output(&a, before);
+    deck.open("local", "s1");
+    let offset = output_len(&deck.fake, &a);
+    deck.inject(vec![
+        Update::Reset {
+            messages: vec![json!({"role": "user", "content": "from A"})],
+        },
+        Update::Offset(offset),
+    ]);
+    deck.open("local", "s2");
+    offset
+}
+
+/// A deck session switched away from shows its transcript again at once
+/// when reopened, attaches from where it stopped, applies what came since
+/// and asks for no snapshot.
+#[test]
+fn switching_back_shows_the_kept_transcript_and_resumes_it() {
+    let fake = Fake::new();
+    let deck = Deck::new(&fake);
+    let a = SessionRef::new("local", "s1");
+    let offset = sync_s1_then_open_s2(&deck, user_rec("before"));
+    // The session goes on while another one is shown.
+    let mut out = user_rec("before");
+    out.extend(assistant_rec("while away"));
+    fake.set_output(&a, out);
+    let writes = fake.log(|l| l.writes.len());
+
+    deck.act(json!({"name": "open_session", "host": "local", "id": "s1"}))
+        .unwrap();
+    // At once: the transcript as it was, not an empty one connecting.
+    let d = deck.data();
+    assert!(has_text(&d, "from A"), "{:#}", d["current"]);
+    assert_ne!(d["session"]["status"], "connecting");
+    assert_eq!(d["session"]["show_transcript"], true);
+    let d = deck.wait_data("the output since", |d| {
+        has_text(d, "while away") && d["session"]["status"] == "live"
+    });
+    assert_eq!(d["session"]["connected"], true);
+    assert_eq!(fake.log(|l| *l.attach_since.last().unwrap()), offset);
+    // The state and the stats (the status line), and the stats again
+    // after the assistant message read since; no snapshot.
+    let types = types_since(&fake, &a, writes);
+    assert_eq!(types[..2], ["get_state", "get_session_stats"]);
+    assert!(!types.contains(&"get_messages".to_owned()), "{types:?}");
+    // Nothing doubled, and no second "connecting to" notice.
+    let texts: Vec<Value> = items(&d).iter().map(|i| i["text"].clone()).collect();
+    assert_eq!(texts.iter().filter(|t| *t == "from A").count(), 1);
+    let connecting = texts
+        .iter()
+        .filter(|t| t.as_str().is_some_and(|t| t.starts_with("connecting to")))
+        .count();
+    assert_eq!(connecting, 1, "{texts:?}");
+    assert_eq!(fake.open(), 1);
+
+    // B was synced too (by the time A opened again it was kept): back to B
+    // resumes as well, and A is kept again.
+    deck.open("local", "s2");
+    assert!(!has_text(&deck.data(), "from A"));
+    deck.act(json!({"name": "open_session", "host": "local", "id": "s1"}))
+        .unwrap();
+    assert!(has_text(&deck.data(), "while away"));
+}
+
+/// A session that started again since it was kept, or whose output is too
+/// far ahead of the kept transcript or shorter than its offset, loads a
+/// snapshot as a first open does.
+#[test]
+fn switching_back_loads_a_snapshot_when_the_kept_transcript_cannot_resume() {
+    let a = SessionRef::new("local", "s1");
+    let restarted = |fake: &Fake| {
+        fake.put_row(json!({"id": "s1", "host": "local", "namespace": "pi-rpc",
+            "state": "running", "started_at": "2021-01-01T00:00:00Z",
+            "cmd": ["pi", "--mode", "rpc"]}));
+        fake.set_output(&SessionRef::new("local", "s1"), user_rec("new run"));
+    };
+    let far_ahead = |fake: &Fake| {
+        let mut out = user_rec("before");
+        let line = assistant_rec(&"x".repeat(64 * 1024));
+        while (out.len() as u64) < crate::pi::sync::MAX_CATCH_UP + 1024 * 1024 {
+            out.extend_from_slice(&line);
+        }
+        fake.set_output(&SessionRef::new("local", "s1"), out);
+    };
+    let shorter = |fake: &Fake| fake.set_output(&SessionRef::new("local", "s1"), b"{}\n".to_vec());
+    type Change<'a> = &'a dyn Fn(&Fake);
+    let cases: [(&str, Change); 3] = [
+        ("restarted", &restarted),
+        ("too far ahead", &far_ahead),
+        ("shorter", &shorter),
+    ];
+    for (case, change) in cases {
+        let fake = Fake::new();
+        let deck = Deck::new(&fake);
+        sync_s1_then_open_s2(&deck, user_rec("before"));
+        change(&fake);
+        // The engine has the row as it is now.
+        let want = fake
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.id == "s1")
+            .and_then(|r| r.started_at.clone());
+        wait_for("the row", || {
+            deck.h.with(|e| {
+                e.list
+                    .row(&SessionRef::new("local", "s1"))
+                    .and_then(|r| r.started_at.clone())
+            }) == want
+        });
+        let writes = fake.log(|l| l.writes.len());
+        let attaches = fake.log(|l| l.attaches.len());
+        deck.act(json!({"name": "open_session", "host": "local", "id": "s1"}))
+            .unwrap();
+        deck.wait(case, |f| {
+            types_since(f, &a, writes).contains(&"get_messages".to_owned())
+        });
+        let end = output_len(&fake, &a);
+        deck.wait(case, |f| f.log(|l| *l.attach_since.last().unwrap()) == end);
+        let d = deck.data();
+        assert_eq!(d["session"]["status"], "connecting", "{case}");
+        assert_eq!(d["session"]["connected"], false, "{case}");
+        assert!(fake.log(|l| l.attaches.len()) > attaches, "{case}");
+        // The snapshot replaces the transcript.
+        deck.inject(vec![Update::Reset {
+            messages: vec![json!({"role": "user", "content": "snapshot"})],
+        }]);
+        let d = deck.data();
+        assert!(
+            has_text(&d, "snapshot") && !has_text(&d, "from A"),
+            "{case}"
+        );
+        assert_eq!(d["session"]["status"], "live", "{case}");
+    }
 }

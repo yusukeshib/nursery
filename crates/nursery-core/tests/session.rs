@@ -509,8 +509,19 @@ fn open_sync_and_resume_by_offset() {
                     _ => None,
                 })
                 .unwrap();
-            let status = cli.status(&session).await.unwrap();
-            assert_eq!(last_offset, status.output_bytes);
+            // It is after the last complete line: what follows it is at
+            // most the part of a line read so far (the output can grow
+            // in pieces of a line).
+            let mut rest = Vec::new();
+            let mut log = cli.log(&session, last_offset, false).unwrap();
+            futures::AsyncReadExt::read_to_end(&mut log.reader, &mut rest)
+                .await
+                .unwrap();
+            assert!(
+                !rest.contains(&b'\n'),
+                "complete lines after offset {last_offset}: {}",
+                String::from_utf8_lossy(&rest)
+            );
         })
     });
     futures::executor::block_on(cli.kill(&session)).expect("kill fake pi");

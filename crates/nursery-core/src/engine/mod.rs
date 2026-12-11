@@ -26,7 +26,8 @@
 //! One session driver at a time: opening a session drops the previous
 //! driver (its command channel and task), which ends `run_session` (or
 //! `run_tail`) and kills its attach (or log) process. The session itself
-//! keeps running.
+//! keeps running. A synced deck transcript switched away from is kept
+//! ([`cache`]), and resumes from its offset when the session is reopened.
 //!
 //! How a session opens depends on its kind and liveness, both taken from
 //! its list row (babysit's `status`; `babysit status` says `running` for a
@@ -51,6 +52,7 @@ pub mod patch;
 pub mod protocol;
 
 mod actions;
+mod cache;
 pub(crate) mod data;
 mod handle;
 mod list;
@@ -153,6 +155,8 @@ pub struct Engine {
     pollers: Vec<Task<()>>,
     /// The open session: one at a time.
     open: Option<OpenSession>,
+    /// Transcripts of deck sessions switched away from.
+    cache: cache::SessionCache,
     /// A session to open once its list row tells its kind, and the number
     /// of the one timer that opens it anyway.
     pending_open: Option<(SessionRef, u64)>,
@@ -199,6 +203,7 @@ impl Engine {
                 list,
                 pollers: Vec::new(),
                 open: None,
+                cache: cache::SessionCache::default(),
                 pending_open: None,
                 pending_open_seq: 0,
                 pending_restore: None,

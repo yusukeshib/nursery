@@ -158,14 +158,18 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
 - **Opening a deck session that runs**: `status` gives the output size O,
   `attach --since O` streams from there, then `get_state` and
   `get_messages` give the snapshot (sent again on every attach until it
-  arrives). After a disconnect it re-attaches from the exact byte offset it
+  arrives). A watchdog guards the sync: when none of the sync commands is
+  answered within 1.5 s (input to the attach can get lost), they are
+  written again on the same attach, and after a second miss the driver
+  attaches again through the reconnect path. After a disconnect it re-attaches from the exact byte offset it
   has read, so nothing is lost or duplicated; attaches that read nothing
   back off up to 10 s. Commands are written only while attached and live:
   one sent while connecting, reconnecting or after the end is refused with
   a transcript notice, never queued, and a prompt is answered only once it
   is written (the composer keeps the text otherwise). Command ids have a
   random per-client prefix, because every client of a session sees every
-  response.
+  response; a long line that starts as another client's response is
+  skipped from its first keys without parsing it.
 - **Extension dialogs** (`select`, `confirm`, `input`, `editor`): pi waits
   for an `extension_ui_response` with the request's id; `answer_dialog`
   sends the one the method takes (`value`, `confirmed` or `cancelled`)
@@ -187,6 +191,16 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   open session while it is connected and a dialog waits, and a running
   session left with one waiting until it times out or is opened again:
   the session list does not say whether other sessions wait.
+- **Switching back to a deck session**: the synced transcript of a deck
+  session switched away from is kept with its offset and command ids, for
+  the last 8 sessions (least recently used dropped). Reopened while its
+  row still runs and has the same start, it shows that transcript at once
+  (reconnecting), attaches from the offset without waiting for `status`,
+  and applies the lines since then; no `get_messages`. A `status` running
+  alongside checks the offset: when the output is shorter (restarted) or
+  more than 8 MB longer, the driver loads a snapshot at the end instead,
+  as on a first open. Its dialogs are in the kept transcript, so no
+  output before the offset is read.
 - **Opening a read-only session** (`pi_rpc`, and deck sessions that no
   longer run, which are replayed the same way): `babysit log --raw` from
   the last 256 KiB (`--follow` while it runs), so even multi-megabyte
