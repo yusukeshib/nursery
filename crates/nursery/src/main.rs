@@ -202,6 +202,7 @@ fn ui_check(file: &Path, as_json: bool) -> Result<ExitCode> {
 }
 
 fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
+    adopt_login_shell_path();
     let store = DefinitionStore::load(
         ui_path.unwrap_or_else(definition::default_definition_path),
         true,
@@ -314,6 +315,77 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
             })
             .detach_and_log_err(cx);
         });
+}
+
+/// Started from Finder or the Dock (nursery.app), the app gets launchd's
+/// minimal `PATH`, so `babysit` (Homebrew) and the `pi` it starts are not
+/// found. When `babysit` is not on `PATH` and `NURSERY_BABYSIT` is unset, take
+/// `PATH` from the user's login shell, as a terminal would have it.
+fn adopt_login_shell_path() {
+    if std::env::var_os(CliTransport::ENV_OVERRIDE).is_some() || on_path("babysit") {
+        return;
+    }
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned());
+    match login_shell_path(&shell) {
+        // SAFETY: called at startup, before the engine thread or any other
+        // thread that reads the environment is started.
+        Some(path) => unsafe { std::env::set_var("PATH", path) },
+        None => eprintln!("nursery: babysit is not on PATH and {shell} did not report one"),
+    }
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+/// `PATH` as `shell` sets it for an interactive login (rc files included),
+/// read between markers so output printed by rc files is ignored. Gives up
+/// after five seconds.
+fn login_shell_path(shell: &str) -> Option<String> {
+    use std::io::Read as _;
+    const START: &str = "__NURSERY_PATH_START__";
+    const END: &str = "__NURSERY_PATH_END__";
+    let mut child = std::process::Command::new(shell)
+        .args([
+            "-l",
+            "-i",
+            "-c",
+            &format!("printf '{START}%s{END}' \"$PATH\""),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    // Read on another thread so rc output larger than the pipe buffer cannot
+    // stall the shell; the marker is all that is needed, so stop reading at it
+    // (a background job started by an rc file may hold the pipe open).
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+            }
+            if out.windows(END.len()).any(|w| w == END.as_bytes()) {
+                break;
+            }
+        }
+        let _ = tx.send(String::from_utf8_lossy(&out).into_owned());
+    });
+    let out = rx.recv_timeout(Duration::from_secs(5));
+    // The shell has printed PATH (or failed, or timed out); it is not needed
+    // any more either way.
+    let _ = child.kill();
+    let _ = child.wait();
+    let out = out.ok()?;
+    let start = out.find(START)? + START.len();
+    let end = out[start..].find(END)? + start;
+    Some(out[start..end].to_owned()).filter(|p| !p.is_empty())
 }
 
 /// Polls a task the executor already ran to completion.
