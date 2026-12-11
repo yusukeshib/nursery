@@ -150,8 +150,11 @@ fn new_session_key(definition: &Definition) -> Option<String> {
 }
 
 /// The app's menus. File > New Session… runs the definition's key for
-/// `begin_new_session` (and shows it) when it binds one.
+/// `begin_new_session` (and shows it) when it binds one. Binds the
+/// definition's keys first: macOS reads an item's key from the keymap when
+/// the menus are set.
 pub fn set_menus(definition: &Definition, cx: &mut App) {
+    bind_definition_keys(definition, cx);
     let new_session = match new_session_key(definition) {
         Some(key) => MenuItem::action("New Session…", DefinitionKey { key }),
         None => MenuItem::action("New Session…", NewSessionSheet),
@@ -537,7 +540,6 @@ impl DeckView {
         {
             engine.set_uses(definition.uses);
         }
-        bind_definition_keys(&definition, cx);
         set_menus(&definition, cx);
         self.definition = Rc::new(definition);
         self.ui_errors = errors;

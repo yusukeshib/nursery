@@ -261,8 +261,8 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
         gpui_kit::init(cx);
         deck::bind_keys(cx);
         cx.on_action(|_: &deck::Quit, cx| cx.quit());
-        // The menus (with the definition's New Session key) are set by the
-        // window from its definition.
+        // The menus, with the definition's New Session key (bound here, so
+        // macOS shows it); the window sets them again on a reload.
         deck::set_menus(&first_definition, cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let cli = CliTransport::new();

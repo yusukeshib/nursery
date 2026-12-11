@@ -1441,6 +1441,40 @@ fn definition_keys(cx: &mut TestAppContext) {
     assert_eq!(data(cx, &view)["view"]["new_session"]["host"], "local");
 }
 
+/// File > New Session… shows ⌘N from launch: the app sets the menus
+/// before a window exists, and macOS takes an item's key from the keymap
+/// at that moment (the first binding of the item's action).
+#[gpui_kit::test]
+fn new_session_menu_item_has_its_key_at_launch(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        super::set_menus(&crate::definition::builtin(), cx);
+        let menus = cx.get_menus().expect("menus");
+        let action = menus
+            .iter()
+            .filter(|m| m.name == "File")
+            .flat_map(|m| &m.items)
+            .find_map(|i| match i {
+                gpui_kit::OwnedMenuItem::Action { name, action, .. } if name == "New Session…" => {
+                    Some(action.boxed_clone())
+                }
+                _ => None,
+            })
+            .expect("File > New Session…");
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let binding = keymap
+            .bindings_for_action(action.as_ref())
+            .next()
+            .expect("New Session… has no key binding when the menus are set");
+        let [k] = binding.keystrokes() else {
+            panic!("one keystroke");
+        };
+        let k = k.inner();
+        assert_eq!(k.key, "n");
+        assert!(k.modifiers.platform && !k.modifiers.shift && !k.modifiers.alt);
+    });
+}
+
 /// Every key the window binds itself (and GPUI Kit's text fields) is one a
 /// definition cannot bind (`nursery_core::ui::shortcut::RESERVED`), but for
 /// GPUI Kit's code editor keys, which the window's textareas do not handle

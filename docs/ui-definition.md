@@ -97,7 +97,8 @@ refused.
   definition binds ⌘N (`shortcuts`), ⌘F (the Filter), ⌘. (the Interrupt
   button, shown only while `$.session.can_abort`), and in the composer
   Esc (`abort` while `$.session.can_abort`) and ⌥↑ (`dequeue`); File > New
-  Session… runs the key bound to `begin_new_session` and shows it.
+  Session… runs the key bound to `begin_new_session` and shows it (the
+  definition's keys are bound before the menus are set, from launch on).
 - **Selectable text**: `text`, `markdown` and `raw_json` can be selected
   and copied (⌘C), except inside a `pressable`. A collapsible's header
   toggles on a click, not on a drag that selects its text.
