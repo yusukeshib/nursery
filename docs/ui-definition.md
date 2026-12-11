@@ -1,0 +1,69 @@
+# UI definition
+
+The window is described by a JSON UI definition that nursery loads at
+runtime, so agents can change the layout without a rebuild. The full,
+current reference is the JSON Schema printed by `nursery schema` (every node,
+prop, action and the data model under `x-data-model`); this page explains how
+the pieces fit.
+
+## Files and commands
+
+- `~/.config/nursery/ui.json` (or `--ui FILE`). While it does not exist, the
+  built-in default (`crates/nursery-core/src/ui/default.json`) is used.
+- The file is watched. A valid edit applies at once (text, focus and scroll
+  are kept by node `id`); an invalid one keeps the last good definition. The
+  load status is written to `~/.config/nursery/ui.status.json`.
+
+```sh
+nursery schema                      # JSON Schema with the data model
+nursery ui default > ui.json        # the built-in definition
+nursery ui check ui.json --json     # {ok, errors[], warnings[]} with JSON pointers; exit 1 on errors
+nursery ui render ui.json --fixture records.jsonl [--sessions list.json] --out shot.png
+```
+
+`ui render` replays recorded session output through the reducer and renders
+offscreen, without a window. Recorded sessions and session lists for it are
+in `crates/nursery-core/tests/fixtures/`.
+
+## Format
+
+```json
+{
+  "version": 1,
+  "layout": { "id": "root", "type": "column", "children": [ ... ] },
+  "templates": [
+    { "name": "user", "match": { "kind": "user" },
+      "layout": { "id": "u", "type": "column", "surface": "accent_band",
+                  "children": [ { "id": "t", "type": "text", "text": "{{ item.text }}" } ] } }
+  ]
+}
+```
+
+- **Nodes**: containers (`row`, `column`, `scroll`, `pressable`,
+  `collapsible`, `sheet`), content (`text`, `markdown`, `icon`, `raw_json`,
+  `virtual_list`) and controls (`textarea`, `select`, `button`,
+  `menu_button`). Every node needs a stable `id`; any node can have
+  `visible: "<condition>"`.
+- **Roles, not values**: appearance is chosen by role names (text `style`,
+  `surface`, `tint`, button and textarea variants, `symbol`); see
+  [design.md](design.md). There are no colors or font sizes in a definition.
+- **Bindings**: paths start at `$` (the data model) or `item` (inside a
+  template), then `.key` / `[index]`. Conditions are `path` or `!path`;
+  strings interpolate `{{ path }}`. There is no expression language.
+- **Templates** render `virtual_list` items: the first whose `match` fits
+  (`kind`, optional `type` and `when`) wins. Items without a template show as
+  a collapsed raw-JSON row, so new pi record types stay visible.
+- **Actions** (a name, or an object with `name` and arguments):
+  `send_prompt`, `abort`, `send_rpc`, `open_session`, `new_session`,
+  `stop_session`, `set_filter`, `toggle_filter`, `reset_filter`,
+  `toggle_host`, `set_view`, and the window-only `begin_new_session` /
+  `cancel_new_session` (the New Session sheet). The window resolves the
+  bindings in their arguments and sends the result to the engine (see
+  [architecture.md](architecture.md)).
+- **Data model**: `$.sessions` (filtered list rows), `$.session` (the open
+  session and its state), `$.current` (its transcript), `$.log` and
+  `$.screen` (process views), `$.filter`, `$.hosts`, `$.deck` (list errors,
+  busy, notices, pending Stop), `$.input.<id>` (controls) and `$.ui`
+  (definition status).
+- An unknown node or action is a warning: it renders as a placeholder and
+  the rest of the UI keeps working.

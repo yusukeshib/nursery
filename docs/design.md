@@ -1,0 +1,76 @@
+# Design
+
+nursery is a Mac app for watching and steering coding agents. It follows the
+macOS Human Interface Guidelines and looks like a standard Mac app (Mail,
+Finder, Xcode); it does not invent its own visual language.
+
+## Uses
+
+Three uses carry equal weight:
+
+1. Look over all agents on all hosts.
+2. Open one and read what it does.
+3. Give it instructions when needed.
+
+## Principles
+
+Decide details from these.
+
+- **Content first.** The agents' activity is the content; the window chrome
+  stays quiet.
+- **Places have roles.** The sidebar is where to look, the content pane is
+  what you look at, and the toolbar, menus and sheets are where you act.
+- **Progressive disclosure.** Frequent things are always visible. Details and
+  rare actions appear on demand: on hover, in a menu, in a sheet, or when a
+  block is expanded.
+- **Hierarchy by weight, size and position.** Color is used only when it
+  means something. Normal states stay gray.
+- **Familiar and consistent.** Use standard Mac patterns and controls, and do
+  the same thing the same way everywhere.
+
+## Appearance
+
+- Follows the system appearance (light and dark) and the user's accent color.
+- System semantic colors only; no custom badges or pills.
+- SF Pro at macOS sizes (body 13 pt, small 11 pt); transcripts and code in
+  SF Mono (12 pt).
+- Translucent sidebar unified with the titlebar; 28 pt rows; the selection
+  is a rounded accent highlight.
+- Standard keys: ⌘N new session, ⌘F filter, Esc closes a sheet, ⌘. aborts.
+
+## Layout
+
+- **Sidebar**: one collapsible section per host (This Mac, then tailnet
+  hosts). A row is one line: the kind icon and the session id. Finished
+  sessions are dimmed. A `+` appears when the pointer is over a host header
+  and opens the New Session sheet for that host. At the bottom, a Filter
+  field and a menu that opens upward (kinds, Running Only, hosts, Reset).
+- **Header**: the session title, one line of secondary text (host · kind ·
+  status) and Stop. Stopping a session nursery did not start needs a second
+  click.
+- **Transcript**: SF Mono. The user's messages are on an accent-tinted band.
+  Thinking is dim italic. A tool call is a one-line header (tool name,
+  summary, status) that expands to its arguments and result. A read-only
+  session shows a note where the composer would be.
+
+## Color
+
+| Meaning | Color |
+|---|---|
+| Selection, running, links, the user's messages | Accent |
+| Error, failed tool, session that ended with an error | Red |
+| Needs attention (pending dialog), warning, interrupted | Orange |
+| Tool that runs commands (bash, babysit_run) | Green |
+| Tool that reads or changes files (read, edit, write, grep) | Blue |
+| Tool that works with sessions or agents | Purple |
+| Edit diff | Removed lines red, added lines green |
+| Everything else | Label colors (primary, secondary, tertiary) |
+
+## UI definition vocabulary
+
+The window is described by a JSON UI definition (see the README). It names
+roles only: text styles (`title`, `body`, `secondary`, `code`, `diff`, ...),
+surfaces (`card`, `band`, `accent_band`, `attention`, ...), button variants,
+symbols and tints. Concrete fonts, colors and sizes live in
+`crates/nursery/src/style.rs`, so every definition stays consistent with this
+design.
