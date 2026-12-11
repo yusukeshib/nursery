@@ -93,6 +93,8 @@ pub struct DeckView {
     new_session_host: Option<String>,
     /// The session the rename sheet renames, while it is open.
     rename_target: Option<SessionRef>,
+    /// The pressable or `hover_group` container under the pointer.
+    hovered: Option<SharedString>,
     accent: Accent,
     focus_handle: FocusHandle,
     _events: Option<Task<()>>,
@@ -143,6 +145,7 @@ impl DeckView {
             title: String::new(),
             new_session_host: None,
             rename_target: None,
+            hovered: None,
             accent,
             focus_handle: cx.focus_handle(),
             _events: None,
@@ -399,6 +402,22 @@ impl DeckView {
                     offset_in_item: top.offset_in_item,
                 });
             }
+        }
+    }
+
+    /// Records that the pointer entered or left the container `id`, so its
+    /// `hover_only` buttons show or hide on the next render.
+    pub fn set_hovered(&mut self, id: SharedString, hovered: bool, cx: &mut Context<Self>) {
+        let next = if hovered {
+            Some(id)
+        } else if self.hovered.as_ref() == Some(&id) {
+            None
+        } else {
+            return;
+        };
+        if self.hovered != next {
+            self.hovered = next;
+            cx.notify();
         }
     }
 
@@ -908,6 +927,8 @@ impl DeckView {
             on_accent: false,
             dimmed: false,
             window_active: true,
+            hovered: self.hovered.clone(),
+            in_hover: false,
         }
     }
 }
