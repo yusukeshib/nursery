@@ -44,7 +44,7 @@ use futures::channel::{mpsc, oneshot};
 use futures::future::{Either, select};
 use serde_json::{Value, json};
 
-use crate::filter::{DeckState, Filter};
+use crate::filter::{DeckState, Filter, SavedSession};
 use crate::framing::Frame;
 use crate::protocol::{Line, StreamingBehavior, command};
 use crate::reducer::{NoticeLevel, Transcript, apply};
@@ -358,6 +358,10 @@ pub struct Engine {
     pending_stop: Option<SessionRef>,
     /// A session to open once the first list tells its kind.
     pending_open: Option<SessionRef>,
+    /// The session opened last (persisted).
+    last_session: Option<SessionRef>,
+    /// `restore_session` waiting for the last session's list row.
+    pending_restore: Option<SessionRef>,
     /// Lines a read-only transcript was built from (to rebuild it when
     /// earlier output is loaded).
     history: Vec<Line>,
@@ -445,6 +449,8 @@ impl Engine {
                 collapsed_hosts: state.collapsed_hosts,
                 pending_stop: None,
                 pending_open: None,
+                last_session: state.last_session.map(|s| SessionRef::new(s.host, s.id)),
+                pending_restore: None,
                 history: Vec::new(),
                 history_from: None,
                 loading_earlier: None,
@@ -588,6 +594,10 @@ impl Engine {
                 self.open_session(SessionRef::new(host, id));
                 Ok(())
             }
+            Action::RestoreSession => {
+                self.restore_session();
+                Ok(())
+            }
             Action::NewSession { host, cwd } => return self.new_session(host, cwd, reply),
             Action::StopSession { host, id } => {
                 return self.stop_session(SessionRef::new(host, id), reply);
@@ -685,6 +695,7 @@ impl Engine {
                 if self.list_loaded
                     && self.list_error.is_none()
                     && self.pending_open.is_none()
+                    && self.pending_restore.is_none()
                     && rows == self.sessions =>
             {
                 return;
@@ -700,7 +711,39 @@ impl Engine {
         if let Some(s) = self.pending_open.take() {
             self.open_session(s);
         }
+        if let Some(s) = self.pending_restore.take() {
+            if self.is_listed(&s) {
+                self.open_session(s);
+            } else {
+                self.pending_restore = Some(s);
+            }
+        }
         self.mark();
+    }
+
+    /// Reopens the session opened last once the list shows it. Hosts
+    /// report separately, so it waits up to [`PENDING_OPEN_TIMEOUT`] for its
+    /// row; a session no longer listed is not opened.
+    fn restore_session(&mut self) {
+        let Some(session) = self.last_session.clone() else {
+            return;
+        };
+        if self.connection.is_some() || self.pending_open.is_some() {
+            return;
+        }
+        if self.is_listed(&session) {
+            return self.open_session(session);
+        }
+        self.pending_restore = Some(session.clone());
+        self.spawn_task(|weak| async move {
+            Timer::after(PENDING_OPEN_TIMEOUT).await;
+            let Some(e) = weak.upgrade() else { return };
+            let mut e = e.borrow_mut();
+            if e.pending_restore.as_ref() == Some(&session) {
+                e.pending_restore = None;
+            }
+        })
+        .detach();
     }
 
     fn is_listed(&self, session: &SessionRef) -> bool {
@@ -764,6 +807,8 @@ impl Engine {
     /// Opens `session` with the kind of its list row (see [`Self::kind_of`]),
     /// once the first list has arrived.
     fn open_session(&mut self, session: SessionRef) {
+        // Any open replaces a pending restore.
+        self.pending_restore = None;
         // Its kind comes from its list row. Each host's list arrives on its
         // own, so a session not listed yet waits for its row, up to
         // PENDING_OPEN_TIMEOUT (then it opens as what the list says now).
@@ -802,6 +847,11 @@ impl Engine {
             return;
         }
         self.close_session();
+        self.pending_restore = None;
+        if self.last_session.as_ref() != Some(&session) {
+            self.last_session = Some(session.clone());
+            self.save_state();
+        }
         let Some(transport) = self.transport.clone() else {
             self.set_notice("error", "cannot open sessions here (no transport)");
             return self.mark();
@@ -1093,6 +1143,10 @@ impl Engine {
         let state = DeckState {
             filter: self.filter.clone(),
             collapsed_hosts: self.collapsed_hosts.clone(),
+            last_session: self.last_session.as_ref().map(|s| SavedSession {
+                host: s.host.clone(),
+                id: s.id.clone(),
+            }),
         };
         let result = path
             .parent()

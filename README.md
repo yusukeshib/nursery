@@ -29,7 +29,9 @@ cargo run --release -p nursery -- --host ts://yusuke-t4-3 --session 084946d1
 `--host` takes what babysit takes: `local` (default), an SSH destination, or
 `ts://<name>`. The `babysit` binary comes from `$PATH`, or from
 `NURSERY_BABYSIT`. Settings live in `~/.config/nursery` (`state.json` for the
-filter and collapsed hosts, `ui.json` for a custom UI definition).
+filter, collapsed hosts and the session opened last, which reopens at the
+next start unless `--session` is given; `window.json` for the window's
+position and size; `ui.json` for a custom UI definition).
 
 ## Development
 

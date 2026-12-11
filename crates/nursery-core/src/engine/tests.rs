@@ -1092,6 +1092,42 @@ fn saved_filter_is_loaded() {
 }
 
 #[test]
+fn last_session_is_saved_and_restored() {
+    let path = scratch_state("restore");
+    let fake = Fake::new();
+    let deck = Deck::with_state(&fake, Some(path.clone()));
+    deck.open("local", "s1");
+    let saved = crate::filter::DeckState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved.last_session,
+        Some(crate::filter::SavedSession {
+            host: "local".into(),
+            id: "s1".into()
+        })
+    );
+    drop(deck);
+
+    // The next start reopens it.
+    let deck = Deck::with_state(&fake, Some(path.clone()));
+    deck.act(json!({"name": "restore_session"})).unwrap();
+    let d = deck.data();
+    assert_eq!(d["session"]["open"], true);
+    assert_eq!(d["session"]["id"], "s1");
+    drop(deck);
+
+    // A session that is gone is not opened.
+    std::fs::write(
+        &path,
+        r#"{"last_session": {"host": "local", "id": "gone"}}"#,
+    )
+    .unwrap();
+    let deck = Deck::with_state(&fake, Some(path.clone()));
+    deck.act(json!({"name": "restore_session"})).unwrap();
+    assert_eq!(deck.data()["session"]["open"], false);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
 fn invalid_state_file_falls_back_to_defaults() {
     let path = scratch_state("invalid");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
