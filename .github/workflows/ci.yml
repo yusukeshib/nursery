@@ -7,6 +7,14 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Nothing in CI reads debug info: building the dependencies without it
+  # makes the cold test build about a third faster and the cache ~40%
+  # smaller.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # yeslogic-fontconfig-sys's build script otherwise reruns whenever
+  # /usr/lib/x86_64-linux-gnu changes (every apt-get install), which
+  # rebuilds the cached GPUI platform crates and GPUI Kit on every run.
+  RUST_FONTCONFIG_DLOPEN: "1"
 
 jobs:
   check:
@@ -29,10 +37,30 @@ jobs:
             libssl-dev libzstd-dev libasound2-dev \
             vulkan-validationlayers libvulkan1
 
+      # Staged before the cache step too: rust-cache runs cargo metadata.
       - name: Patched dependencies
         run: scripts/patch-deps.sh
 
+      # rust-cache saves only when its key is new, and the key otherwise
+      # covers just the lockfile, manifests and toolchain: a change to the
+      # build steps below would keep restoring a cache built by the old steps
+      # (as when the app's `cargo check` became `cargo test` and every run
+      # rebuilt all of GPUI). Keying on this file saves a fresh cache after
+      # such a change.
+      #
+      # The patched crate lives inside the workspace, so rust-cache would
+      # treat it as a workspace crate and drop its build; keep workspace
+      # crates and the staged sources (with their mtimes), or GPUI Kit, which
+      # depends on it, rebuilds on every run.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('.github/workflows/ci.yml') }}
+          cache-workspace-crates: true
+          cache-directories: patches/gpui-component-macros
+
+      # Restages if the restored sources are for another revision or patch.
+      - name: Patched dependencies (after cache restore)
+        run: scripts/patch-deps.sh
 
       - name: Format
         run: cargo fmt --all --check
@@ -44,16 +72,18 @@ jobs:
       # babysit.
       - name: Install babysit
         run: |
-          curl -fsSL https://raw.githubusercontent.com/yusukeshib/babysit/main/install.sh | sh
+          curl -fsSL --retry 3 --retry-all-errors https://raw.githubusercontent.com/yusukeshib/babysit/main/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Core tests
+      # One cargo invocation for both crates, so the dependencies are built
+      # once with unified features. The window tests run on GPUI's test
+      # platform: no display needed.
+      - name: Build tests
+        run: cargo test --workspace --no-run
+
+      - name: Tests
         env:
           NURSERY_REQUIRE_BABYSIT: "1"
         run: |
           babysit --version
-          cargo test -p nursery-core
-
-      # The window tests run on GPUI's test platform: no display needed.
-      - name: App tests
-        run: cargo test -p nursery
+          cargo test --workspace
