@@ -1,8 +1,10 @@
 //! What a collapsed tool block shows below its header, per tool, as pi's
 //! terminal interface (1.9.0) renders a tool that is not expanded:
 //!
-//! - `edit`: nothing here; its diff is always shown (pi has no collapsed
-//!   edit). An error shows like the fallback.
+//! - `edit`: nothing (pi has no collapsed edit: its diff is always shown).
+//!   The default definition opens an edit block until the user collapses
+//!   it, so the diff shows as in pi and collapsed is the header alone. An
+//!   error shows like the fallback.
 //! - `write`: the first 10 lines of the content written.
 //! - `bash`: the last 5 lines of the output, also while it runs.
 //! - `grep`: the first 15 lines of the result; `find` and `ls`: 20.

@@ -528,7 +528,8 @@
             "id": "tool-block",
             "type": "collapsible",
             "gap": 6,
-            "preview": 2,
+            "open": "item.has_diff",
+            "preview": 1,
             "children": [
               {
                 "id": "tool-head",
@@ -544,17 +545,6 @@
                   { "id": "tool-status", "type": "text", "text": "{{ item.status_text }}", "style": "code_tertiary", "visible": "item.succeeded" },
                   { "id": "tool-status-interrupted", "type": "text", "text": "{{ item.status_text }}", "style": "code", "tint": "orange", "visible": "item.interrupted" },
                   { "id": "tool-status-error", "type": "text", "text": "{{ item.status_text }}", "style": "code_error", "visible": "item.is_error" }
-                ]
-              },
-              {
-                "id": "tool-preview-diff",
-                "type": "column",
-                "surface": "code",
-                "padding_x": 10,
-                "padding_y": 8,
-                "visible": "item.has_diff",
-                "children": [
-                  { "id": "tool-preview-diff-text", "type": "text", "text": "{{ item.diff_text }}", "style": "diff" }
                 ]
               },
               {

@@ -165,6 +165,8 @@ pub struct ToolItemData<'a> {
     kind_shell: bool,
     kind_file: bool,
     kind_other: bool,
+    /// There is a diff (an edit). The default definition opens such a
+    /// block until the user collapses it.
     has_diff: bool,
     /// edit: the changes as `- old` / `+ new` lines.
     diff_text: String,
