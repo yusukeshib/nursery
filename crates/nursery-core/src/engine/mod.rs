@@ -7,7 +7,8 @@
 //! hosts, the open session (its driver, connection, transcript and the
 //! state of its kind), notices, the busy state and a Stop waiting for its
 //! confirmation, and builds the data model `$` from them (without the
-//! client's `input` and view keys). By concern:
+//! window's `$.input` and `$.view`), and the typed
+//! [`SessionHeader`] clients act on. By concern:
 //!
 //! - [`handle`]: [`EngineHandle`], the engine thread and its messages;
 //! - [`list`]: the session list and hosts (watchers, filter, collapsed
@@ -79,7 +80,7 @@ pub use actions::CONFIRM_DELAY;
 pub use data::render_data;
 pub use handle::EngineHandle;
 pub use open::{Connection, View};
-pub use protocol::{Action, Event, Method, Op, Request, Response};
+pub use protocol::{Action, Event, Method, Op, Request, Response, SessionHeader};
 
 /// How an engine runs.
 #[derive(Debug, Clone, Default)]
@@ -248,8 +249,13 @@ impl Engine {
     }
 
     fn action(&mut self, action: Action, reply: Reply) {
-        // Any other action cancels a Stop waiting for confirmation.
-        if !matches!(action, Action::StopSession { .. }) {
+        // Any other action cancels a Stop waiting for confirmation; loading
+        // earlier output is not one the user chose (a list scrolled to its
+        // start runs it).
+        if !matches!(
+            action,
+            Action::StopSession { .. } | Action::LoadEarlier { .. }
+        ) {
             self.cancel_pending_stop();
         }
         if self.observe_only

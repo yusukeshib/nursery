@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::open::{Body, OpenSession};
-use super::{Connection, Engine, Options, View};
+use super::{Connection, Engine, Options, SessionHeader, View};
 use crate::reducer::data::{ExtensionData, FooterData, ItemData, QueueData};
 use crate::reducer::{NoticeLevel, Transcript};
 use crate::screen::Screen;
@@ -409,8 +409,8 @@ fn to_value(data: impl Serialize) -> Value {
 }
 
 impl Engine {
-    /// The data model `$`, without the client's `input`, `ui` and
-    /// `deck.new_session`, built whole. Publishing builds only what changed
+    /// The data model `$`, without the window's `input` and `view`, built
+    /// whole. Publishing builds only what changed
     /// ([`Self::changes`]); this is the reference it must equal.
     pub(super) fn data(&self) -> Value {
         let mut shown = None;
@@ -450,6 +450,27 @@ impl Engine {
             "hosts" => to_value(self.list.host_options()),
             "deck" => self.deck_value(),
             other => unreachable!("`{other}` is not in DATA_KEYS"),
+        }
+    }
+
+    /// The [`SessionHeader`] of the state now: what `$` shows of it.
+    pub(super) fn header(&self) -> SessionHeader {
+        let notice = self.notice.as_ref().map(|n| (n.level, n.text.clone()));
+        let Some(open) = &self.open else {
+            return SessionHeader {
+                notice,
+                ..SessionHeader::default()
+            };
+        };
+        let replay = open.replay();
+        SessionHeader {
+            session: Some(open.session.clone()),
+            title: self.list.title_of(&open.session).map(str::to_owned),
+            prepended: replay.map_or(0, |r| r.prepended),
+            // The `earlier` row (see `row_ids`), not loading.
+            can_load_earlier: !self.replaying()
+                && replay.is_some_and(|r| r.from.is_some() && r.loading.is_none()),
+            notice,
         }
     }
 

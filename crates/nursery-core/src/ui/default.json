@@ -1,5 +1,8 @@
 {
   "version": 1,
+  "shortcuts": [
+    { "key": "cmd-n", "action": "begin_new_session" }
+  ],
   "layout": {
     "id": "root",
     "type": "row",
@@ -42,14 +45,32 @@
             "padding": 10
           },
           {
-            "id": "sidebar-status",
+            "id": "sidebar-view-status",
             "type": "column",
             "padding_x": 18,
             "padding_y": 4,
-            "visible": "$.deck.notice",
+            "visible": "$.view.notice",
             "children": [
-              { "id": "sidebar-status-info", "type": "text", "text": "{{ $.deck.notice.text }}", "style": "tertiary", "truncate": true, "visible": "!$.deck.notice.error" },
-              { "id": "sidebar-status-error", "type": "text", "text": "{{ $.deck.notice.text }}", "style": "error", "truncate": true, "visible": "$.deck.notice.error" }
+              { "id": "sidebar-view-status-info", "type": "text", "text": "{{ $.view.notice.text }}", "style": "tertiary", "truncate": true, "visible": "!$.view.notice.error" },
+              { "id": "sidebar-view-status-error", "type": "text", "text": "{{ $.view.notice.text }}", "style": "error", "truncate": true, "visible": "$.view.notice.error" }
+            ]
+          },
+          {
+            "id": "sidebar-engine-status",
+            "type": "column",
+            "visible": "!$.view.notice",
+            "children": [
+              {
+                "id": "sidebar-status",
+                "type": "column",
+                "padding_x": 18,
+                "padding_y": 4,
+                "visible": "$.deck.notice",
+                "children": [
+                  { "id": "sidebar-status-info", "type": "text", "text": "{{ $.deck.notice.text }}", "style": "tertiary", "truncate": true, "visible": "!$.deck.notice.error" },
+                  { "id": "sidebar-status-error", "type": "text", "text": "{{ $.deck.notice.text }}", "style": "error", "truncate": true, "visible": "$.deck.notice.error" }
+                ]
+              }
             ]
           },
           {
@@ -69,16 +90,16 @@
             "padding_y": 8,
             "gap": 6,
             "separator": ["top"],
-            "visible": "$.deck.update",
+            "visible": "$.view.update",
             "children": [
-              { "id": "sidebar-update-text", "type": "text", "text": "Update available ({{ $.deck.update.version }})", "style": "secondary", "truncate": true },
-              { "id": "sidebar-update-error", "type": "text", "text": "{{ $.deck.update.error }}", "style": "error", "visible": "$.deck.update.error" },
+              { "id": "sidebar-update-text", "type": "text", "text": "Update available ({{ $.view.update.version }})", "style": "secondary", "truncate": true },
+              { "id": "sidebar-update-error", "type": "text", "text": "{{ $.view.update.error }}", "style": "error", "visible": "$.view.update.error" },
               {
                 "id": "sidebar-update-actions",
                 "type": "row",
                 "children": [
-                  { "id": "sidebar-update-restart", "type": "button", "label": "Restart to Update", "variant": "bordered", "action": "apply_update", "visible": "!$.deck.update.installing" },
-                  { "id": "sidebar-update-installing", "type": "button", "label": "Updating…", "variant": "bordered", "action": "apply_update", "disabled": "$.deck.update.installing", "visible": "$.deck.update.installing" }
+                  { "id": "sidebar-update-restart", "type": "button", "label": "Restart to Update", "variant": "bordered", "action": "apply_update", "visible": "!$.view.update.installing" },
+                  { "id": "sidebar-update-installing", "type": "button", "label": "Updating…", "variant": "bordered", "action": "apply_update", "disabled": "$.view.update.installing", "visible": "$.view.update.installing" }
                 ]
               }
             ]
@@ -96,6 +117,7 @@
                 "type": "textarea",
                 "variant": "search",
                 "placeholder": "Filter",
+                "shortcut": "cmd-f",
                 "max_rows": 1,
                 "grow": true,
                 "value": "{{ $.filter.query }}",
@@ -176,7 +198,7 @@
                   { "id": "view-screen-off", "type": "button", "label": "Screen", "variant": "borderless", "action": { "name": "set_view", "value": "screen" }, "visible": "!$.session.view_screen" }
                 ]
               },
-              { "id": "header-ui-error", "type": "text", "text": "ui.json has errors", "style": "error", "visible": "$.ui.errors" }
+              { "id": "header-ui-error", "type": "text", "text": "ui.json has errors", "style": "error", "visible": "$.view.ui.errors" }
             ]
           },
           {
@@ -214,7 +236,8 @@
                 "items": "$.current.items",
                 "gap": 12,
                 "padding": 16,
-                "follow_tail": true
+                "follow_tail": true,
+                "on_reach_start": "load_earlier"
               }
             ]
           },
@@ -317,11 +340,15 @@
                     "max_rows": 8,
                     "grow": true,
                     "autofocus": true,
-                    "disabled": "!$.session.connected"
+                    "disabled": "!$.session.connected",
+                    "keys": [
+                      { "key": "escape", "action": "abort", "when": "$.session.can_abort" },
+                      { "key": "alt-up", "action": "dequeue" }
+                    ]
                   },
                   { "id": "send", "type": "button", "label": "Send", "variant": "default", "action": { "name": "send_prompt", "input": "input" }, "visible": "!$.current.streaming", "disabled": "!$.session.connected" },
                   { "id": "steer", "type": "button", "label": "Steer", "variant": "bordered", "action": { "name": "send_prompt", "input": "input" }, "visible": "$.current.streaming", "disabled": "!$.session.connected" },
-                  { "id": "abort", "type": "button", "label": "Interrupt", "variant": "bordered", "tooltip": "Interrupt the current run (Esc, ⌘.); queued messages return to the composer", "action": "abort", "visible": "$.session.can_abort" }
+                  { "id": "abort", "type": "button", "label": "Interrupt", "variant": "bordered", "tooltip": "Interrupt the current run (Esc, ⌘.); queued messages return to the composer", "action": "abort", "shortcut": "cmd-.", "visible": "$.session.can_abort" }
                 ]
               },
               { "id": "extension-widgets-below", "type": "text", "text": "{{ $.current.extension.widgets_below_text }}", "style": "code_tertiary", "visible": "$.current.extension.widgets_below_text" },
@@ -342,41 +369,43 @@
       {
         "id": "update-toast",
         "type": "toast",
-        "visible": "$.deck.update.toast",
+        "visible": "$.view.update.toast",
         "dismiss": "dismiss_update",
         "children": [
-          { "id": "update-toast-ready-icon", "type": "icon", "symbol": "check_circle", "style": "title", "visible": "$.deck.update.ready" },
-          { "id": "update-toast-installing-icon", "type": "icon", "symbol": "download_circle", "style": "title", "tint": "accent", "visible": "$.deck.update.installing" },
-          { "id": "update-toast-failed-icon", "type": "icon", "symbol": "warning", "style": "title", "tint": "orange", "visible": "$.deck.update.failed" },
-          { "id": "update-toast-ready-text", "type": "text", "text": "nursery {{ $.deck.update.version }} is ready", "style": "title", "truncate": true, "visible": "$.deck.update.ready" },
-          { "id": "update-toast-installing-text", "type": "text", "text": "Installing nursery {{ $.deck.update.version }}…", "style": "title", "truncate": true, "visible": "$.deck.update.installing" },
+          { "id": "update-toast-ready-icon", "type": "icon", "symbol": "check_circle", "style": "title", "visible": "$.view.update.ready" },
+          { "id": "update-toast-installing-icon", "type": "icon", "symbol": "download_circle", "style": "title", "tint": "accent", "visible": "$.view.update.installing" },
+          { "id": "update-toast-failed-icon", "type": "icon", "symbol": "warning", "style": "title", "tint": "orange", "visible": "$.view.update.failed" },
+          { "id": "update-toast-ready-text", "type": "text", "text": "nursery {{ $.view.update.version }} is ready", "style": "title", "truncate": true, "visible": "$.view.update.ready" },
+          { "id": "update-toast-installing-text", "type": "text", "text": "Installing nursery {{ $.view.update.version }}…", "style": "title", "truncate": true, "visible": "$.view.update.installing" },
           {
             "id": "update-toast-failed",
             "type": "column",
             "grow": true,
-            "visible": "$.deck.update.failed",
+            "visible": "$.view.update.failed",
             "children": [
-              { "id": "update-toast-failed-text", "type": "text", "text": "nursery {{ $.deck.update.version }} could not be installed", "style": "title", "truncate": true },
-              { "id": "update-toast-error", "type": "text", "text": "{{ $.deck.update.error }}", "style": "caption", "tint": "red", "truncate": true }
+              { "id": "update-toast-failed-text", "type": "text", "text": "nursery {{ $.view.update.version }} could not be installed", "style": "title", "truncate": true },
+              { "id": "update-toast-error", "type": "text", "text": "{{ $.view.update.error }}", "style": "caption", "tint": "red", "truncate": true }
             ]
           },
-          { "id": "update-toast-restart", "type": "button", "label": "Restart to Update", "variant": "default", "action": "apply_update", "visible": "!$.deck.update.installing" }
+          { "id": "update-toast-restart", "type": "button", "label": "Restart to Update", "variant": "default", "action": "apply_update", "visible": "!$.view.update.installing" }
         ]
       },
       {
         "id": "rename-sheet",
         "type": "sheet",
-        "visible": "$.deck.rename",
+        "visible": "$.view.rename",
         "dismiss": "cancel_rename",
+        "focus": "rename-title",
         "children": [
-          { "id": "rename-heading", "type": "text", "text": "Rename {{ $.deck.rename.label }}", "style": "title" },
-          { "id": "rename-help", "type": "text", "text": "The title is shown instead of the session id ({{ $.deck.rename.id }}). Leave it empty to show the id again.", "style": "secondary" },
+          { "id": "rename-heading", "type": "text", "text": "Rename {{ $.view.rename.label }}", "style": "title" },
+          { "id": "rename-help", "type": "text", "text": "The title is shown instead of the session id ({{ $.view.rename.id }}). Leave it empty to show the id again.", "style": "secondary" },
           {
             "id": "rename-title",
             "type": "textarea",
             "placeholder": "Title",
             "max_rows": 1,
-            "submit": { "name": "rename_session", "host": "{{ $.deck.rename.host }}", "session": "{{ $.deck.rename.id }}", "value": "{{ $.input.rename-title }}" }
+            "value": "{{ $.view.rename.title }}",
+            "submit": { "name": "rename_session", "host": "{{ $.view.rename.host }}", "session": "{{ $.view.rename.id }}", "value": "{{ $.input.rename-title }}" }
           },
           {
             "id": "rename-buttons",
@@ -385,7 +414,7 @@
             "justify": "end",
             "children": [
               { "id": "rename-cancel", "type": "button", "label": "Cancel", "variant": "bordered", "action": "cancel_rename" },
-              { "id": "rename-save", "type": "button", "label": "Rename", "variant": "default", "action": { "name": "rename_session", "host": "{{ $.deck.rename.host }}", "session": "{{ $.deck.rename.id }}", "value": "{{ $.input.rename-title }}" } }
+              { "id": "rename-save", "type": "button", "label": "Rename", "variant": "default", "action": { "name": "rename_session", "host": "{{ $.view.rename.host }}", "session": "{{ $.view.rename.id }}", "value": "{{ $.input.rename-title }}" } }
             ]
           }
         ]
@@ -413,17 +442,18 @@
       {
         "id": "new-session-sheet",
         "type": "sheet",
-        "visible": "$.deck.new_session",
+        "visible": "$.view.new_session",
         "dismiss": "cancel_new_session",
+        "focus": "new-cwd",
         "children": [
-          { "id": "new-title", "type": "text", "text": "New Session on {{ $.deck.new_session.label }}", "style": "title" },
+          { "id": "new-title", "type": "text", "text": "New Session on {{ $.view.new_session.label }}", "style": "title" },
           { "id": "new-help", "type": "text", "text": "Starts pi under babysit. Leave the folder empty to use the home folder.", "style": "secondary" },
           {
             "id": "new-cwd",
             "type": "textarea",
             "placeholder": "Working folder",
             "max_rows": 1,
-            "submit": { "name": "new_session", "host": "{{ $.deck.new_session.host }}", "cwd": "{{ $.input.new-cwd }}" }
+            "submit": { "name": "new_session", "host": "{{ $.view.new_session.host }}", "cwd": "{{ $.input.new-cwd }}" }
           },
           {
             "id": "new-buttons",
@@ -432,7 +462,7 @@
             "justify": "end",
             "children": [
               { "id": "new-cancel", "type": "button", "label": "Cancel", "variant": "bordered", "action": "cancel_new_session" },
-              { "id": "new-create", "type": "button", "label": "Create", "variant": "default", "action": { "name": "new_session", "host": "{{ $.deck.new_session.host }}", "cwd": "{{ $.input.new-cwd }}" } }
+              { "id": "new-create", "type": "button", "label": "Create", "variant": "default", "action": { "name": "new_session", "host": "{{ $.view.new_session.host }}", "cwd": "{{ $.input.new-cwd }}" } }
             ]
           }
         ]

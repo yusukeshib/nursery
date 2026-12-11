@@ -1,7 +1,13 @@
 //! The deck window: a client of the engine. It holds view state only (the
 //! definition, input and select states, list states, expanded blocks,
-//! resized containers, focus, the new-session sheet, the appearance), keeps a local copy of the
-//! engine's data model `$` from its events, and sends it resolved actions.
+//! resized containers, focus, the new-session and rename sheets, the
+//! appearance), keeps a local copy of the engine's data model `$` and its
+//! [`SessionHeader`] from its events, and sends it resolved actions.
+//!
+//! The boundary: the window writes only `$.view` (and `$.input`, which is
+//! never stored in `$`), keys the engine never builds; it reads the engine
+//! only through the definition's bindings and the typed header, never by
+//! fixed paths into `$`.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -17,13 +23,13 @@ use gpui_kit::component::input::{
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::*;
-use nursery_core::engine::{Action, EngineHandle, Event, Op, patch};
+use nursery_core::engine::{Action, EngineHandle, Event, Op, SessionHeader, patch};
 use nursery_core::transport::SessionRef;
 use nursery_core::ui::action::{self as ui_action, LocalAction, Resolved};
 use nursery_core::ui::path::{self, Scope};
 use nursery_core::ui::{
-    ActionProp, Definition, Issue, Node, NodeKind, Resizable, SelectProps, TextareaProps,
-    TextareaVariant,
+    ActionProp, ActionSpec, Definition, Issue, Node, NodeKind, Resizable, SelectProps,
+    TextareaProps, shortcut,
 };
 use serde_json::{Value, json};
 
@@ -55,18 +61,13 @@ enum UpdateState {
 actions!(
     nursery,
     [
-        /// Open the new-session sheet (⌘N) for the open session's host.
+        /// Quit the app (⌘Q).
+        Quit,
+        /// File > New Session… without a key in the definition: runs
+        /// `begin_new_session`.
         NewSessionSheet,
         /// Close the sheet (Esc).
         Dismiss,
-        /// Interrupt the run of the open session (⌘., and Esc in the
-        /// composer): its queued messages go back to the composer.
-        AbortRun,
-        /// Put the open session's queued messages back in the composer
-        /// (⌥↑, pi's `app.message.dequeue`).
-        DequeueMessages,
-        /// Focus the sidebar filter (⌘F).
-        FocusFilter,
         /// One text size step up (⌘+).
         MakeTextBigger,
         /// One text size step down (⌘-).
@@ -89,17 +90,140 @@ actions!(
     ]
 );
 
+/// A key the definition binds (a button's or textarea's `shortcut`, or a
+/// `shortcuts` entry), in its canonical form.
+#[derive(Clone, PartialEq, serde::Deserialize, Action)]
+#[action(namespace = nursery, no_json)]
+pub struct DefinitionKey {
+    key: String,
+}
+
+/// The keys bound to [`DefinitionKey`] so far (bindings stay for the
+/// app's life; a key a later definition dropped does nothing).
+#[derive(Default)]
+struct BoundKeys(std::collections::HashSet<String>);
+
+impl Global for BoundKeys {}
+
+/// Binds the keys `definition` binds that are not bound yet.
+fn bind_definition_keys(definition: &Definition, cx: &mut App) {
+    let keys: Vec<String> = definition_keys(definition)
+        .into_iter()
+        .filter(|k| !cx.default_global::<BoundKeys>().0.contains(k))
+        .collect();
+    let bindings: Vec<KeyBinding> = keys
+        .iter()
+        .filter_map(|k| {
+            let action = Box::new(DefinitionKey { key: k.clone() });
+            KeyBinding::load(k, action, None, false, None, cx)
+                .inspect_err(|e| eprintln!("nursery: cannot bind `{k}`: {e}"))
+                .ok()
+        })
+        .collect();
+    cx.bind_keys(bindings);
+    cx.default_global::<BoundKeys>().0.extend(keys);
+}
+
+/// The key of `begin_new_session` (without a host) in `definition`, if it
+/// binds one: File > New Session… runs that key, and shows it.
+fn new_session_key(definition: &Definition) -> Option<String> {
+    let new_session =
+        |a: &ActionProp| matches!(a.spec(), Some(ActionSpec::BeginNewSession { host: None }));
+    fn walk(n: &Node, f: &dyn Fn(&ActionProp) -> bool) -> Option<String> {
+        if let NodeKind::Button(p) = &n.kind
+            && f(&p.action)
+            && let Some(k) = &p.shortcut
+        {
+            return Some(k.clone());
+        }
+        n.children.iter().find_map(|c| walk(c, f))
+    }
+    walk(&definition.layout, &new_session)
+        .or_else(|| {
+            definition
+                .shortcuts
+                .iter()
+                .find(|s| s.when.is_none() && new_session(&s.action))
+                .map(|s| s.key.clone())
+        })
+        .and_then(|k| shortcut::parse(&k).ok())
+}
+
+/// The app's menus. File > New Session… runs the definition's key for
+/// `begin_new_session` (and shows it) when it binds one.
+pub fn set_menus(definition: &Definition, cx: &mut App) {
+    let new_session = match new_session_key(definition) {
+        Some(key) => MenuItem::action("New Session…", DefinitionKey { key }),
+        None => MenuItem::action("New Session…", NewSessionSheet),
+    };
+    cx.set_menus(vec![
+        Menu {
+            name: "nursery".into(),
+            items: vec![MenuItem::action("Quit nursery", Quit)],
+            disabled: false,
+        },
+        Menu {
+            name: "File".into(),
+            items: vec![new_session],
+            disabled: false,
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Make Text Bigger", MakeTextBigger),
+                MenuItem::action("Make Text Smaller", MakeTextSmaller),
+                MenuItem::action("Make Text Normal Size", MakeTextNormalSize),
+            ],
+            disabled: false,
+        },
+    ]);
+}
+
+/// The keys a definition binds, in canonical form (`ui check` rejects
+/// invalid ones).
+fn definition_keys(definition: &Definition) -> Vec<String> {
+    fn walk(n: &Node, out: &mut Vec<String>) {
+        let key = match &n.kind {
+            NodeKind::Button(p) => p.shortcut.as_deref(),
+            NodeKind::Textarea(p) => {
+                out.extend(
+                    p.keys
+                        .iter()
+                        .filter_map(|k| shortcut::parse_focused(&k.key).ok()),
+                );
+                p.shortcut.as_deref()
+            }
+            _ => None,
+        };
+        out.extend(key.and_then(|k| shortcut::parse(k).ok()));
+        for c in &n.children {
+            walk(c, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&definition.layout, &mut out);
+    out.extend(
+        definition
+            .shortcuts
+            .iter()
+            .filter_map(|s| shortcut::parse(&s.key).ok()),
+    );
+    out
+}
+
 /// GPUI Kit's key context of text fields.
 const INPUT_CONTEXT: &str = "Input";
 /// GPUI Kit's key context of a (Markdown) text view.
 const TEXT_VIEW_CONTEXT: &str = "TextView";
 
-/// Key bindings of the deck window. Call after `gpui_kit::init`: the
-/// readline keys here replace GPUI Kit's bindings of the same keys.
+/// Key bindings of the deck window itself (keys a definition cannot bind:
+/// see `nursery_core::ui::shortcut::RESERVED`). Call after
+/// `gpui_kit::init`: the readline keys here replace GPUI Kit's bindings of
+/// the same keys. The definition's keys are bound by each [`DeckView`].
 pub fn bind_keys(cx: &mut App) {
     let input = Some(INPUT_CONTEXT);
     cx.bind_keys([
-        KeyBinding::new("cmd-n", NewSessionSheet, None),
+        KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("escape", Dismiss, None),
         // While a context menu is open the deck holds focus (no text
         // field), so these reach it.
@@ -107,8 +231,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", MenuUp, Some("ContextMenuOpen")),
         KeyBinding::new("enter", MenuConfirm, Some("ContextMenuOpen")),
         KeyBinding::new("space", MenuConfirm, Some("ContextMenuOpen")),
-        KeyBinding::new("cmd-.", AbortRun, None),
-        KeyBinding::new("cmd-f", FocusFilter, None),
         KeyBinding::new("cmd-=", MakeTextBigger, None),
         KeyBinding::new("cmd-+", MakeTextBigger, None),
         KeyBinding::new("cmd-shift-=", MakeTextBigger, None),
@@ -122,7 +244,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-w", KillWordBackward, input),
         KeyBinding::new("ctrl-y", Yank, input),
         KeyBinding::new("ctrl-d", Delete, input),
-        KeyBinding::new("alt-up", DequeueMessages, input),
         KeyBinding::new("alt-b", MoveToPreviousWord, input),
         KeyBinding::new("alt-f", MoveToNextWord, input),
         // ⌥Return inserts a line break, as ⇧Return does.
@@ -153,8 +274,8 @@ enum Then {
     },
     /// Set controls to the values they bind to, once the data shows them.
     ReapplyWidgets,
-    /// Earlier output was loaded (or not).
-    LoadedEarlier,
+    /// A list's `on_reach_start` action was answered.
+    ReachedStart(String),
 }
 
 pub struct DeckView {
@@ -163,20 +284,18 @@ pub struct DeckView {
     /// `None` in `ui render`: data is set directly.
     engine: Option<EngineHandle>,
     window_handle: AnyWindowHandle,
-    /// The engine's data model plus the view's keys (`ui`,
-    /// `deck.new_session`, a local notice).
+    /// The engine's data model plus the window's `$.view` (which the
+    /// engine never builds).
     data: Rc<Value>,
+    /// The engine's header of the revision `data` shows.
+    header: SessionHeader,
     /// The engine revision `data` shows.
     rev: u64,
     /// Reapply widget values once this revision is shown.
     reapply_at: Option<u64>,
-    /// `$.deck.notice` as the engine sent it.
-    engine_notice: Value,
-    /// An action the view could not resolve: shown as the notice until the
-    /// next action or engine notice.
+    /// An action the view could not resolve: shown as `$.view.notice` until
+    /// the next action or engine notice.
     local_notice: Option<String>,
-    /// A `load_earlier` was sent and not answered yet.
-    loading_earlier: bool,
     /// The engine's event stream ended: shown as the notice from then on.
     engine_stopped: bool,
     /// Counts subscriptions to the engine's events (see `follow_events`).
@@ -192,9 +311,12 @@ pub struct DeckView {
     title: String,
     /// The host the new-session sheet starts a session on, while it is open.
     new_session_host: Option<String>,
-    /// The session the rename sheet renames, while it is open.
-    rename_target: Option<SessionRef>,
-    /// A verified update of the app bundle, offered in `$.deck.update`.
+    /// The session the rename sheet renames, and its title, while it is
+    /// open.
+    rename_target: Option<(SessionRef, Option<String>)>,
+    /// The sheets shown at the last check (see `focus_shown_sheets`).
+    shown_sheets: Vec<String>,
+    /// A verified update of the app bundle, offered in `$.view.update`.
     update: Option<UpdateOffer>,
     /// Told when the window becomes active, to check for updates after a
     /// long gap (release app bundles only).
@@ -245,6 +367,9 @@ struct ListEntry {
     /// The binding of its items (`$.current.items`).
     items_path: String,
     items: Rc<Vec<Value>>,
+    /// Its `on_reach_start` action went to the engine, which has not
+    /// answered yet.
+    reach_pending: bool,
 }
 
 impl DeckView {
@@ -276,11 +401,10 @@ impl DeckView {
             engine: engine.clone(),
             window_handle: window.window_handle(),
             data: Rc::new(json!({})),
+            header: SessionHeader::default(),
             rev: 0,
             reapply_at: None,
-            engine_notice: Value::Null,
             local_notice: None,
-            loading_earlier: false,
             engine_stopped: false,
             events_generation: 0,
             inputs: Rc::new(HashMap::new()),
@@ -292,6 +416,7 @@ impl DeckView {
             title: String::new(),
             new_session_host: None,
             rename_target: None,
+            shown_sheets: Vec::new(),
             update: None,
             update_checker: None,
             hovered: None,
@@ -306,6 +431,7 @@ impl DeckView {
             _events: None,
             _subscriptions: vec![appearance, activation],
         };
+        bind_definition_keys(&view.definition, cx);
         if let Some(engine) = engine {
             // Before subscribing: the snapshot has only the fields in use.
             engine.set_uses(view.definition.uses);
@@ -313,7 +439,9 @@ impl DeckView {
             // The snapshot comes at once. Data first: textareas take their
             // initial `value` from it.
             match futures::executor::block_on(rx.next()) {
-                Some(Event::Snapshot { rev, data }) => view.set_engine_data(rev, data),
+                Some(Event::Snapshot { rev, data, header }) => {
+                    view.set_engine_data(rev, data, header)
+                }
                 _ => view.engine_stopped = true,
             }
             view.follow_events(rx, window, cx);
@@ -390,7 +518,7 @@ impl DeckView {
 
     /// Shows a data model without an engine (`ui render`).
     pub fn show_data(&mut self, data: Value, cx: &mut Context<Self>) {
-        self.set_engine_data(0, data);
+        self.set_engine_data(0, data, SessionHeader::default());
         self.compose();
         self.sync_all_lists();
         cx.notify();
@@ -409,6 +537,8 @@ impl DeckView {
         {
             engine.set_uses(definition.uses);
         }
+        bind_definition_keys(&definition, cx);
+        set_menus(&definition, cx);
         self.definition = Rc::new(definition);
         self.ui_errors = errors;
         self.compose();
@@ -444,41 +574,38 @@ impl DeckView {
 
     // -- Engine data ----------------------------------------------------------
 
-    fn set_engine_data(&mut self, rev: u64, data: Value) {
+    fn set_engine_data(&mut self, rev: u64, data: Value, header: SessionHeader) {
         self.rev = rev;
-        self.engine_notice = data["deck"]["notice"].clone();
+        self.header = header;
         self.data = Rc::new(data);
     }
 
-    /// The open session (`$.session`).
+    /// The open session (from the engine's header).
     fn current_session(&self) -> Option<SessionRef> {
-        let s = &self.data["session"];
-        (s["open"] == true).then(|| {
-            SessionRef::new(
-                s["host"].as_str().unwrap_or_default(),
-                s["id"].as_str().unwrap_or_default(),
-            )
-        })
+        self.header.session.clone()
     }
 
     /// Applies engine events to the data and the list states.
     fn apply_events(&mut self, events: Vec<Event>, window: &mut Window, cx: &mut Context<Self>) {
         let session_before = self.current_session();
-        let prepended_before = self.data["current"]["prepended"].as_i64();
+        let prepended_before = self.header.prepended;
+        let notice_before = self.header.notice.clone();
         let mut full = false;
         let mut diverged = false;
         let mut ops: Vec<Op> = Vec::new();
         for e in events {
             match e {
-                Event::Snapshot { rev, data } => {
-                    self.set_engine_data(rev, data);
+                Event::Snapshot { rev, data, header } => {
+                    self.set_engine_data(rev, data, header);
                     full = true;
                     ops.clear();
                 }
                 Event::Patch {
                     rev,
                     ops: patch_ops,
+                    header,
                 } => {
+                    self.header = header;
                     let data = Rc::make_mut(&mut self.data);
                     for op in &patch_ops {
                         if let Err(e) = patch::apply(data, op) {
@@ -492,13 +619,9 @@ impl DeckView {
                 }
             }
         }
-        let deck_changed = full || ops.iter().any(|op| op_path(op).starts_with("/deck"));
-        if deck_changed {
-            let notice = self.data["deck"]["notice"].clone();
-            if notice != self.engine_notice {
-                self.local_notice = None;
-            }
-            self.engine_notice = notice;
+        // A new engine notice replaces the window's.
+        if self.header.notice != notice_before {
+            self.local_notice = None;
         }
         // Another session: its own collapsibles and focus.
         let session = self.current_session();
@@ -507,9 +630,10 @@ impl DeckView {
             self.focus_pending = true;
         }
         // Earlier output prepended: keep showing what was shown.
-        let added = match (prepended_before, self.data["current"]["prepended"].as_i64()) {
-            (Some(a), Some(b)) if session == session_before => b - a,
-            _ => 0,
+        let added = if session == session_before {
+            self.header.prepended - prepended_before
+        } else {
+            0
         };
         self.compose();
         self.sync_lists(&ops, full, added);
@@ -528,7 +652,7 @@ impl DeckView {
         self.update_checker = Some(checker);
     }
 
-    /// Offers a verified update of `bundle` (`$.deck.update`), with its
+    /// Offers a verified update of `bundle` (`$.view.update`), with its
     /// toast unless the user dismissed it for this build. Nothing is
     /// installed until the user runs `apply_update`.
     pub fn offer_update(
@@ -603,29 +727,24 @@ impl DeckView {
         cx.notify();
     }
 
-    /// Puts the view's keys into the data: `ui`, `deck.new_session`,
-    /// `deck.rename`, `deck.update` and the notice.
+    /// Puts the window's keys into the data: `$.view` (its sheets, notice,
+    /// update and definition status). Nothing else of `$` is written.
     fn compose(&mut self) {
         let ui_status = if self.ui_errors.is_empty() {
             "ok"
         } else {
             "error"
         };
-        let d = Rc::make_mut(&mut self.data);
-        d["ui"] = json!({ "status": ui_status, "errors": self.ui_errors });
-        d["deck"]["new_session"] = match &self.new_session_host {
+        let new_session = match &self.new_session_host {
             Some(h) => json!({"host": h, "label": nursery_core::sessions::host_label(h)}),
             None => Value::Null,
         };
-        d["deck"]["rename"] = match &self.rename_target {
-            Some(s) => {
-                let title = session_title(d, s);
-                json!({"host": s.host, "id": s.id,
-                    "label": title.clone().unwrap_or_else(|| s.id.clone()), "title": title})
-            }
+        let rename = match &self.rename_target {
+            Some((s, title)) => json!({"host": s.host, "id": s.id,
+                "label": title.clone().unwrap_or_else(|| s.id.clone()), "title": title}),
             None => Value::Null,
         };
-        d["deck"]["update"] = match &self.update {
+        let update = match &self.update {
             Some(u) => {
                 let (state, error) = match &u.state {
                     UpdateState::Ready => ("ready", None),
@@ -638,12 +757,19 @@ impl DeckView {
             }
             None => Value::Null,
         };
-        d["deck"]["notice"] = match &self.local_notice {
+        let notice = match &self.local_notice {
             _ if self.engine_stopped => json!({"level": "error", "error": true,
                 "text": "The engine stopped: nothing here updates any more. Restart nursery."}),
             Some(text) => json!({"level": "error", "error": true, "text": text}),
-            None => self.engine_notice.clone(),
+            None => Value::Null,
         };
+        Rc::make_mut(&mut self.data)["view"] = json!({
+            "notice": notice,
+            "new_session": new_session,
+            "rename": rename,
+            "update": update,
+            "ui": { "status": ui_status, "errors": self.ui_errors },
+        });
     }
 
     /// Fills every list from the data.
@@ -652,10 +778,12 @@ impl DeckView {
     }
 
     /// Updates the list states after `ops` (all of them from the data when
-    /// `full`). The transcript's items moved down by `added` (earlier output
-    /// was loaded; negative when only its `earlier` row went).
+    /// `full`). The items of the header's list ([`SessionHeader::ITEMS`])
+    /// moved down by `added` (earlier output was loaded; negative when only
+    /// its `earlier` row went).
     fn sync_lists(&mut self, ops: &[Op], full: bool, added: i64) {
         let data = self.data.clone();
+        let prepended_list = list_pointer(SessionHeader::ITEMS);
         for entry in self.lists.values_mut() {
             let pointer = list_pointer(&entry.items_path);
             let resync = full
@@ -668,7 +796,7 @@ impl DeckView {
                         covers && !matches!(op, Op::Splice { path, .. } if path == p)
                     })
                 });
-            let top = (added != 0 && pointer.as_deref() == Some("/current/items"))
+            let top = (added != 0 && pointer.is_some() && pointer == prepended_list)
                 .then(|| entry.state.logical_scroll_top());
             if resync {
                 let new = path::eval(&entry.items_path, Scope::new(&data))
@@ -795,24 +923,49 @@ impl DeckView {
         cx.notify();
     }
 
-    /// Asks for the output before the transcript (its `earlier` row is
-    /// shown).
-    pub fn load_earlier(&mut self, cx: &mut Context<Self>) {
-        if self.loading_earlier || self.engine.is_none() {
+    /// The first item of virtual list `list` was drawn: runs its
+    /// `on_reach_start` action, unless the engine has not answered the one
+    /// before.
+    pub fn reach_start(&mut self, list: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lists.get(list).is_none_or(|e| e.reach_pending) {
             return;
         }
-        let Some(s) = self.current_session() else {
+        let mut lists = Vec::new();
+        collect(
+            &self.definition.layout,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut lists,
+        );
+        let Some(spec) = lists
+            .iter()
+            .find(|l| l.0 == list)
+            .and_then(|l| l.3.as_ref())
+            .and_then(ActionProp::spec)
+        else {
             return;
         };
-        self.loading_earlier = true;
-        self.send_action(
-            Action::LoadEarlier {
-                host: s.host,
-                id: s.id,
+        let resolved = ui_action::resolve(
+            spec,
+            ui_action::Context {
+                scope: Scope::new(&self.data),
+                header: &self.header,
+                textarea: None,
             },
-            Then::LoadedEarlier,
-            cx,
         );
+        match resolved {
+            Ok(Resolved::Nothing) => {}
+            // Said once, not at every frame that draws the item.
+            Err(e) if self.local_notice.as_ref() == Some(&e) => {}
+            Err(e) => self.set_local_notice(e, cx),
+            Ok(Resolved::Local(local)) => self.run_local(local, window, cx),
+            Ok(Resolved::Engine(action)) => {
+                if let Some(entry) = self.lists.get_mut(list) {
+                    entry.reach_pending = true;
+                }
+                self.send_action(action, Then::ReachedStart(list.to_owned()), cx);
+            }
+        }
     }
 
     // -- Actions --------------------------------------------------------------
@@ -879,7 +1032,11 @@ impl DeckView {
                     self.reapply_at = Some(rev);
                 }
             }
-            (Then::LoadedEarlier, _) => self.loading_earlier = false,
+            (Then::ReachedStart(list), _) => {
+                if let Some(entry) = self.lists.get_mut(&list) {
+                    entry.reach_pending = false;
+                }
+            }
             _ => {}
         }
     }
@@ -928,17 +1085,17 @@ impl DeckView {
         if let Some(item) = item {
             scope = scope.with_item(item);
         }
-        let current = self.current_session();
         let resolved = ui_action::resolve(
             spec,
             ui_action::Context {
                 scope,
-                current: current.as_ref(),
+                header: &self.header,
                 textarea: default_input,
             },
         );
         let action = match resolved {
             Err(e) => return self.set_local_notice(e, cx),
+            Ok(Resolved::Nothing) => return,
             Ok(Resolved::Local(local)) => return self.run_local(local, window, cx),
             Ok(Resolved::Engine(action)) => action,
         };
@@ -979,7 +1136,9 @@ impl DeckView {
                 self.sheet_closed(window, cx);
                 cx.notify();
             }
-            LocalAction::BeginRename(session) => self.begin_rename(session, window, cx),
+            LocalAction::BeginRename { session, title } => {
+                self.begin_rename(session, title, window, cx)
+            }
             LocalAction::CancelRename => {
                 self.rename_target = None;
                 self.sheet_closed(window, cx);
@@ -1049,52 +1208,65 @@ impl DeckView {
         );
     }
 
-    /// Opens the new-session sheet for `host` and focuses its first field.
+    /// Opens the new-session sheet for `host` (`$.view.new_session`).
     fn begin_new_session(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
         self.rename_target = None;
         self.new_session_host = Some(host);
         self.compose();
-        self.focus_sheet_field(String::new(), window, cx);
+        // (Re)opened: its field starts again, even if it was open.
+        self.shown_sheets.clear();
+        self.focus_shown_sheets(window, cx);
         cx.notify();
     }
 
-    /// Opens the rename sheet for `session`, its field holding the current
-    /// title.
-    fn begin_rename(&mut self, session: SessionRef, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the rename sheet for `session`, whose title is `title`
+    /// (`$.view.rename`).
+    fn begin_rename(
+        &mut self,
+        session: SessionRef,
+        title: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.new_session_host = None;
-        let title = session_title(&self.data, &session).unwrap_or_default();
-        self.rename_target = Some(session);
+        self.rename_target = Some((session, title));
         self.compose();
-        self.focus_sheet_field(title, window, cx);
+        self.shown_sheets.clear();
+        self.focus_shown_sheets(window, cx);
         cx.notify();
     }
 
-    /// Sets and focuses the first textarea of the sheet shown now, with its
-    /// text selected so typing replaces it (as renaming in Finder does).
-    fn focus_sheet_field(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
-        let scope = Scope::new(&self.data);
-        if let Some(state) = sheet_textarea(&self.definition.layout, scope)
-            .and_then(|id| self.inputs.get(&id).cloned())
-        {
+    /// A sheet that is shown now and was not at the last check gives its
+    /// `focus` textarea (else its first) keyboard focus: its text is set to
+    /// its `value` (empty without one) and selected, so typing replaces it
+    /// (as renaming in Finder does).
+    fn focus_shown_sheets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.input_values(cx);
+        let scope = Scope::new(&self.data).with_input(&input);
+        let mut shown = Vec::new();
+        shown_sheets(&self.definition.layout, scope, &mut shown);
+        for sheet in &shown {
+            if self.shown_sheets.contains(&sheet.id) {
+                continue;
+            }
+            let Some((id, props)) = sheet_focus(sheet) else {
+                continue;
+            };
+            let Some(state) = self.inputs.get(&id).cloned() else {
+                continue;
+            };
+            let value = props
+                .value
+                .as_deref()
+                .map(|v| path::interpolate(v, scope))
+                .unwrap_or_default();
             state.update(cx, |s, cx| {
                 s.set_value(value, window, cx);
                 s.focus(window, cx);
                 s.select_all(window, cx);
             });
         }
-    }
-
-    fn on_new_session_sheet(
-        &mut self,
-        _: &NewSessionSheet,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let host = self
-            .current_session()
-            .map(|s| s.host)
-            .unwrap_or_else(|| "local".to_owned());
-        self.begin_new_session(host, window, cx);
+        self.shown_sheets = shown.into_iter().map(|n| n.id.clone()).collect();
     }
 
     /// A sheet closed: its field (hidden now) gives up focus, which goes
@@ -1194,96 +1366,89 @@ impl DeckView {
         {
             // A sheet the data shows: its `dismiss` action closes it.
             self.run_action(&dismiss, None, None, window, cx);
-        } else if self.can_abort() && self.composer_focused(window, cx) {
-            // Nothing else to dismiss: Esc in the composer interrupts the
-            // run, as in pi.
-            self.interrupt(cx);
         } else {
             cx.propagate();
         }
     }
 
-    /// ⌘.: interrupts the open session's run while it can be aborted.
-    fn on_abort_run(&mut self, _: &AbortRun, _: &mut Window, cx: &mut Context<Self>) {
-        if self.can_abort() {
-            self.interrupt(cx);
-        }
-    }
-
-    /// ⌥↑ in the composer: its queued messages go back to it.
-    fn on_dequeue_messages(
+    /// A key the definition binds: runs the focused textarea's `keys`
+    /// entry (while it is enabled and no menu, preview or sheet is open),
+    /// else presses the button, or focuses the textarea, whose `shortcut`
+    /// it is while it is shown and enabled, else runs the `shortcuts`
+    /// entry's action. An entry runs only while its `when` holds. Passed
+    /// on when nothing takes it (e.g. to Esc's Dismiss).
+    fn on_definition_key(
         &mut self,
-        _: &DequeueMessages,
+        key: &DefinitionKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let composer = self.composer(cx);
-        let focused = composer
-            .as_ref()
-            .is_some_and(|c| c.read(cx).focus_handle(cx).is_focused(window));
-        match self.current_session() {
-            Some(s) if focused => self.send_action(
-                Action::Dequeue {
-                    host: s.host,
-                    id: s.id,
-                },
-                Then::RestoreQueue {
-                    composer,
-                    dequeue: true,
-                },
-                cx,
-            ),
-            _ => cx.propagate(),
+        if let Some((input, action)) = self.focused_key(&key.key, window, cx) {
+            return self.run_action(&action, Some(&input), None, window, cx);
         }
-    }
-
-    /// The open session has a run to abort.
-    fn can_abort(&self) -> bool {
-        self.data["session"]["can_abort"] == true
-    }
-
-    /// The composer has focus (and can take it: see [`Self::composer`]).
-    fn composer_focused(&self, window: &Window, cx: &App) -> bool {
-        self.composer(cx)
-            .is_some_and(|c| c.read(cx).focus_handle(cx).is_focused(window))
-    }
-
-    /// Interrupts the open session's run as pi does: its queued messages
-    /// are taken (`clear_queue`) and go back to the composer, then it is
-    /// aborted.
-    fn interrupt(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = self.current_session() else {
-            return;
+        let input = self.input_values(cx);
+        let scope = Scope::new(&self.data).with_input(&input);
+        let binds = |k: &Option<String>| {
+            k.as_deref()
+                .is_some_and(|k| shortcut::parse(k).ok().as_ref() == Some(&key.key))
         };
-        let composer = self.composer_state();
-        self.send_action(
-            Action::Abort {
-                host: s.host,
-                id: s.id,
-            },
-            Then::RestoreQueue {
-                composer,
-                dequeue: false,
-            },
-            cx,
-        );
+        let enabled = |d: &Option<String>| !d.as_ref().is_some_and(|d| path::condition(d, scope));
+        let mut shown = Vec::new();
+        shown_nodes(&self.definition.layout, scope, &mut shown);
+        for node in shown {
+            match &node.kind {
+                NodeKind::Button(p) if binds(&p.shortcut) && enabled(&p.disabled) => {
+                    let action = p.action.clone();
+                    return self.run_action(&action, None, None, window, cx);
+                }
+                NodeKind::Textarea(p) if binds(&p.shortcut) && enabled(&p.disabled) => {
+                    if let Some(state) = self.inputs.get(&node.id).cloned() {
+                        state.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let entry = self.definition.shortcuts.iter().find(|s| {
+            binds(&Some(s.key.clone())) && s.when.as_ref().is_none_or(|w| path::condition(w, scope))
+        });
+        match entry.map(|s| s.action.clone()) {
+            Some(action) => self.run_action(&action, None, None, window, cx),
+            None => cx.propagate(),
+        }
     }
 
-    fn on_focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
-        let mut textareas = Vec::new();
-        collect(
-            &self.definition.layout,
-            &mut textareas,
-            &mut Vec::new(),
-            &mut Vec::new(),
-        );
-        let search = textareas
-            .iter()
-            .find(|(_, p)| p.variant == Some(TextareaVariant::Search))
-            .and_then(|(id, _)| self.inputs.get(id).cloned());
-        if let Some(state) = search {
-            state.update(cx, |s, cx| s.focus(window, cx));
+    /// The focused textarea and the action of its `keys` entry for `key`,
+    /// if it takes the key now (see [`Self::on_definition_key`]).
+    fn focused_key(&self, key: &str, window: &Window, cx: &App) -> Option<(String, ActionProp)> {
+        if self.context_menu.is_some() || self.preview.is_some() {
+            return None;
         }
+        let input = self.input_values(cx);
+        let scope = Scope::new(&self.data).with_input(&input);
+        if sheet_shown(&self.definition.layout, scope) {
+            return None;
+        }
+        let mut shown = Vec::new();
+        shown_textareas(&self.definition.layout, scope, &mut shown);
+        let (id, props) = shown.into_iter().find(|(id, _)| {
+            self.inputs
+                .get(id)
+                .is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window))
+        })?;
+        if props
+            .disabled
+            .as_ref()
+            .is_some_and(|d| path::condition(d, scope))
+        {
+            return None;
+        }
+        let entry = props.keys.iter().find(|k| {
+            shortcut::parse_focused(&k.key).ok().as_deref() == Some(key)
+                && k.when.as_ref().is_none_or(|w| path::condition(w, scope))
+        })?;
+        Some((id, entry.action.clone()))
     }
 
     // -- Text size --------------------------------------------------------------
@@ -1384,9 +1549,9 @@ impl DeckView {
         // A sheet without a text field (e.g. one the engine's data shows,
         // such as the Stop confirmation) takes the keys from the composer.
         let scope = Scope::new(&self.data);
-        if sheet_shown(&self.definition.layout, scope)
-            && sheet_textarea(&self.definition.layout, scope).is_none()
-        {
+        let mut sheets = Vec::new();
+        shown_sheets(&self.definition.layout, scope, &mut sheets);
+        if sheets.first().is_some_and(|s| sheet_focus(s).is_none()) {
             if !self.focus_handle.is_focused(window) {
                 window.focus(&self.focus_handle, cx);
             }
@@ -1735,7 +1900,7 @@ impl DeckView {
             select_states.insert(id, state);
         }
         self.selects = Rc::new(select_states);
-        for (id, follow_tail, items_path) in lists {
+        for (id, follow_tail, items_path, _) in lists {
             let entry = self.lists.entry(id).or_insert_with(|| {
                 let alignment = if follow_tail {
                     ListAlignment::Bottom
@@ -1751,6 +1916,7 @@ impl DeckView {
                     follow_tail,
                     items_path: items_path.clone(),
                     items: Rc::new(Vec::new()),
+                    reach_pending: false,
                 }
             });
             entry.items_path = items_path;
@@ -1957,18 +2123,25 @@ fn splice_list(entry: &mut ListEntry, start: usize, delete: usize, insert: &[Val
     Rc::make_mut(&mut entry.items).splice(start..start + delete, insert.iter().cloned());
 }
 
-/// Textareas, selects and virtual lists (id, follow tail, items) of a
-/// layout, in layout order.
+/// A virtual list of a layout: id, follow tail, items, `on_reach_start`.
+type ListNode = (String, bool, String, Option<ActionProp>);
+
+/// Textareas, selects and virtual lists of a layout, in layout order.
 fn collect(
     node: &Node,
     textareas: &mut Vec<(String, TextareaProps)>,
     selects: &mut Vec<(String, SelectProps)>,
-    lists: &mut Vec<(String, bool, String)>,
+    lists: &mut Vec<ListNode>,
 ) {
     match &node.kind {
         NodeKind::Textarea(p) => textareas.push((node.id.clone(), p.clone())),
         NodeKind::Select(p) => selects.push((node.id.clone(), p.clone())),
-        NodeKind::VirtualList(p) => lists.push((node.id.clone(), p.follow_tail, p.items.clone())),
+        NodeKind::VirtualList(p) => lists.push((
+            node.id.clone(),
+            p.follow_tail,
+            p.items.clone(),
+            p.on_reach_start.clone(),
+        )),
         _ => {}
     }
     for c in &node.children {
@@ -2084,25 +2257,19 @@ fn sheet_dismiss(node: &Node, scope: Scope<'_>) -> Option<ActionProp> {
     node.children.iter().find_map(|c| sheet_dismiss(c, scope))
 }
 
-/// The first textarea of the first `sheet` node shown in `scope`.
-fn sheet_textarea(node: &Node, scope: Scope<'_>) -> Option<String> {
-    fn first_textarea(n: &Node) -> Option<String> {
-        if let NodeKind::Textarea(_) = n.kind {
-            return Some(n.id.clone());
-        }
-        n.children.iter().find_map(first_textarea)
+/// The `sheet` nodes of the layout shown in `scope`, in layout order.
+fn shown_sheets<'a>(node: &'a Node, scope: Scope<'_>, out: &mut Vec<&'a Node>) {
+    if !node_shown(node, scope) {
+        return;
     }
     if let NodeKind::Sheet(_) = node.kind {
-        let shown = node
-            .visible
-            .as_ref()
-            .is_none_or(|c| path::condition(c, scope));
-        return shown.then(|| first_textarea(node)).flatten();
+        out.push(node);
     }
-    node.children.iter().find_map(|c| sheet_textarea(c, scope))
+    for c in &node.children {
+        shown_sheets(c, scope, out);
+    }
 }
 
-/// `session`'s title from its sidebar row in `data`.
 /// The texts an `abort` or `dequeue` reply says were taken from the
 /// queue: steering, then follow-up messages.
 fn queued_texts(reply: &Value) -> Vec<String> {
@@ -2134,18 +2301,36 @@ fn text_end(text: &str) -> Position {
     Position::new(line as u32, last.chars().count() as u32)
 }
 
-fn session_title(data: &Value, session: &SessionRef) -> Option<String> {
-    data["sessions"]
-        .as_array()?
-        .iter()
-        .find(|r| r["kind"] == "session" && r["host"] == session.host && r["id"] == session.id)
-        .and_then(|r| r["title"].as_str())
-        .map(str::to_owned)
+/// The nodes of the layout that are shown (with every ancestor), in
+/// layout order.
+fn shown_nodes<'a>(node: &'a Node, scope: Scope<'_>, out: &mut Vec<&'a Node>) {
+    if !node_shown(node, scope) {
+        return;
+    }
+    out.push(node);
+    for c in &node.children {
+        shown_nodes(c, scope, out);
+    }
+}
+
+/// The textarea a sheet focuses when it is shown: its `focus`, else its
+/// first textarea.
+fn sheet_focus(sheet: &Node) -> Option<(String, TextareaProps)> {
+    let NodeKind::Sheet(props) = &sheet.kind else {
+        return None;
+    };
+    let mut textareas = Vec::new();
+    collect(sheet, &mut textareas, &mut Vec::new(), &mut Vec::new());
+    match &props.focus {
+        Some(id) => textareas.into_iter().find(|(t, _)| t == id),
+        None => textareas.into_iter().next(),
+    }
 }
 
 impl Render for DeckView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_selects(window, cx);
+        self.focus_shown_sheets(window, cx);
         self.keep_composer_focus(window, cx);
         let title = match self.current_session() {
             Some(s) => format!("nursery — {} on {}", s.id, s.host),
@@ -2169,11 +2354,12 @@ impl Render for DeckView {
             } else {
                 "Deck"
             })
-            .on_action(cx.listener(Self::on_new_session_sheet))
             .on_action(cx.listener(Self::on_dismiss))
-            .on_action(cx.listener(Self::on_abort_run))
-            .on_action(cx.listener(Self::on_dequeue_messages))
-            .on_action(cx.listener(Self::on_focus_filter))
+            .on_action(cx.listener(Self::on_definition_key))
+            .on_action(cx.listener(|v, _: &NewSessionSheet, window, cx| {
+                let action = ActionProp::Valid(ActionSpec::BeginNewSession { host: None });
+                v.run_action(&action, None, None, window, cx);
+            }))
             .on_action(cx.listener(Self::on_text_bigger))
             .on_action(cx.listener(Self::on_text_smaller))
             .on_action(cx.listener(Self::on_text_normal))

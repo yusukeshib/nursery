@@ -43,14 +43,19 @@ check with `ui check` and `ui render`, which renders recorded data or, with
   - `engine::protocol`: the in-process API of `EngineHandle`: requests
     (`state`, `action`, `uses`), each with one response, and the events of
     `EngineHandle::subscribe`. A subscription gets a snapshot,
-    then patches: `set` for a changed key, `splice` for the long lists
+    then patches, each with the typed `SessionHeader` of its revision (the
+    open session, its title, how far earlier output moved the transcript,
+    whether earlier output can be loaded, the engine's notice): what the
+    window acts on, so it never reads `$` by fixed paths. Patches are
+    `set` for a changed key, `splice` for the long lists
     (transcript items, sessions, log lines). Patches are coalesced (at most
     about 30 per second). They are built from what changed, not by
     rebuilding and diffing all of `$`: the session list and filter only
     when the list, filter, hosts, selection or pending Stop changed, and
     only the transcript items the reducer changed (each item has a
     revision), with
-    the same result as the full diff (checked in every engine test).
+    the same result as the full diff (checked in every engine test, as is
+    the header against the `$` it comes with).
     `uses` names the large raw fields the window's definition reads; the
     others are left out of `$`.
   - `reducer`: turns pi RPC records into transcript items; pure and tested
@@ -75,11 +80,18 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     `ActionProp`: the parsed action, or the JSON as written when it does
     not parse, so `ui check` can say why.
 - **`crates/nursery`**: the GPUI app. The window holds only view state
-  (scroll, expanded blocks, focus, hover, draft text, the New Session sheet).
-  It applies engine events to its copy of `$`, resolves the definition's
-  bindings, and sends resolved actions (`ui::action::resolve`; it carries
-  out the `LocalAction`s itself). Appearance comes from `style.rs`
-  (see [design.md](design.md)).
+  (scroll, expanded blocks, focus, hover, draft text, the New Session and
+  Rename sheets, its notice, the app update). It applies engine events to
+  its copy of `$`, resolves the definition's bindings, and sends resolved
+  actions (`ui::action::resolve`; it carries out the `LocalAction`s
+  itself). The boundary is strict both ways: the window writes only
+  `$.view` (and `$.input`, its controls' values), keys the engine never
+  builds, and reads the engine only through the definition's bindings and
+  the `SessionHeader`. What the window does on its own is declared in the
+  definition: keys (`shortcut`, `shortcuts`, a textarea's `keys`), a
+  list's `on_reach_start`
+  (the transcript's `load_earlier`), a sheet's `focus`. Appearance comes
+  from `style.rs` (see [design.md](design.md)).
 
 No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
 `async-io`).

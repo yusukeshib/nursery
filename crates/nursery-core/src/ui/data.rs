@@ -6,9 +6,10 @@
 //! path against. It is made of the types the engine builds `$` from
 //! (`engine::data`, the reducer's `reducer::data`, the session list's
 //! rows, the filter's and the log's data), so the schema is what the
-//! engine serializes; only `input`, `ui`, `deck.new_session`,
-//! `deck.rename` and `deck.update`, which the window adds, are described here alone. A test
-//! (`tests/data_model.rs`) checks the two against each other.
+//! engine serializes; only `input` and `view`, which the window adds (the
+//! engine never builds or sees them, and the window writes nothing else),
+//! are described here alone. A test (`tests/data_model.rs`) checks the two
+//! against each other.
 //!
 //! List items carry a `kind` (the template `match.kind`): the item types
 //! are unions of structs with a constant `kind` ([`const_str`]), so an
@@ -86,24 +87,42 @@ pub struct DataModel {
     /// (read again every minute).
     hosts: Vec<String>,
     /// Session list and action status.
-    deck: DeckModel,
-    /// Definition load status (set by the window).
+    deck: DeckData<'static>,
+    /// The window's own state: its sheets, its notice, the app update and
+    /// the definition's load status (set by the window; the engine never
+    /// sees it).
+    view: ViewData,
+}
+
+/// `$.view`: the window's state.
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct ViewData {
+    /// A notice of the window itself (an action it could not carry out, or
+    /// the engine stopped), null without one. The default definition shows
+    /// it instead of `$.deck.notice`; it goes at the next action or engine
+    /// notice.
+    notice: Option<ViewNotice>,
+    /// The new-session sheet is open.
+    new_session: Option<NewSessionData>,
+    /// The Rename sheet is open.
+    rename: Option<RenameData>,
+    /// A verified update of nursery.app is ready (only when nursery runs
+    /// from its app bundle).
+    update: Option<UpdateData>,
+    /// The definition's load status.
     ui: UiData,
 }
 
-/// `$.deck`: what the engine sets, and the sheets the window sets.
+/// `$.view.notice`, shaped as `$.deck.notice`.
 #[allow(dead_code)]
 #[derive(JsonSchema)]
-struct DeckModel {
-    #[serde(flatten)]
-    engine: DeckData<'static>,
-    /// The new-session sheet is open (set by the window).
-    new_session: Option<NewSessionData>,
-    /// The Rename sheet is open (set by the window).
-    rename: Option<RenameData>,
-    /// A verified update of nursery.app is ready (set by the window; only
-    /// when nursery runs from its app bundle).
-    update: Option<UpdateData>,
+struct ViewNotice {
+    /// Always `error`.
+    level: String,
+    /// Always true.
+    error: bool,
+    text: String,
 }
 
 #[allow(dead_code)]
@@ -143,7 +162,7 @@ struct RenameData {
     id: String,
     /// Its title, else its id.
     label: String,
-    /// Its title, null without one.
+    /// Its title (`begin_rename`'s `title`), null without one.
     title: Option<String>,
 }
 
@@ -540,12 +559,13 @@ mod tests {
             "$.sessions[0].collapsed",
             "$.sessions[0].raw.cmd",
             "$.deck.notice.text",
-            "$.deck.rename.title",
+            "$.view.rename.title",
+            "$.view.notice.text",
             "$.deck.confirm_stop.kind",
             "$.filter.host_items[1].checked",
             "$.input.anything",
             "$.log.lines[3].text",
-            "$.ui.errors[0].pointer",
+            "$.view.ui.errors[0].pointer",
         ] {
             assert_eq!(resolve(ok), Ok(()), "{ok}");
         }

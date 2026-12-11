@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::actions::PendingStop;
 use super::open::Body;
-use super::{Action, Engine, EngineHandle, Event, Method, StateFile, View, patch};
+use super::{Action, Engine, EngineHandle, Event, Method, SessionHeader, StateFile, View, patch};
 use crate::protocol::Line;
 use crate::reducer::NoticeLevel;
 use crate::screen::{Screen, parse_screenshot};
@@ -809,9 +809,13 @@ fn run_builtin(
         data["session"]["host"].as_str().unwrap(),
         data["session"]["id"].as_str().unwrap(),
     );
+    let header = SessionHeader {
+        session: Some(current),
+        ..SessionHeader::default()
+    };
     let cx = ui_action::Context {
         scope: Scope::new(data).with_item(item),
-        current: Some(&current),
+        header: &header,
         textarea: None,
     };
     let action = match ui_action::resolve(spec.spec().unwrap(), cx).unwrap() {
@@ -1277,6 +1281,13 @@ fn stop_needs_a_confirming_call_unless_deck() {
         deck.data()["deck"]["confirm_stop"]["id"],
         sub_ref.id.as_str()
     );
+    // Loading earlier output (a list scrolled to its start runs it) does
+    // not cancel it.
+    deck.act(json!({"name": "load_earlier"})).unwrap();
+    assert_eq!(
+        deck.data()["deck"]["confirm_stop"]["id"],
+        sub_ref.id.as_str()
+    );
     // Another action in between cancels it.
     deck.act(json!({"name": "set_filter", "field": "query", "value": ""}))
         .unwrap();
@@ -1565,11 +1576,13 @@ fn drain(
 ) {
     while let Ok(e) = rx.try_recv() {
         match e {
-            Event::Snapshot { rev: r, data: d } => {
+            Event::Snapshot {
+                rev: r, data: d, ..
+            } => {
                 *data = d;
                 *rev = r;
             }
-            Event::Patch { rev: r, ops } => {
+            Event::Patch { rev: r, ops, .. } => {
                 assert_eq!(r, *rev + 1, "revisions follow each other");
                 for op in &ops {
                     patch::apply(data, op).unwrap();
@@ -1579,6 +1592,53 @@ fn drain(
             }
         }
     }
+}
+
+/// The header of the last event of `rx` received so far, if any.
+fn last_header(
+    rx: &mut futures::channel::mpsc::UnboundedReceiver<Event>,
+    last: &mut Option<SessionHeader>,
+) {
+    while let Ok(e) = rx.try_recv() {
+        *last = Some(match e {
+            Event::Snapshot { header, .. } | Event::Patch { header, .. } => header,
+        });
+    }
+}
+
+/// Every event carries the header of its revision: clients learn the open
+/// session from it, not from `$`.
+#[test]
+fn events_carry_the_session_header() {
+    let fake = Fake::new();
+    let deck = Deck::new(&fake);
+    let mut rx = deck.h.subscribe();
+    let mut header = None;
+    wait_for("the snapshot", || {
+        last_header(&mut rx, &mut header);
+        header.is_some()
+    });
+    assert_eq!(header.as_ref().unwrap().session, None);
+    deck.open("local", "s1");
+    wait_for("the open session", || {
+        last_header(&mut rx, &mut header);
+        header.as_ref().unwrap().session == Some(SessionRef::new("local", "s1"))
+    });
+    // (Every publish checks the header against `$`: see `publish`.)
+}
+
+/// The window's keys of `$` are never built by the engine.
+#[test]
+fn the_engine_builds_no_window_key() {
+    let mut keys: Vec<&str> = super::data::DATA_KEYS.to_vec();
+    for k in crate::ui::WINDOW_ROOTS {
+        assert!(!keys.contains(k), "{k}");
+    }
+    keys.extend(crate::ui::WINDOW_ROOTS);
+    keys.sort_unstable();
+    let mut roots = crate::ui::DATA_ROOTS.to_vec();
+    roots.sort_unstable();
+    assert_eq!(keys, roots);
 }
 
 #[test]
@@ -2454,9 +2514,17 @@ fn load_earlier_keeps_keys_notices_and_the_end() {
     };
     assert_eq!(tool(&before)["interrupted"], true);
     assert_eq!(before["current"]["prepended"], 0);
+    // The header tells clients the same without reading `$`.
+    let header = deck.h.with(|e| e.header());
+    assert_eq!(header.session, Some(sub.clone()));
+    assert!(header.can_load_earlier);
+    assert_eq!(header.prepended, 0);
 
     deck.act(json!({"name": "load_earlier"})).unwrap();
     let after = deck.data();
+    let header = deck.h.with(|e| e.header());
+    assert!(!header.can_load_earlier, "everything was read");
+    assert_eq!(json!(header.prepended), after["current"]["prepended"]);
     let new = items(&after);
     // Everything was read (from 0): no `earlier` row any more.
     assert_ne!(new[0]["kind"], "earlier");

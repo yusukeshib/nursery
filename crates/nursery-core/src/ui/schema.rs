@@ -207,6 +207,10 @@ struct DefinitionSchema {
     /// Transcript item templates, tried in order.
     #[serde(default)]
     templates: Vec<TemplateSchema>,
+    /// Keys bound to actions that no button shows (buttons and textareas
+    /// take their own `shortcut`).
+    #[serde(default)]
+    shortcuts: Vec<Shortcut>,
 }
 
 /// The JSON Schema for definition files, with the data model under

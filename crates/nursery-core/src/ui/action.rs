@@ -19,7 +19,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
 use super::path::{self, Scope};
-use crate::engine::{Action, View};
+use crate::engine::{Action, SessionHeader, View};
 use crate::filter::{FilterField, parse_kind};
 use crate::sessions::SessionKind;
 use crate::tags::TagColor;
@@ -199,7 +199,7 @@ pub enum ActionSpec {
         cwd: Option<Text>,
     },
     /// Open the new-session sheet for `host` (default: the open session's
-    /// host, else local); `$.deck.new_session` is set while it is open.
+    /// host, else local); `$.view.new_session` is set while it is open.
     BeginNewSession {
         /// babysit host (`local`, `ts://<name>`, ...).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,7 +223,7 @@ pub enum ActionSpec {
     /// Any other action drops it too.
     CancelStop {},
     /// Open the Rename sheet for a session (`session`/`host`, the template
-    /// item, or the open one); `$.deck.rename` is set while it is open.
+    /// item, or the open one); `$.view.rename` is set while it is open.
     BeginRename {
         /// Host of `session` (default `local`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +231,10 @@ pub enum ActionSpec {
         /// Session id. Default: the template item's, else the open session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<Text>,
+        /// Its current title (`$.view.rename.title`). Default: the template
+        /// item's `title` (without `session`), or the open session's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<Text>,
     },
     /// Close the Rename sheet.
     CancelRename {},
@@ -308,14 +312,19 @@ pub enum ActionSpec {
         /// The view.
         value: Bound<View>,
     },
-    /// Install the verified update in `$.deck.update` (replaces
+    /// Install the verified update in `$.view.update` (replaces
     /// nursery.app) and restart nursery. Only from a click: nursery never
     /// restarts on its own.
     ApplyUpdate {},
-    /// Hide the update toast for the version in `$.deck.update` (its
+    /// Hide the update toast for the version in `$.view.update` (its
     /// `toast` turns false) until a newer version is offered or nursery
-    /// restarts. The update stays offered (`$.deck.update`).
+    /// restarts. The update stays offered (`$.view.update`).
     DismissUpdate {},
+    /// Load the output before what the open read-only transcript shows
+    /// (its `earlier` row), e.g. as the transcript list's
+    /// `on_reach_start`. Does nothing when there is none, or while it
+    /// loads.
+    LoadEarlier {},
 }
 
 /// An action prop as written in a definition: a known action with valid
@@ -691,7 +700,7 @@ impl ActionSpec {
         // A `host` names the host of a `session`: alone it is ignored.
         if let ActionSpec::OpenSession { host, session }
         | ActionSpec::StopSession { host, session }
-        | ActionSpec::BeginRename { host, session }
+        | ActionSpec::BeginRename { host, session, .. }
         | ActionSpec::RenameSession { host, session, .. }
         | ActionSpec::SetTag { host, session, .. } = self
             && host.is_some()
@@ -776,8 +785,12 @@ pub enum LocalAction {
     BeginNewSession { host: String },
     /// Close the new-session sheet.
     CancelNewSession,
-    /// Ask for a new title of a session (opens the rename sheet).
-    BeginRename(SessionRef),
+    /// Ask for a new title of a session, which has `title` now (opens the
+    /// rename sheet).
+    BeginRename {
+        session: SessionRef,
+        title: Option<String>,
+    },
     /// Close the rename sheet.
     CancelRename,
     /// Install the verified update and restart.
@@ -793,6 +806,8 @@ pub enum Resolved {
     Engine(Action),
     /// Carry it out in the window.
     Local(LocalAction),
+    /// Nothing to do (e.g. `load_earlier` with nothing earlier).
+    Nothing,
 }
 
 /// Where an action runs.
@@ -800,8 +815,9 @@ pub enum Resolved {
 pub struct Context<'a> {
     /// The data model (with `$.input`) and the template `item`, if any.
     pub scope: Scope<'a>,
-    /// The session the window shows open.
-    pub current: Option<&'a SessionRef>,
+    /// The engine's header of the revision the window shows: the session
+    /// it shows open.
+    pub header: &'a SessionHeader,
     /// The textarea that runs the action, if one does.
     pub textarea: Option<&'a str>,
 }
@@ -827,17 +843,18 @@ fn target(host: &Option<Text>, session: &Option<Text>, scope: Scope<'_>) -> Opti
 pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
     use Resolved::{Engine, Local};
     let scope = cx.scope;
+    let current = cx.header.session.as_ref();
     let text = |t: &Option<Text>| t.as_ref().and_then(|t| t.text(scope));
     // Actions on the open session name the session this window shows: the
     // engine refuses them when it has opened another one meanwhile.
     let open = || {
-        cx.current
+        current
             .cloned()
             .ok_or_else(|| format!("{}: no session is open", spec.name()))
     };
     let target_or_open = |host, session, missing: &str| {
         target(host, session, scope)
-            .or_else(|| cx.current.cloned())
+            .or_else(|| current.cloned())
             .ok_or_else(|| format!("{}: {missing}", spec.name()))
     };
     Ok(match spec {
@@ -885,7 +902,7 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
         }),
         ActionSpec::BeginNewSession { host } => Local(LocalAction::BeginNewSession {
             host: text(host)
-                .or_else(|| cx.current.map(|s| s.host.clone()))
+                .or_else(|| current.map(|s| s.host.clone()))
                 .unwrap_or_else(|| "local".to_owned()),
         }),
         ActionSpec::CancelNewSession {} => Local(LocalAction::CancelNewSession),
@@ -897,9 +914,26 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
             })
         }
         ActionSpec::CancelStop {} => Engine(Action::CancelStop),
-        ActionSpec::BeginRename { host, session } => Local(LocalAction::BeginRename(
-            target_or_open(host, session, "no session is open")?,
-        )),
+        ActionSpec::BeginRename {
+            host,
+            session: id,
+            title,
+        } => {
+            let session = target_or_open(host, id, "no session is open")?;
+            // The title of the session it names: the item's, or the open
+            // session's.
+            let item_title = || {
+                let item = scope.item.filter(|_| id.is_none())?;
+                (item.get("id").and_then(Value::as_str) == Some(session.id.as_str()))
+                    .then(|| item.get("title").and_then(Value::as_str).map(str::to_owned))?
+            };
+            let title = match title {
+                Some(t) => t.text(scope),
+                None if target(host, id, scope).is_some() => item_title(),
+                None => cx.header.title.clone(),
+            };
+            Local(LocalAction::BeginRename { session, title })
+        }
         ActionSpec::CancelRename {} => Local(LocalAction::CancelRename),
         ActionSpec::ApplyUpdate {} => Local(LocalAction::ApplyUpdate),
         ActionSpec::DismissUpdate {} => Local(LocalAction::DismissUpdate),
@@ -950,6 +984,16 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
                 color: text(value).ok_or("set_tag: no `value` (a color)")?,
             })
         }
+        ActionSpec::LoadEarlier {} => {
+            if !cx.header.can_load_earlier {
+                return Ok(Resolved::Nothing);
+            }
+            let s = open()?;
+            Engine(Action::LoadEarlier {
+                host: s.host,
+                id: s.id,
+            })
+        }
         ActionSpec::SetView { value } => {
             let view = value
                 .eval(scope)
@@ -976,9 +1020,14 @@ mod tests {
     }
 
     fn cx<'a>(scope: Scope<'a>, current: Option<&'a SessionRef>) -> Context<'a> {
+        let header = SessionHeader {
+            session: current.cloned(),
+            title: current.map(|s| format!("title of {}", s.id)),
+            ..SessionHeader::default()
+        };
         Context {
             scope,
-            current,
+            header: Box::leak(Box::new(header)),
             textarea: None,
         }
     }
@@ -1016,6 +1065,7 @@ mod tests {
                 "set_view",
                 "apply_update",
                 "dismiss_update",
+                "load_earlier",
             ]
         );
         let args = |name: &str| -> Vec<(String, bool, ArgKind)> {
@@ -1027,6 +1077,15 @@ mod tests {
                 .collect()
         };
         assert_eq!(args("abort"), []);
+        assert_eq!(args("load_earlier"), []);
+        assert_eq!(
+            args("begin_rename"),
+            [
+                ("host".into(), false, ArgKind::Text),
+                ("session".into(), false, ArgKind::Text),
+                ("title".into(), false, ArgKind::Text)
+            ]
+        );
         assert_eq!(
             args("send_prompt"),
             [("input".into(), false, ArgKind::Plain)]
@@ -1307,7 +1366,49 @@ mod tests {
                 scope.with_item(&item),
                 Some(&current)
             ),
-            LocalAction::BeginRename(SessionRef::new("ts://h1", "abc"))
+            LocalAction::BeginRename {
+                session: SessionRef::new("ts://h1", "abc"),
+                title: None
+            }
+        );
+        // The title: the item's, the open session's, or as given.
+        let titled = json!({"kind": "session", "host": "ts://h1", "id": "abc", "title": "Fix"});
+        assert_eq!(
+            local(json!("begin_rename"), scope.with_item(&titled), None),
+            LocalAction::BeginRename {
+                session: SessionRef::new("ts://h1", "abc"),
+                title: Some("Fix".into())
+            }
+        );
+        assert_eq!(
+            local(json!("begin_rename"), scope, Some(&current)),
+            LocalAction::BeginRename {
+                session: current.clone(),
+                title: Some("title of cur".into())
+            }
+        );
+        assert_eq!(
+            local(
+                json!({"name": "begin_rename", "session": "x", "title": "T"}),
+                scope.with_item(&titled),
+                None
+            ),
+            LocalAction::BeginRename {
+                session: SessionRef::new("local", "x"),
+                title: Some("T".into())
+            }
+        );
+        // Another session than the item: not the item's title.
+        assert_eq!(
+            local(
+                json!({"name": "begin_rename", "session": "x"}),
+                scope.with_item(&titled),
+                None
+            ),
+            LocalAction::BeginRename {
+                session: SessionRef::new("local", "x"),
+                title: None
+            }
         );
         assert!(resolve(&spec(json!("begin_rename")), cx(scope, None)).is_err());
         assert_eq!(
@@ -1482,5 +1583,37 @@ mod tests {
                 rpc: json!({"type": "x", "s": "s"})
             }
         );
+    }
+
+    /// `load_earlier` goes to the engine only while the header says there
+    /// is earlier output to load.
+    #[test]
+    fn load_earlier_follows_the_header() {
+        let data = json!({});
+        let scope = Scope::new(&data);
+        let session = SessionRef::new("local", "s");
+        let header = |can_load_earlier, session: Option<&SessionRef>| SessionHeader {
+            session: session.cloned(),
+            can_load_earlier,
+            ..SessionHeader::default()
+        };
+        let run = |h: &SessionHeader| {
+            resolve(
+                &spec(json!("load_earlier")),
+                Context {
+                    header: h,
+                    ..cx(scope, None)
+                },
+            )
+        };
+        assert_eq!(
+            engine(run(&header(true, Some(&session)))),
+            Action::LoadEarlier {
+                host: "local".into(),
+                id: "s".into()
+            }
+        );
+        assert_eq!(run(&header(false, Some(&session))), Ok(Resolved::Nothing));
+        assert_eq!(run(&header(false, None)), Ok(Resolved::Nothing));
     }
 }

@@ -42,7 +42,8 @@ refused.
     { "name": "user", "match": { "kind": "user" },
       "layout": { "id": "u", "type": "column", "surface": "accent_band",
                   "children": [ { "id": "t", "type": "text", "text": "{{ item.text }}" } ] } }
-  ]
+  ],
+  "shortcuts": [ { "key": "cmd-n", "action": "begin_new_session" } ]
 }
 ```
 
@@ -75,6 +76,28 @@ refused.
   open and no other textarea has focus; printable keys typed while focus
   is outside text fields go into it. Return runs its `submit`; ⇧Return and
   ⌥Return insert a line break.
+- **Keys**: a `button` or `textarea` of `layout` can have `"shortcut":
+  "cmd-."`: the key presses the button (runs its `action`) or focuses the
+  textarea while the node is shown and enabled, and does nothing
+  otherwise. Keys for actions no button shows go in the top-level
+  `shortcuts`: `{"key": "cmd-n", "action": "begin_new_session", "when":
+  "<condition>"}`. A textarea's `keys` (entries of the same form) run
+  while it has focus and is enabled and no menu, preview or sheet is
+  open; they go first, and may also be `escape` or `alt` with a named key
+  (`alt-up`); the action's textarea is that one. A key is written as GPUI writes keystrokes: modifiers
+  (`cmd`, `ctrl`, `alt`, `shift`) and a key joined by `-` (`cmd-shift-k`,
+  `cmd-.`, `ctrl-enter`, `f5`); it needs `cmd` or `ctrl` unless it is an
+  F key. `ui check` reports an invalid key, a key bound twice (in any
+  spelling: `cmd-shift-k` is `shift-cmd-k`), a `shortcut` inside a
+  template, and keys the window keeps: text editing (⌘A/C/V/X/Z, the
+  readline ⌃ keys, selection keys), the text size (⌘+, ⌘-, ⌘0), ⌘Q, ⌘H,
+  ⌘M, GPUI Kit's inspector (⌥⌘I) and ⇧F10 (`nursery_core::ui::shortcut`
+  lists them). Esc (but in a textarea's `keys`), Return and the arrow keys
+  are the window's too (sheets, menus, the composer). The default
+  definition binds ⌘N (`shortcuts`), ⌘F (the Filter), ⌘. (the Interrupt
+  button, shown only while `$.session.can_abort`), and in the composer
+  Esc (`abort` while `$.session.can_abort`) and ⌥↑ (`dequeue`); File > New
+  Session… runs the key bound to `begin_new_session` and shows it.
 - **Selectable text**: `text`, `markdown` and `raw_json` can be selected
   and copied (⌘C), except inside a `pressable`. A collapsible's header
   toggles on a click, not on a drag that selects its text.
@@ -95,10 +118,19 @@ refused.
   runs. `$.current.footer` is the status line (pi's stats, then the
   extensions' statuses and one-line below-editor widgets, with OSC 8
   hyperlinks as links and other escape sequences dropped).
+- **Sheets**: a `sheet` is shown while its `visible` holds. When it is
+  shown, its `focus` textarea (default: its first textarea) gets keyboard
+  focus, with its text set to its `value` (empty without one) and
+  selected, so typing replaces it: the Rename sheet's field has `"value":
+  "{{ $.view.rename.title }}"`, the New Session sheet's none. Esc or a
+  click outside runs its `dismiss`. A sheet without a textarea takes the
+  keys from the composer while it is shown. `ui check` reports a `focus`
+  that names no textarea of the sheet.
 - **Stop confirmation**: the first `stop_session` of a session nursery
   does not control sets `$.deck.confirm_stop` (`host`, `host_label`, `id`,
   `label`, `kind`); a second one kills it, and `cancel_stop` (or any other
-  action) drops it. The default definition asks in a sheet.
+  action but `load_earlier`) drops it. The default definition asks in a
+  sheet.
 - **Color tags**: a `tag` node (`{"type": "tag", "value": "item.tag"}`)
   draws a session's color tag as a small dot in its system color, and
   nothing without one. A `pressable` can have a `context_menu` (a right
@@ -148,6 +180,13 @@ refused.
   (an empty text, a false condition), so it is a warning naming the nearest
   key (`$.session.can_stopp`: did you mean `can_stop`?). So is a template
   whose `kind` no list has.
+- **Reaching a list's start**: a `virtual_list` can have
+  `"on_reach_start": <action>`, run when its first item is drawn (it
+  scrolled into view); again while it stays in view, but not before the
+  engine answered the last one. The default transcript runs
+  `load_earlier`, which reads the output before a read-only transcript
+  (shown as its first item, of kind `earlier`) and does nothing when there
+  is none or while it loads.
 - **Templates** render `virtual_list` items: the first whose `match` fits
   (`kind`, optional `type` and `when`) wins. `type` is the record type of a
   `raw` item, the role of a `message` and the tool name of a `tool` (e.g.
@@ -157,12 +196,13 @@ refused.
 - **Actions** (a name, or an object with `name` and arguments):
   `send_prompt`, `abort`, `dequeue`, `send_rpc`, `open_session`, `new_session`,
   `stop_session`, `cancel_stop`, `rename_session`, `set_filter`, `toggle_filter`,
-  `reset_filter`, `toggle_host`, `set_tag`, `set_view`, and the window-only
-  `begin_new_session` / `cancel_new_session` (the New Session sheet) and
-  `begin_rename` / `cancel_rename` (the Rename sheet), `apply_update`
-  (install the update in `$.deck.update` and restart; see the README's
+  `reset_filter`, `toggle_host`, `set_tag`, `set_view`, `load_earlier`, and
+  the window-only `begin_new_session` / `cancel_new_session` (the New
+  Session sheet) and `begin_rename` / `cancel_rename` (the Rename sheet,
+  `title`: the session's title, by default the item's), `apply_update`
+  (install the update in `$.view.update` and restart; see the README's
   Updates) and `dismiss_update` (hide the update toast for that
-  version: `$.deck.update.toast` turns false until a newer version is
+  version: `$.view.update.toast` turns false until a newer version is
   offered or nursery restarts; the update stays offered). A name alone works
   for actions that need no argument (`"stop_session"`); otherwise write
   `{"name": "set_view", "value": "screen"}`. The schema (`Action` and
@@ -181,18 +221,20 @@ refused.
   without a `value` outside a menu's `tag` entry, and an `input` or
   `$.input.<id>` naming no textarea or select. The window resolves the
   bindings in the arguments and sends the result to the engine (see
-  [architecture.md](architecture.md)). `send_prompt`, `abort`, `send_rpc`
-  and `set_view` act on the session the window shows open: the window adds
-  it, and the engine refuses the action when another session is open by
-  then. `send_prompt`, `abort` and `send_rpc` are refused (with a
-  transcript notice) unless the session is controlled and live
+  [architecture.md](architecture.md)). `send_prompt`, `abort`, `dequeue`,
+  `send_rpc`, `set_view` and `load_earlier` act on the session the window
+  shows open (from the engine's session header): the window adds it, and
+  the engine refuses the action when another session is open by then.
+  `send_prompt`, `abort` and `send_rpc` are refused (with a transcript
+  notice) unless the session is controlled and live
   (`$.session.connected`); the composer's text stays until the prompt is
   written. `abort` interrupts as pi's Esc does (`clear_queue`, then
   `abort`) and `dequeue` only takes the queue (`clear_queue`); the texts
-  taken go back to the composer (the first `autofocus` textarea), before
-  its text. ⌘., and Esc in the composer with nothing to dismiss, run
-  `abort` only while `$.session.can_abort`; ⌥↑ in the composer runs
-  `dequeue`. A confirming
+  taken go back to the textarea that ran the action (one of whose `keys`
+  it is), else to the composer (the first `autofocus` textarea), before
+  its text. The default definition runs `abort` from the Interrupt button
+  (and its `shortcut` ⌘.), and from the composer's `keys` Esc (while
+  `$.session.can_abort`) and ⌥↑ (`dequeue`). A confirming
   `stop_session` less than 500 ms after the first is ignored (the second
   click of a double-click); the Stop stays pending.
 - **Data model**: `$.sessions` (the sidebar: a `host` item per host, then
@@ -204,16 +246,18 @@ refused.
   when earlier output is loaded, and `$.current.prepended` is how far the
   items moved), `$.log` and
   `$.screen` (process views), `$.filter`, `$.hosts`, `$.deck` (list errors,
-  busy, notices, pending Stop, the open New Session and Rename sheets, and
-  `update`: a verified app update with `version`, `state` (`ready`,
+  busy, the engine's notice, pending Stop), `$.input.<id>` (controls) and
+  `$.view`, the window's own state: `notice` (an action the window could
+  not carry out, or the engine stopped; the default definition shows it
+  instead of `$.deck.notice`), the open `new_session` and `rename` sheets,
+  `update` (a verified app update with `version`, `state` (`ready`,
   `installing`, `failed`), the booleans `ready`, `installing` and
   `failed` for conditions, `toast` (not dismissed with `dismiss_update`)
-  and `error`, null while there is none),
-  `$.input.<id>` (controls) and `$.ui` (definition status). The window sets
-  `$.input`, `$.ui`, `$.deck.new_session`, `$.deck.rename` and
-  `$.deck.update`; the engine
-  builds the rest. A test compares the schema with the `$` the engine builds
-  from the recorded sessions (`crates/nursery-core/tests/data_model.rs`).
+  and `error`, null while there is none) and `ui` (the definition's load
+  `status` and `errors`). The window sets only `$.input` and `$.view`,
+  which the engine never builds; the engine builds the rest. A test
+  compares the schema with the `$` the engine builds from the recorded
+  sessions (`crates/nursery-core/tests/data_model.rs`).
 - **Large raw fields only when read**: a tool item's `args`, `partial` and
   `result`, an assistant item's `blocks` and a session row's `raw` are big
   copies of raw records. The engine leaves them out (they evaluate to
