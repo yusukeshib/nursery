@@ -26,8 +26,8 @@ nursery ui render ui.json --live [--session ts://host/ID] --out shot.png
 recorded session output through the reducer (recorded sessions and session
 lists are in `crates/nursery-core/tests/fixtures/`). With `--live` it reads
 the real babysit hosts with the app's saved filter, opens `--session`
-(read-only unless it is a deck session) and renders once the data has
-loaded: what the app would show now.
+(read-only unless it is a deck session) and renders once every host's list
+and the session have loaded: what the app would show now.
 
 ## Format
 
@@ -73,5 +73,17 @@ loaded: what the app would show now.
   `$.screen` (process views), `$.filter`, `$.hosts`, `$.deck` (list errors,
   busy, notices, pending Stop), `$.input.<id>` (controls) and `$.ui`
   (definition status).
+- **Large raw fields only when read**: a tool item's `args`, `partial` and
+  `result`, an assistant item's `blocks` and a session row's `raw` are big
+  copies of raw records. The engine leaves them out (they evaluate to
+  `null`) unless the definition in use references them: a binding,
+  condition or list source on the field, a binding that shows a whole item
+  or list holding it (`{{ item }}`, `raw_json` of `$.current`), or items of
+  a kind without a template (shown as raw JSON), or an `images` node on
+  it. An `images` node on `item.result.content` needs only the image
+  blocks: unless `result` is read otherwise, `result` is then
+  `{"content": [<image blocks>]}`, and absent when there are none. The
+  built-in definition reads no optional field but those images. `ui check`
+  accepts such definitions; with them, the fields are there.
 - An unknown node or action is a warning: it renders as a placeholder and
   the rest of the UI keeps working.

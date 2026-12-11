@@ -12,6 +12,7 @@
 //! drives them over a [`Transport`].
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -20,7 +21,6 @@ use futures::channel::mpsc::UnboundedSender;
 use serde_json::{Value, json};
 
 use crate::framing::{Frame, Framer};
-use crate::protocol::Line;
 use crate::reducer::NoticeLevel;
 use crate::sync::{ConnState, Update, status_with_retries};
 use crate::transport::{SessionRef, Transport};
@@ -160,6 +160,8 @@ fn put(line: &mut Vec<char>, cursor: &mut usize, c: char) {
 #[derive(Debug, Clone)]
 pub struct LogBuffer {
     lines: VecDeque<(u64, String)>,
+    /// Unique per buffer made in the process (see [`Self::revision`]).
+    id: u64,
     next_key: u64,
     cap: usize,
     /// Lines dropped from the front so far.
@@ -179,8 +181,10 @@ impl Default for LogBuffer {
 
 impl LogBuffer {
     pub fn new(cap: usize) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Self {
             lines: VecDeque::new(),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             next_key: 0,
             cap: cap.max(1),
             dropped: 0,
@@ -189,6 +193,12 @@ impl LogBuffer {
 
     pub fn cap(&self) -> usize {
         self.cap
+    }
+
+    /// Changes whenever the lines do; differs between buffers (a buffer
+    /// and its clones aside).
+    pub fn revision(&self) -> (u64, u64) {
+        (self.id, self.next_key)
     }
 
     pub fn len(&self) -> usize {
@@ -274,7 +284,7 @@ pub async fn fetch_earlier<T: Transport>(
 /// What a read-only view turns lines into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TailMode {
-    /// pi RPC records for the reducer ([`Update::Line`]).
+    /// pi RPC records for the reducer ([`Update::Frame`]).
     Transcript,
     /// Plain text without escapes ([`Update::LogLine`]).
     Log,
@@ -337,7 +347,7 @@ async fn drive_tail<T: Transport>(
                 Ok(n) => {
                     for frame in reader.push(&buf[..n]) {
                         let u = match mode {
-                            TailMode::Transcript => Update::Line(Line::parse(&frame.bytes)),
+                            TailMode::Transcript => Update::Frame(frame.bytes),
                             TailMode::Log => Update::LogLine(strip_ansi(&frame.bytes)),
                         };
                         send(u);
@@ -379,6 +389,7 @@ async fn drive_tail<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Line;
     use crate::reducer::{Transcript, apply};
 
     fn texts(frames: &[Frame]) -> Vec<String> {

@@ -60,7 +60,7 @@ impl SessionStatus {
 /// There is no working directory in 0.20.0; `cwd` is read when a later
 /// version adds it. `title` (babysit 0.22.0, `run --title` or `babysit
 /// title`) is a human-readable name. The whole row is kept in `raw`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
     /// `local` when the row has no host.
     pub host: String,

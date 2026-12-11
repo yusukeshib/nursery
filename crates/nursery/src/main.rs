@@ -139,16 +139,19 @@ fn main() -> ExitCode {
                     width,
                     height,
                 },
-        }) => {
-            let data = if live {
-                live_data(session.as_deref(), Duration::from_secs(wait))
-            } else {
-                let fixture = fixture.expect("clap requires --fixture without --live");
-                fixture_data(&fixture, sessions.as_deref())
-            };
-            data.and_then(|d| ui_render(&file, d, &out, width, height))
-                .map(|()| ExitCode::SUCCESS)
-        }
+        }) => load_definition(&file)
+            .and_then(|definition| {
+                // The data has the optional fields the definition reads.
+                let uses = definition.uses;
+                let data = if live {
+                    live_data(session.as_deref(), Duration::from_secs(wait), uses)?
+                } else {
+                    let fixture = fixture.expect("clap requires --fixture without --live");
+                    fixture_data(&fixture, sessions.as_deref(), uses)?
+                };
+                ui_render(definition, data, &out, width, height)
+            })
+            .map(|()| ExitCode::SUCCESS),
         None => {
             let preselect = cli.session.map(|id| SessionRef::new(cli.host, id));
             run_window(preselect, cli.ui);
@@ -325,8 +328,13 @@ fn ready<T: 'static>(task: Task<T>) -> Result<T> {
     }
 }
 
-/// The data model for a recorded session (`ui render --fixture`).
-fn fixture_data(fixture: &Path, sessions: Option<&Path>) -> Result<serde_json::Value> {
+/// The data model for a recorded session (`ui render --fixture`), with the
+/// optional fields in `uses`.
+fn fixture_data(
+    fixture: &Path,
+    sessions: Option<&Path>,
+    uses: ui::DataUses,
+) -> Result<serde_json::Value> {
     let bytes = std::fs::read(fixture).with_context(|| format!("reading {}", fixture.display()))?;
     let mut transcript = Transcript::new();
     let mut framer = Framer::new(0);
@@ -350,13 +358,23 @@ fn fixture_data(fixture: &Path, sessions: Option<&Path>) -> Result<serde_json::V
         )?),
         None => None,
     };
-    Ok(engine::render_data(connection, transcript, session_rows))
+    Ok(engine::render_data(
+        connection,
+        transcript,
+        session_rows,
+        uses,
+    ))
 }
 
 /// The data model the app would show now (`ui render --live`): an engine on
-/// the real babysit hosts with the saved filter, `session` opened, once the
-/// list and the session have loaded.
-fn live_data(session: Option<&str>, wait: Duration) -> Result<serde_json::Value> {
+/// the real babysit hosts with the saved filter, `session` opened, once
+/// every host's list and the session have loaded; with the optional fields
+/// in `uses`.
+fn live_data(
+    session: Option<&str>,
+    wait: Duration,
+    uses: ui::DataUses,
+) -> Result<serde_json::Value> {
     use nursery_core::engine::protocol::{Action, Method};
     let session = session
         .map(|s| {
@@ -373,6 +391,7 @@ fn live_data(session: Option<&str>, wait: Duration) -> Result<serde_json::Value>
         SharedTransport::new(cli.clone()),
         Some(StateFile::read_only(state)),
     );
+    engine.set_uses(uses);
     let result = (|| {
         let block = |m: Method| futures::executor::block_on(engine.call(m));
         if let Some(s) = &session {
@@ -404,25 +423,29 @@ fn live_data(session: Option<&str>, wait: Duration) -> Result<serde_json::Value>
     result
 }
 
-/// Renders `data` with the definition in `file` offscreen to `out`.
+/// The definition in `file`.
+fn load_definition(file: &Path) -> Result<ui::Definition> {
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let checked = ui::check(&text);
+    match checked.definition {
+        Some(d) => Ok(d),
+        None => bail!(
+            "{} has errors:\n{}",
+            file.display(),
+            serde_json::to_string_pretty(&checked.to_json())?
+        ),
+    }
+}
+
+/// Renders `data` with `definition` offscreen to `out`.
 fn ui_render(
-    file: &Path,
+    definition: ui::Definition,
     data: serde_json::Value,
     out: &Path,
     width: f32,
     height: f32,
 ) -> Result<()> {
-    let text =
-        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let checked = ui::check(&text);
-    let Some(definition) = checked.definition else {
-        bail!(
-            "{} has errors:\n{}",
-            file.display(),
-            serde_json::to_string_pretty(&checked.to_json())?
-        );
-    };
-
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
         Arc::new(gpui_kit::assets::Assets),

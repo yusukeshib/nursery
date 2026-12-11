@@ -25,6 +25,11 @@ serde_json = "1"
 gpui-component-macros = { path = "patches/gpui-component-macros" }
 
 # Fast edit-run loop: dependencies (GPUI, GPUI Kit, ...) are optimized once;
-# the workspace crates build unoptimized and incrementally.
+# the app crate builds unoptimized and incrementally.
 [profile.dev.package."*"]
 opt-level = 2
+
+# The engine (session list, reducer, publishing) runs 2-4x faster at
+# opt-level 1; it rebuilds only when nursery-core itself changes.
+[profile.dev.package.nursery-core]
+opt-level = 1

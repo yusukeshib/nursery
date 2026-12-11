@@ -13,6 +13,7 @@
 //! `toolCallId`. The assistant message keeps its tool-call blocks too.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
 
@@ -20,6 +21,14 @@ use crate::protocol::{
     AssistantEvent, Content, ContentBlock, ExtensionUiRequest, Kind, Line, Message, QueueUpdate,
     Record, ToolExecution,
 };
+use crate::ui::DataUses;
+
+/// Item revisions, unique in the process (across transcripts).
+static NEXT_REV: AtomicU64 = AtomicU64::new(1);
+
+fn next_rev() -> u64 {
+    NEXT_REV.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Transcript {
@@ -63,11 +72,30 @@ pub struct Queue {
     pub follow_up: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Item {
     /// Stable per transcript; used as the list key in the UI.
     pub key: u64,
+    /// Changed only by [`Transcript`]'s methods, which give the item a new
+    /// [`Item::rev`] whenever they change it.
     pub body: ItemBody,
+    rev: u64,
+}
+
+/// Items are equal when their content is; the revision is bookkeeping.
+impl PartialEq for Item {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.body == other.body
+    }
+}
+
+impl Item {
+    /// Changes whenever the transcript changes the item, and is unique in
+    /// the process: an item with the same key and revision as before is
+    /// unchanged, so its [`Item::to_value`] can be reused.
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -204,8 +232,17 @@ impl Transcript {
     fn push(&mut self, body: ItemBody) -> usize {
         let key = self.next_key;
         self.next_key += 1;
-        self.items.push(Item { key, body });
+        self.items.push(Item {
+            key,
+            body,
+            rev: next_rev(),
+        });
         self.items.len() - 1
+    }
+
+    /// The item at `idx` changed (see [`Item::rev`]).
+    fn touch(&mut self, idx: usize) {
+        self.items[idx].rev = next_rev();
     }
 
     pub fn push_notice(&mut self, level: NoticeLevel, text: impl Into<String>) {
@@ -229,12 +266,14 @@ impl Transcript {
         let ty = record.get("type").cloned();
         if let Some(Item {
             body: ItemBody::Raw { records, reason },
+            rev,
             ..
         }) = self.items.last_mut()
             && reason == REASON
             && records.last().and_then(|r| r.get("type")).cloned() == ty
         {
             records.push(record);
+            *rev = next_rev();
             return;
         }
         self.push_raw(record, REASON);
@@ -269,6 +308,7 @@ impl Transcript {
                 && (live.is_none() || t.block.map(|b| b.0) != live)
             {
                 t.phase = ToolPhase::Interrupted;
+                item.rev = next_rev();
             }
         }
     }
@@ -287,8 +327,14 @@ impl Transcript {
         self.in_flight = None;
         for item in &mut self.items {
             match &mut item.body {
-                ItemBody::Tool(t) if !t.phase.is_finished() => t.phase = ToolPhase::Interrupted,
-                ItemBody::Assistant { streaming, .. } => *streaming = false,
+                ItemBody::Tool(t) if !t.phase.is_finished() => {
+                    t.phase = ToolPhase::Interrupted;
+                    item.rev = next_rev();
+                }
+                ItemBody::Assistant { streaming, .. } if *streaming => {
+                    *streaming = false;
+                    item.rev = next_rev();
+                }
                 _ => {}
             }
         }
@@ -324,6 +370,7 @@ impl Transcript {
                 && id == request_id
             {
                 *response = Some(how);
+                item.rev = next_rev();
                 return true;
             }
         }
@@ -371,6 +418,7 @@ impl Transcript {
         let idx = match target {
             Some(i) => {
                 self.items[i].body = body;
+                self.touch(i);
                 i
             }
             None => self.push(body),
@@ -429,6 +477,7 @@ impl Transcript {
 
     fn message_update(&mut self, ev: &AssistantEvent) {
         let idx = self.streaming_assistant();
+        self.touch(idx);
         let akey = self.items[idx].key;
         let ItemBody::Assistant { blocks, .. } = &mut self.items[idx].body else {
             unreachable!()
@@ -570,6 +619,8 @@ impl Transcript {
                 duration_ms: None,
             }))),
         };
+        // Callers change what they get.
+        self.touch(idx);
         match &mut self.items[idx].body {
             ItemBody::Tool(t) => t,
             _ => unreachable!(),
@@ -681,8 +732,21 @@ impl Transcript {
         };
     }
 
-    /// JSON view of the transcript for UI bindings (`$.current`).
+    /// JSON view of the transcript for UI bindings (`$.current`), with
+    /// every optional field.
     pub fn to_value(&self) -> Value {
+        self.to_value_with(DataUses::ALL)
+    }
+
+    /// [`Self::to_value`] with only the optional fields in `uses`.
+    pub fn to_value_with(&self, uses: DataUses) -> Value {
+        let mut v = self.to_value_without_items();
+        v["items"] = Value::Array(self.items.iter().map(|i| i.to_value_with(uses)).collect());
+        v
+    }
+
+    /// [`Self::to_value`] with `items` set to `null` (filled by the caller).
+    pub fn to_value_without_items(&self) -> Value {
         let ext = &self.extension;
         let statuses: Vec<Value> = ext
             .statuses
@@ -720,7 +784,7 @@ impl Transcript {
                 .join("\n")
         };
         json!({
-            "items": self.items.iter().map(Item::to_value).collect::<Vec<_>>(),
+            "items": Value::Null,
             "streaming": self.streaming,
             "state": self.state.clone().unwrap_or(Value::Null),
             "extension": {
@@ -966,7 +1030,7 @@ impl ToolItem {
         }
     }
 
-    fn to_value(&self, m: &mut Map<String, Value>) {
+    fn to_value(&self, m: &mut Map<String, Value>, uses: DataUses) {
         let mut put = |k: &str, v: Value| {
             m.insert(k.into(), v);
         };
@@ -998,7 +1062,9 @@ impl ToolItem {
         put("kind", json!("tool"));
         put("tool_call_id", json!(self.tool_call_id));
         put("tool_name", json!(self.tool_name));
-        put("args", self.args.clone());
+        if uses.args {
+            put("args", self.args.clone());
+        }
         put("args_text", json!(cap_lines(&args_text, 200, 20_000)));
         put(
             "summary",
@@ -1013,8 +1079,22 @@ impl ToolItem {
             "succeeded",
             json!(self.phase == ToolPhase::Done && !self.is_error),
         );
-        put("partial", self.partial.clone().unwrap_or(Value::Null));
-        put("result", self.result.clone().unwrap_or(Value::Null));
+        if uses.partial {
+            put("partial", self.partial.clone().unwrap_or(Value::Null));
+        }
+        let images: Vec<&Value> = self
+            .result
+            .as_ref()
+            .and_then(|r| r.get("content"))
+            .and_then(Value::as_array)
+            .map(|c| c.iter().filter(|b| b["type"] == "image").collect())
+            .unwrap_or_default();
+        if uses.result {
+            put("result", self.result.clone().unwrap_or(Value::Null));
+        } else if uses.result_images && !images.is_empty() {
+            // Only what an `images` node on `result.content` shows.
+            put("result", json!({ "content": images }));
+        }
         put("result_text", json!(cap_lines(&result_text, 200, 20_000)));
         put("result_preview", json!(one_line(&result_text, 120)));
         put("is_error", json!(self.is_error));
@@ -1028,13 +1108,7 @@ impl ToolItem {
         let diff = edit_diff(&self.args);
         put("has_diff", json!(!diff.is_empty()));
         put("diff_text", json!(cap_lines(&diff, 200, 20_000)));
-        let has_images = self
-            .result
-            .as_ref()
-            .and_then(|r| r.get("content"))
-            .and_then(Value::as_array)
-            .is_some_and(|c| c.iter().any(|b| b["type"] == "image"));
-        put("has_images", json!(has_images));
+        put("has_images", json!(!images.is_empty()));
     }
 }
 
@@ -1078,8 +1152,14 @@ pub fn edit_diff(args: &Value) -> String {
 }
 
 impl Item {
-    /// JSON view used by UI bindings. `kind` selects the template.
+    /// JSON view used by UI bindings, with every optional field. `kind`
+    /// selects the template.
     pub fn to_value(&self) -> Value {
+        self.to_value_with(DataUses::ALL)
+    }
+
+    /// [`Self::to_value`] with only the optional fields in `uses`.
+    pub fn to_value_with(&self, uses: DataUses) -> Value {
         let mut m = Map::new();
         m.insert("key".into(), json!(self.key));
         let put = |m: &mut Map<String, Value>, k: &str, v: Value| {
@@ -1121,11 +1201,13 @@ impl Item {
                 put(&mut m, "has_content", json!(has_content));
                 put(&mut m, "text", json!(text));
                 put(&mut m, "thinking", json!(thinking));
-                put(
-                    &mut m,
-                    "blocks",
-                    Value::Array(blocks.iter().map(Block::to_value).collect()),
-                );
+                if uses.blocks {
+                    put(
+                        &mut m,
+                        "blocks",
+                        Value::Array(blocks.iter().map(Block::to_value).collect()),
+                    );
+                }
                 put(&mut m, "streaming", json!(streaming));
                 put(&mut m, "placeholder", json!(placeholder));
                 put(&mut m, "stop_reason", json!(stop_reason));
@@ -1137,7 +1219,7 @@ impl Item {
                 put(&mut m, "text", json!(text));
                 put(&mut m, "record", raw.clone());
             }
-            ItemBody::Tool(t) => t.to_value(&mut m),
+            ItemBody::Tool(t) => t.to_value(&mut m, uses),
             ItemBody::ExtensionDialog {
                 request_id,
                 method,

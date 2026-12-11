@@ -5,6 +5,8 @@
 //! shows it as `$.filter` ([`Filter::to_value`]) and persists it as
 //! [`DeckState`] in `~/.config/nursery/state.json`.
 
+use std::borrow::Borrow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -108,8 +110,11 @@ impl Filter {
     }
 
     /// The rows of `list` that pass, in list order.
-    pub fn apply<'a>(&self, list: &'a [SessionInfo]) -> Vec<&'a SessionInfo> {
-        list.iter().filter(|s| self.matches(s)).collect()
+    pub fn apply<'a, S: Borrow<SessionInfo>>(&self, list: &'a [S]) -> Vec<&'a SessionInfo> {
+        list.iter()
+            .map(Borrow::borrow)
+            .filter(|s| self.matches(s))
+            .collect()
     }
 
     /// `set_filter`: `query` and `namespace` take the text; `running_only`
@@ -181,11 +186,16 @@ impl Filter {
     /// `$.filter`: the criteria, one flag per kind, the host choice for a
     /// host select (`all`, or the one host chosen) and its options (`all`,
     /// `local`, known hosts, hosts seen in the list), and the counts.
-    pub fn to_value(&self, list: &[SessionInfo], hosts: &[String], shown: usize) -> Value {
+    pub fn to_value<S: Borrow<SessionInfo>>(
+        &self,
+        list: &[S],
+        hosts: &[String],
+        shown: usize,
+    ) -> Value {
         let mut choices = vec![ALL_HOSTS.to_owned(), "local".to_owned()];
         for h in hosts
             .iter()
-            .chain(list.iter().map(|s| &s.host))
+            .chain(list.iter().map(|s| &s.borrow().host))
             .chain(&self.hosts)
         {
             if !choices.contains(h) {

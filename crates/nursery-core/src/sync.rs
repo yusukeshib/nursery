@@ -55,6 +55,10 @@ pub enum Update {
     },
     /// A line to apply after sync.
     Line(Line),
+    /// A read-only transcript's line as read (a [`crate::framing::Frame`]'s
+    /// bytes), parsed when applied; the engine keeps the bytes to rebuild
+    /// the transcript when earlier output is loaded.
+    Frame(Vec<u8>),
     Notice {
         level: NoticeLevel,
         text: String,
@@ -79,6 +83,7 @@ impl Update {
         match self {
             Update::Reset { messages } => t.reset_from_messages(messages),
             Update::Line(l) => apply(t, l),
+            Update::Frame(bytes) => apply(t, &Line::parse(bytes)),
             Update::Notice { level, text } => t.push_notice(*level, text.clone()),
             Update::State(s) => match s {
                 ConnState::Connecting => {}

@@ -1267,3 +1267,311 @@ fn subscribers_get_a_snapshot_then_coalesced_patches() {
     });
     assert!(patches - before < 100, "{} patches", patches - before);
 }
+
+const SESSION_FIXTURES: [(&str, &[u8]); 2] = [
+    (
+        "pi-session",
+        include_bytes!("../../tests/fixtures/pi-session.jsonl"),
+    ),
+    (
+        "pi-session-tools",
+        include_bytes!("../../tests/fixtures/pi-session-tools.jsonl"),
+    ),
+];
+
+/// Runs `f` on the engine and publishes. The patch the subscriber `rx`
+/// gets equals the diff of the data model rebuilt whole before and after;
+/// `client` (the subscriber's copy) follows it.
+fn step(
+    deck: &Deck,
+    rx: &mut futures::channel::mpsc::UnboundedReceiver<Event>,
+    client: &mut Value,
+    f: impl FnOnce(&mut Engine) + Send + 'static,
+) {
+    // Patches published before (e.g. by the actions of `deck.open`).
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::Patch { ops, .. } = ev {
+            for op in &ops {
+                patch::apply(client, op).unwrap();
+            }
+        }
+    }
+    let (before, after) = deck.h.with(move |e| {
+        let before = e.data();
+        f(e);
+        e.mark();
+        e.publish();
+        assert_eq!(e.published, e.data(), "published data model");
+        (before, e.data())
+    });
+    let expected = patch::diff(&before, &after);
+    let mut got = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            Event::Patch { ops, .. } => {
+                for op in &ops {
+                    patch::apply(client, op).unwrap();
+                }
+                got.push(ops);
+            }
+            Event::Snapshot { .. } => panic!("a second snapshot"),
+        }
+    }
+    match &got[..] {
+        [] => assert!(expected.is_empty(), "no patch for {expected:#?}"),
+        [ops] => assert_eq!(ops, &expected),
+        more => panic!("{} patches for one step", more.len()),
+    }
+    assert_eq!(client, &after);
+}
+
+/// Published patches are the full diff's, while recorded sessions stream
+/// into a read-only transcript, the fields in use change, earlier output is
+/// loaded, and the list and filter change. The transcript rebuilt from the
+/// raw lines equals the one built from parsed lines.
+#[test]
+fn patches_equal_the_full_diff_on_recorded_sessions() {
+    use crate::framing::Framer;
+    use crate::reducer::{Transcript, apply};
+    use crate::ui::DataUses;
+    for (name, fixture) in SESSION_FIXTURES {
+        let fake = Fake::all_kinds();
+        let deck = Deck::new(&fake);
+        deck.show_all();
+        let mut rx = deck.h.subscribe();
+        let mut client = Value::Null;
+        let (mut rev, mut n) = (0, 0);
+        wait_for("the snapshot", || {
+            drain(&mut rx, &mut client, &mut rev, &mut n);
+            !client.is_null()
+        });
+        let sub = row_by_kind(&deck.data(), "pi_rpc", true);
+        deck.open(sub["host"].as_str().unwrap(), sub["id"].as_str().unwrap());
+        let frames = Framer::new(0).push(fixture);
+        let (early, late) = frames.split_at(frames.len() / 2);
+        let start = late[0].start;
+        // None of the optional fields (the builtin definition reads only
+        // `result`, for images).
+        futures::executor::block_on(deck.h.call(Method::Uses(DataUses::NONE))).unwrap();
+        step(&deck, &mut rx, &mut client, move |e| {
+            e.apply_updates(vec![Update::Tail {
+                start,
+                output_bytes: start,
+            }])
+        });
+        for f in late {
+            let bytes = f.bytes.clone();
+            step(&deck, &mut rx, &mut client, move |e| {
+                e.apply_updates(vec![Update::Frame(bytes)])
+            });
+        }
+        let d = deck.data();
+        let items = d["current"]["items"].as_array().unwrap();
+        assert_eq!(items[0]["kind"], "earlier", "{name}");
+        assert!(items.iter().all(|i| i.get("result").is_none()));
+        assert!(sessions(&d).iter().all(|r| r.get("raw").is_none()));
+        // The builtin definition's fields, then every field again: every
+        // row is built again.
+        step(&deck, &mut rx, &mut client, |e| e.uses = builtin().uses);
+        step(&deck, &mut rx, &mut client, |e| e.uses = DataUses::ALL);
+        let d = deck.data();
+        assert!(sessions(&d).iter().all(|r| r.get("raw").is_some()));
+        assert!(
+            d["current"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i.get("result").is_some_and(|r| !r.is_null())),
+            "{name}"
+        );
+        // Load earlier: rebuilt from the raw lines, as from parsed lines.
+        let earlier = early.to_vec();
+        step(&deck, &mut rx, &mut client, move |e| {
+            e.prepend_history(earlier, 0)
+        });
+        let mut parsed = Transcript::new();
+        for f in &frames {
+            apply(&mut parsed, &Line::parse(&f.bytes));
+        }
+        let all_bytes: Vec<u8> = frames
+            .iter()
+            .flat_map(|f| f.bytes.iter().copied().chain(*b"\n"))
+            .collect();
+        assert!(
+            deck.h
+                .with(move |e| e.transcript == parsed && e.history == all_bytes)
+        );
+        // Items change in place (settle), the filter and the list change.
+        step(&deck, &mut rx, &mut client, |e| e.transcript.settle());
+        // The open session's row gets a title; a row Stop waits for its
+        // confirmation, then is dropped.
+        let open = SessionRef::new(sub["host"].as_str().unwrap(), sub["id"].as_str().unwrap());
+        let o = open.clone();
+        step(&deck, &mut rx, &mut client, move |e| {
+            let mut rows = e.sessions.clone();
+            let i = rows
+                .iter()
+                .position(|r| r.host == o.host && r.id == o.id)
+                .unwrap();
+            let mut row = (*rows[i]).clone();
+            row.title = Some("Renamed".into());
+            rows[i] = Arc::new(row);
+            e.set_sessions(Ok(rows), true);
+        });
+        assert_eq!(deck.data()["session"]["label"], "Renamed", "{name}");
+        step(&deck, &mut rx, &mut client, move |e| {
+            e.pending_stop = Some(open)
+        });
+        step(&deck, &mut rx, &mut client, |e| e.pending_stop = None);
+        step(&deck, &mut rx, &mut client, |e| {
+            e.change_filter(|f| f.set("query", "rpc")).unwrap()
+        });
+        step(&deck, &mut rx, &mut client, |e| {
+            let mut rows = e.sessions.clone();
+            rows.pop();
+            e.set_sessions(Ok(rows), true);
+        });
+        step(&deck, &mut rx, &mut client, |e| {
+            e.collapsed_hosts.push("local".into())
+        });
+        step(&deck, &mut rx, &mut client, |e| e.uses = DataUses::NONE);
+        step(&deck, &mut rx, &mut client, |e| e.close_session());
+    }
+}
+
+/// A transport with `babysit events`: the test feeds each host's stream,
+/// and `babysit hosts` answers once released.
+#[derive(Clone, Default)]
+struct Events {
+    streams: Arc<
+        Mutex<std::collections::HashMap<String, futures::channel::mpsc::UnboundedSender<Vec<u8>>>>,
+    >,
+    hosts_released: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Events {
+    /// Sends a line on `host`'s stream, once it is open.
+    fn send(&self, host: &str, line: Value) {
+        wait_for(&format!("the stream of {host}"), || {
+            self.streams.lock().unwrap().contains_key(host)
+        });
+        let mut bytes = line.to_string().into_bytes();
+        bytes.push(b'\n');
+        let _ = self.streams.lock().unwrap()[host].unbounded_send(bytes);
+    }
+    /// Ends `host`'s stream.
+    fn end(&self, host: &str) {
+        wait_for(&format!("the stream of {host}"), || {
+            self.streams.lock().unwrap().remove(host).is_some()
+        });
+    }
+}
+
+impl Transport for Events {
+    async fn status(&self, _: &SessionRef) -> Result<SessionStatus> {
+        anyhow::bail!("not here")
+    }
+    fn attach(&self, _: &SessionRef, _: u64) -> Result<Attachment> {
+        anyhow::bail!("not here")
+    }
+    fn log(&self, _: &SessionRef, _: u64) -> Result<LogStream> {
+        anyhow::bail!("not here")
+    }
+    async fn screenshot(&self, _: &SessionRef) -> Result<Screen> {
+        anyhow::bail!("not here")
+    }
+    fn events(&self, host: &str) -> Result<LogStream> {
+        use futures::{StreamExt as _, TryStreamExt as _};
+        let (tx, rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
+        self.streams.lock().unwrap().insert(host.to_owned(), tx);
+        Ok(LogStream {
+            reader: Box::pin(rx.map(Ok::<_, std::io::Error>).into_async_read()),
+            guard: Box::new(()),
+        })
+    }
+    async fn list(&self) -> Result<Vec<SessionInfo>> {
+        anyhow::bail!("events instead")
+    }
+    async fn hosts(&self) -> Result<Vec<String>> {
+        while !self.hosts_released.load(Ordering::SeqCst) {
+            async_io::Timer::after(Duration::from_millis(5)).await;
+        }
+        Ok(vec!["ts://h1".into(), "ts://h2".into()])
+    }
+    async fn run(&self, _: &RunSpec) -> Result<SessionRef> {
+        anyhow::bail!("not here")
+    }
+    async fn kill(&self, _: &SessionRef) -> Result<()> {
+        anyhow::bail!("not here")
+    }
+}
+
+/// The local list shows before `babysit hosts` answers; each host's first
+/// list shows at once; the list is loaded once every known host reported
+/// (a list or an error); later changes are gathered.
+#[test]
+fn host_lists_show_at_once_and_load_when_every_host_reported() {
+    let t = Events::default();
+    let h = Engine::spawn(SharedTransport::new(t.clone()), None);
+    let data = || futures::executor::block_on(h.call(Method::State)).unwrap();
+    let wait = |what: &str, f: &dyn Fn(&Value) -> bool| {
+        let end = Instant::now() + TIMEOUT;
+        loop {
+            let d = data();
+            if f(&d) {
+                return d;
+            }
+            assert!(Instant::now() < end, "timed out waiting for {what}: {d:#}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let row = |id: &str, state: &str| {
+        json!({"id": id, "namespace": "pi-rpc", "state": state,
+            "started_at": "2020-01-01T00:00:00Z", "cmd": ["pi", "--mode", "rpc"]})
+    };
+    let listed = |d: &Value, id: &str| sessions(d).iter().any(|r| r["id"] == id);
+
+    let sent = Instant::now();
+    t.send(
+        "local",
+        json!({"type": "snapshot", "sessions": [row("a", "running")]}),
+    );
+    let d = wait("the local list", &|d| listed(d, "a"));
+    assert!(
+        sent.elapsed() < super::LIST_COALESCE / 2,
+        "a host's first list is not held back ({:?})",
+        sent.elapsed()
+    );
+    assert_eq!(
+        d["hosts"],
+        json!(["local"]),
+        "`babysit hosts` has not answered"
+    );
+    assert_eq!(d["deck"]["list_loaded"], false);
+
+    t.hosts_released.store(true, Ordering::SeqCst);
+    t.send(
+        "ts://h1",
+        json!({"type": "snapshot", "sessions": [row("b", "running")]}),
+    );
+    let d = wait("the list of h1", &|d| listed(d, "b"));
+    assert_eq!(d["deck"]["list_loaded"], false, "h2 has not reported");
+    t.end("ts://h2");
+    let d = wait("every host", &|d| d["deck"]["list_loaded"] == true);
+    assert!(
+        d["deck"]["list_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("event stream ended")),
+        "{d:#}"
+    );
+    assert!(listed(&d, "a") && listed(&d, "b"));
+
+    // A later change is applied after the others it may come with.
+    let sent = Instant::now();
+    t.send(
+        "local",
+        json!({"type": "changed", "session": row("a", "exited")}),
+    );
+    wait("the change", &|d| !listed(d, "a"));
+    assert!(sent.elapsed() >= super::LIST_COALESCE / 2);
+}

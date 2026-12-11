@@ -5,6 +5,9 @@
 //! left out), and the other keys of an object holding one are `set` one by
 //! one, so a streaming transcript only sends its last item.
 
+use std::collections::HashMap;
+use std::hash::Hash;
+
 use serde_json::{Map, Value};
 
 use super::protocol::Op;
@@ -19,7 +22,9 @@ pub fn diff(old: &Value, new: &Value) -> Vec<Op> {
     ops
 }
 
-fn diff_at(path: &str, old: &Value, new: &Value, ops: &mut Vec<Op>) {
+/// The ops that turn `old` into `new` at `path` (see [`diff`]), appended to
+/// `ops`.
+pub fn diff_at(path: &str, old: &Value, new: &Value, ops: &mut Vec<Op>) {
     if LIST_PATHS.contains(&path)
         && let (Value::Array(a), Value::Array(b)) = (old, new)
     {
@@ -78,6 +83,88 @@ pub fn splice(path: &str, old: &[Value], new: &[Value]) -> Option<Op> {
         start: prefix,
         delete: old.len() - prefix - suffix,
         insert: new[prefix..new.len() - suffix].to_vec(),
+    })
+}
+
+/// What [`splice`] gives for the list `old` and a new list known by row ids,
+/// without building the rows that did not change. Rows with equal ids are
+/// equal (the caller's promise; `None` matches nothing), and `make(i)`
+/// builds row `i` of the new list. Rows are built only where the ids
+/// differ, and reused (moved) when they only moved. `old` and `old_ids`
+/// become the new list.
+pub fn splice_rows<I: Copy + Eq + Hash>(
+    path: &str,
+    old: &mut Vec<Value>,
+    old_ids: &mut Vec<Option<I>>,
+    new_ids: &[I],
+    mut make: impl FnMut(usize) -> Value,
+) -> Option<Op> {
+    assert_eq!(old.len(), old_ids.len(), "one id per row");
+    let (n_old, n_new) = (old.len(), new_ids.len());
+    // New rows built while comparing, by index.
+    let mut built: HashMap<usize, Value> = HashMap::new();
+    // Where each old id is (made when first needed).
+    let mut old_at: Option<HashMap<I, usize>> = None;
+    // Old row `o` equals new row `n`. Rows equal by value take the new id.
+    let mut same = |o: usize, n: usize, old: &[Value], old_ids: &mut [Option<I>]| {
+        let id = new_ids[n];
+        if old_ids[o] == Some(id) {
+            return true;
+        }
+        let at = old_at.get_or_insert_with(|| {
+            old_ids
+                .iter()
+                .enumerate()
+                .filter_map(|(i, id)| id.map(|id| (id, i)))
+                .collect()
+        });
+        // A row that moved is compared as it was; others are built.
+        let equal = match at.get(&id) {
+            Some(&p) => old[p] == old[o],
+            None => *built.entry(n).or_insert_with(|| make(n)) == old[o],
+        };
+        if equal {
+            old_ids[o] = Some(id);
+        }
+        equal
+    };
+    let min = n_old.min(n_new);
+    let mut prefix = 0;
+    while prefix < min && same(prefix, prefix, old, old_ids) {
+        prefix += 1;
+    }
+    if prefix == n_old && prefix == n_new {
+        return None;
+    }
+    let mut suffix = 0;
+    while suffix < min - prefix && same(n_old - 1 - suffix, n_new - 1 - suffix, old, old_ids) {
+        suffix += 1;
+    }
+    let (old_end, new_end) = (n_old - suffix, n_new - suffix);
+    let mut moved: HashMap<I, usize> = (prefix..old_end)
+        .filter_map(|o| old_ids[o].map(|id| (id, o)))
+        .collect();
+    let mut insert = Vec::with_capacity(new_end - prefix);
+    for (n, id) in new_ids.iter().enumerate().take(new_end).skip(prefix) {
+        let v = match built.remove(&n) {
+            Some(v) => v,
+            None => match moved.remove(id) {
+                Some(o) => std::mem::take(&mut old[o]),
+                None => make(n),
+            },
+        };
+        insert.push(v);
+    }
+    old.splice(prefix..old_end, insert.iter().cloned());
+    old_ids.splice(
+        prefix..old_end,
+        new_ids[prefix..new_end].iter().map(|i| Some(*i)),
+    );
+    Some(Op::Splice {
+        path: path.to_owned(),
+        start: prefix,
+        delete: old_end - prefix,
+        insert,
     })
 }
 
@@ -325,6 +412,58 @@ mod tests {
             &json!({"current": {"items": []}}),
         );
         round_trip(&Value::Null, &json!({"a": {"b/c~": 1}}));
+    }
+
+    /// `splice_rows` gives the op of `splice` and the new list, building
+    /// only rows whose ids changed.
+    #[test]
+    fn splice_rows_equals_splice() {
+        // Rows by id: (key, revision); the value shows the key and a text
+        // that differs per revision unless the revision is even (then two
+        // revisions can have equal values).
+        let value = |(k, r): (u64, u64)| json!({"key": k, "t": if r % 2 == 0 { 0 } else { r }});
+        type Rows = Vec<(u64, u64)>;
+        let cases: Vec<(Rows, Rows)> = vec![
+            (vec![], vec![]),
+            (vec![], vec![(1, 1), (2, 1)]),
+            (vec![(1, 1), (2, 1)], vec![]),
+            (vec![(1, 1), (2, 1)], vec![(1, 1), (2, 1)]),
+            // The last row changed, or one was appended.
+            (vec![(1, 1), (2, 1)], vec![(1, 1), (2, 3)]),
+            (vec![(1, 1), (2, 1)], vec![(1, 1), (2, 1), (3, 1)]),
+            // A new revision with an equal value: no op.
+            (vec![(1, 1), (2, 2)], vec![(1, 1), (2, 4)]),
+            // A middle row changed, or was removed.
+            (vec![(1, 1), (2, 1), (3, 1)], vec![(1, 1), (2, 5), (3, 1)]),
+            (vec![(1, 1), (2, 1), (3, 1)], vec![(1, 1), (3, 1)]),
+            // Prepended (load earlier) and replaced.
+            (vec![(5, 1), (6, 1)], vec![(1, 1), (2, 1), (5, 1), (6, 1)]),
+            (vec![(5, 1), (6, 1)], vec![(7, 1), (5, 1), (6, 3)]),
+            (vec![(1, 1), (2, 1)], vec![(3, 1), (4, 1)]),
+        ];
+        for (old_ids, new_ids) in cases {
+            let old: Vec<Value> = old_ids.iter().map(|i| value(*i)).collect();
+            let new: Vec<Value> = new_ids.iter().map(|i| value(*i)).collect();
+            let expected = splice("/l", &old, &new);
+            for known in [true, false] {
+                let mut rows = old.clone();
+                // Unknown ids (after a change of the fields) match nothing.
+                let mut ids: Vec<Option<(u64, u64)>> =
+                    old_ids.iter().map(|i| known.then_some(*i)).collect();
+                let mut made = 0;
+                let op = splice_rows("/l", &mut rows, &mut ids, &new_ids, |i| {
+                    made += 1;
+                    value(new_ids[i])
+                });
+                assert_eq!(op, expected, "{old_ids:?} -> {new_ids:?}");
+                assert_eq!(rows, new);
+                assert_eq!(ids, new_ids.iter().map(|i| Some(*i)).collect::<Vec<_>>());
+                if known {
+                    let changed = new_ids.iter().filter(|i| !old_ids.contains(i)).count();
+                    assert_eq!(made, changed, "{old_ids:?} -> {new_ids:?}");
+                }
+            }
+        }
     }
 
     #[test]
