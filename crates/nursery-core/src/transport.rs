@@ -81,12 +81,22 @@ impl SessionInfo {
     pub fn from_value(raw: Value) -> Result<Self> {
         let s = |k: &str| raw.get(k).and_then(Value::as_str).map(str::to_owned);
         let id = s("id").ok_or_else(|| anyhow!("list row without id: {raw}"))?;
+        let alive = raw.get("alive").and_then(Value::as_bool);
+        // babysit keeps `running` for a session whose owner process died
+        // (`alive: false`); its CLI shows it as `dead`.
+        let state = match s("state") {
+            Some(st) if (st == "running" || st == "starting") && alive == Some(false) => {
+                "dead".to_owned()
+            }
+            Some(st) => st,
+            None => "unknown".to_owned(),
+        };
         Ok(Self {
             host: s("host").unwrap_or_else(|| "local".to_owned()),
             id,
             namespace: s("namespace"),
-            state: s("state").unwrap_or_else(|| "unknown".to_owned()),
-            alive: raw.get("alive").and_then(Value::as_bool),
+            state,
+            alive,
             exit_code: raw.get("exit_code").and_then(Value::as_i64),
             started_at: s("started_at"),
             cwd: s("cwd"),
@@ -634,6 +644,22 @@ mod tests {
         let stopped = rows.iter().find(|r| r.state == "killed").unwrap();
         assert_eq!(stopped.alive, Some(false));
         assert!(stopped.exit_code.is_some());
+    }
+
+    #[test]
+    fn sessions_with_a_dead_owner_are_dead() {
+        let row = |state: &str, alive: Value| {
+            SessionInfo::from_value(serde_json::json!({"id": "x", "state": state, "alive": alive}))
+                .unwrap()
+        };
+        for st in ["running", "starting"] {
+            let r = row(st, Value::Bool(false));
+            assert_eq!(r.state, "dead");
+            assert!(!r.is_running());
+        }
+        assert_eq!(row("running", Value::Bool(true)).state, "running");
+        assert_eq!(row("running", Value::Null).state, "running");
+        assert_eq!(row("exited", Value::Bool(false)).state, "exited");
     }
 
     #[test]

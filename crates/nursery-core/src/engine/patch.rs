@@ -1,0 +1,353 @@
+//! Patches between two revisions of the data model.
+//!
+//! Every top-level key that changed is `set`, except the lists in
+//! [`LIST_PATHS`]: they are `splice`d (the unchanged prefix and suffix are
+//! left out), and the other keys of an object holding one are `set` one by
+//! one, so a streaming transcript only sends its last item.
+
+use serde_json::{Map, Value};
+
+use super::protocol::Op;
+
+/// Lists that are spliced rather than set.
+pub const LIST_PATHS: [&str; 3] = ["/current/items", "/sessions", "/log/lines"];
+
+/// The ops that turn `old` into `new`.
+pub fn diff(old: &Value, new: &Value) -> Vec<Op> {
+    let mut ops = Vec::new();
+    diff_at("", old, new, &mut ops);
+    ops
+}
+
+fn diff_at(path: &str, old: &Value, new: &Value, ops: &mut Vec<Op>) {
+    if LIST_PATHS.contains(&path)
+        && let (Value::Array(a), Value::Array(b)) = (old, new)
+    {
+        ops.extend(splice(path, a, b));
+        return;
+    }
+    let holds_list = path.is_empty()
+        || LIST_PATHS.iter().any(|l| {
+            l.len() > path.len() && l.starts_with(path) && l[path.len()..].starts_with('/')
+        });
+    if holds_list && let (Value::Object(a), Value::Object(b)) = (old, new) {
+        diff_objects(path, a, b, ops);
+        return;
+    }
+    if old != new {
+        ops.push(Op::Set {
+            path: path.to_owned(),
+            value: new.clone(),
+        });
+    }
+}
+
+fn diff_objects(path: &str, old: &Map<String, Value>, new: &Map<String, Value>, ops: &mut Vec<Op>) {
+    for (k, v) in new {
+        let p = format!("{path}/{}", escape(k));
+        match old.get(k) {
+            Some(o) => diff_at(&p, o, v, ops),
+            None => ops.push(Op::Set {
+                path: p,
+                value: v.clone(),
+            }),
+        }
+    }
+    for k in old.keys().filter(|k| !new.contains_key(*k)) {
+        ops.push(Op::Remove {
+            path: format!("{path}/{}", escape(k)),
+        });
+    }
+}
+
+/// The splice from `old` to `new`, without their common prefix and suffix;
+/// `None` when they are equal.
+pub fn splice(path: &str, old: &[Value], new: &[Value]) -> Option<Op> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    if prefix == old.len() && prefix == new.len() {
+        return None;
+    }
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    Some(Op::Splice {
+        path: path.to_owned(),
+        start: prefix,
+        delete: old.len() - prefix - suffix,
+        insert: new[prefix..new.len() - suffix].to_vec(),
+    })
+}
+
+/// A JSON pointer token.
+fn escape(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
+}
+
+fn unescape(token: &str) -> String {
+    token.replace("~1", "/").replace("~0", "~")
+}
+
+/// The parent of the value at `path` (objects are created on the way) and
+/// the last token.
+fn parent<'a>(data: &'a mut Value, path: &str) -> Result<(&'a mut Value, String), String> {
+    let Some(rest) = path.strip_prefix('/') else {
+        return Err(format!("bad path `{path}`"));
+    };
+    let mut tokens: Vec<String> = rest.split('/').map(unescape).collect();
+    let last = tokens.pop().unwrap_or_default();
+    let mut at = data;
+    for t in tokens {
+        if !at.is_object() {
+            *at = Value::Object(Map::new());
+        }
+        at = at
+            .as_object_mut()
+            .expect("object")
+            .entry(t)
+            .or_insert(Value::Null);
+    }
+    if !at.is_object() {
+        *at = Value::Object(Map::new());
+    }
+    Ok((at, last))
+}
+
+/// Applies one op to `data`.
+pub fn apply(data: &mut Value, op: &Op) -> Result<(), String> {
+    match op {
+        Op::Set { path, value } if path.is_empty() => *data = value.clone(),
+        Op::Set { path, value } => {
+            let (p, key) = parent(data, path)?;
+            p.as_object_mut()
+                .expect("object")
+                .insert(key, value.clone());
+        }
+        Op::Remove { path } => {
+            let (p, key) = parent(data, path)?;
+            p.as_object_mut().expect("object").remove(&key);
+        }
+        Op::Splice {
+            path,
+            start,
+            delete,
+            insert,
+        } => {
+            let list = data
+                .pointer_mut(path)
+                .and_then(Value::as_array_mut)
+                .ok_or_else(|| format!("splice: no list at `{path}`"))?;
+            splice_vec(list, *start, *delete, insert)?;
+        }
+    }
+    Ok(())
+}
+
+/// Replaces `delete` items of `list` from `start` with `insert`.
+pub fn splice_vec(
+    list: &mut Vec<Value>,
+    start: usize,
+    delete: usize,
+    insert: &[Value],
+) -> Result<(), String> {
+    let end = start
+        .checked_add(delete)
+        .filter(|e| *e <= list.len())
+        .ok_or_else(|| format!("splice {start}+{delete} out of range ({})", list.len()))?;
+    list.splice(start..end, insert.iter().cloned());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn items(keys: &[u64]) -> Vec<Value> {
+        keys.iter()
+            .map(|k| json!({"key": k, "text": format!("t{k}")}))
+            .collect()
+    }
+
+    fn path_of(op: &Op) -> &str {
+        match op {
+            Op::Set { path, .. } | Op::Remove { path } | Op::Splice { path, .. } => path,
+        }
+    }
+
+    /// `diff` followed by `apply` gives `new`. The ops, by path (map order
+    /// depends on serde_json's `preserve_order`).
+    fn round_trip(old: &Value, new: &Value) -> Vec<Op> {
+        let mut ops = diff(old, new);
+        let mut v = old.clone();
+        for op in &ops {
+            apply(&mut v, op).unwrap();
+        }
+        assert_eq!(&v, new, "ops: {ops:#?}");
+        ops.sort_by(|a, b| path_of(a).cmp(path_of(b)));
+        ops
+    }
+
+    #[test]
+    fn unchanged_data_has_no_ops() {
+        let d = json!({"session": {"open": false}, "sessions": items(&[1, 2]),
+            "current": {"items": items(&[1]), "streaming": false}});
+        assert!(diff(&d, &d).is_empty());
+    }
+
+    #[test]
+    fn top_level_keys_are_set() {
+        let old = json!({"session": {"open": false, "id": ""}, "hosts": ["local"], "gone": 1});
+        let new = json!({"session": {"open": true, "id": "s"}, "hosts": ["local"], "added": 2});
+        let ops = round_trip(&old, &new);
+        assert_eq!(
+            ops,
+            [
+                Op::Set {
+                    path: "/added".into(),
+                    value: json!(2)
+                },
+                Op::Remove {
+                    path: "/gone".into()
+                },
+                Op::Set {
+                    path: "/session".into(),
+                    value: json!({"open": true, "id": "s"})
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn lists_are_spliced_from_the_common_prefix() {
+        // Appended.
+        let old = json!({"sessions": items(&[1, 2])});
+        let new = json!({"sessions": items(&[1, 2, 3, 4])});
+        assert_eq!(
+            round_trip(&old, &new),
+            [Op::Splice {
+                path: "/sessions".into(),
+                start: 2,
+                delete: 0,
+                insert: items(&[3, 4])
+            }]
+        );
+        // The last item changed (a streaming message).
+        let mut changed = items(&[1, 2, 3]);
+        changed[2]["text"] = json!("more");
+        let ops = round_trip(
+            &json!({"current": {"items": items(&[1, 2, 3]), "streaming": true}}),
+            &json!({"current": {"items": changed.clone(), "streaming": true}}),
+        );
+        assert_eq!(
+            ops,
+            [Op::Splice {
+                path: "/current/items".into(),
+                start: 2,
+                delete: 1,
+                insert: vec![changed[2].clone()]
+            }]
+        );
+        // A middle item changed: the common suffix is left out too.
+        let mut mid = items(&[1, 2, 3]);
+        mid[1]["text"] = json!("x");
+        assert_eq!(
+            round_trip(
+                &json!({"sessions": items(&[1, 2, 3])}),
+                &json!({"sessions": mid.clone()})
+            ),
+            [Op::Splice {
+                path: "/sessions".into(),
+                start: 1,
+                delete: 1,
+                insert: vec![mid[1].clone()]
+            }]
+        );
+        // Shortened, emptied and filled.
+        round_trip(
+            &json!({"sessions": items(&[1, 2, 3])}),
+            &json!({"sessions": items(&[1])}),
+        );
+        round_trip(
+            &json!({"sessions": items(&[1, 2])}),
+            &json!({"sessions": []}),
+        );
+        round_trip(
+            &json!({"sessions": []}),
+            &json!({"sessions": items(&[5, 6])}),
+        );
+        // Prepended (load earlier): everything after the common prefix.
+        round_trip(
+            &json!({"current": {"items": items(&[0, 1, 2])}}),
+            &json!({"current": {"items": items(&[0, 7, 8, 1, 2])}}),
+        );
+    }
+
+    #[test]
+    fn other_keys_next_to_a_list_are_set_alone() {
+        let old = json!({"current": {"items": items(&[1]), "streaming": false, "queue": {"n": 0}},
+            "log": {"lines": [], "count": 0}});
+        let new = json!({"current": {"items": items(&[1]), "streaming": true, "queue": {"n": 0}},
+            "log": {"lines": [{"key": 0, "text": "a"}], "count": 1}});
+        let ops = round_trip(&old, &new);
+        assert_eq!(
+            ops,
+            [
+                Op::Set {
+                    path: "/current/streaming".into(),
+                    value: json!(true)
+                },
+                Op::Set {
+                    path: "/log/count".into(),
+                    value: json!(1)
+                },
+                Op::Splice {
+                    path: "/log/lines".into(),
+                    start: 0,
+                    delete: 0,
+                    insert: vec![json!({"key": 0, "text": "a"})]
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_list_that_is_not_a_list_is_set() {
+        let ops = round_trip(
+            &json!({"sessions": null}),
+            &json!({"sessions": items(&[1])}),
+        );
+        assert!(matches!(&ops[..], [Op::Set { path, .. }] if path == "/sessions"));
+        round_trip(
+            &json!({"current": null}),
+            &json!({"current": {"items": []}}),
+        );
+        round_trip(&Value::Null, &json!({"a": {"b/c~": 1}}));
+    }
+
+    #[test]
+    fn bad_ops_are_errors() {
+        let mut v = json!({"sessions": items(&[1])});
+        let out_of_range = Op::Splice {
+            path: "/sessions".into(),
+            start: 1,
+            delete: 1,
+            insert: vec![],
+        };
+        assert!(apply(&mut v, &out_of_range).is_err());
+        let no_list = Op::Splice {
+            path: "/nope".into(),
+            start: 0,
+            delete: 0,
+            insert: vec![],
+        };
+        assert!(apply(&mut v, &no_list).is_err());
+        let bad_path = Op::Set {
+            path: "nope".into(),
+            value: json!(1),
+        };
+        assert!(apply(&mut v, &bad_path).is_err());
+    }
+}

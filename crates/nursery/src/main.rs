@@ -23,8 +23,9 @@ use nursery_core::sync::ConnState;
 use nursery_core::transport::{CliTransport, SessionRef, SharedTransport, parse_list};
 use nursery_core::ui;
 
-use deck::{Connection, DeckView};
+use deck::DeckView;
 use definition::DefinitionStore;
+use nursery_core::engine::{self, Connection, Engine};
 
 actions!(nursery, [Quit]);
 
@@ -232,12 +233,13 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                 move |window, cx| {
                     cx.new(|cx| {
                         let state = definition::config_dir().join("state.json");
-                        let mut v = DeckView::new(first, Some(transport), Some(state), window, cx);
+                        let engine = Engine::spawn(transport, Some(state));
+                        let mut v = DeckView::new(first, Some(engine), window, cx);
                         if !first_errors.is_empty() {
                             v.set_ui_errors(first_errors, cx);
                         }
                         if let Some(session) = preselect {
-                            v.open_when_listed(session, cx);
+                            v.open_session(session, cx);
                         }
                         v
                     })
@@ -351,11 +353,11 @@ fn ui_render(
             cx,
             move |window, cx| {
                 cx.new(|cx| {
-                    let mut v = DeckView::new(definition, None, None, window, cx);
-                    v.show_transcript(connection, transcript, cx);
-                    if let Some(rows) = session_rows {
-                        v.set_sessions(Ok(rows), cx);
-                    }
+                    let mut v = DeckView::new(definition, None, window, cx);
+                    v.show_data(
+                        engine::render_data(connection, transcript, session_rows),
+                        cx,
+                    );
                     v
                 })
             },
