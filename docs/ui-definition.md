@@ -61,6 +61,26 @@ refused.
   a template). The app saves the width by node `id` in
   `~/.config/nursery/window.json` when a drag ends and applies it at the
   next start, clamped to the node's limits.
+- **Dropping files**: a `row`, `column` or `scroll` in `layout` can have
+  `"drop_files": "<textarea id>"`. Files dropped onto it (e.g. from
+  Finder) are inserted into that textarea at its cursor as absolute paths,
+  separated by spaces and single-quoted for a shell where needed, and the
+  textarea gets focus; the container is tinted while files are dragged
+  over it. Nothing is inserted while the textarea is hidden or disabled.
+  `ui check` reports an id that is not a textarea of `layout`, and
+  `drop_files` inside a template. The default definition drops onto its
+  `main` column, into the composer.
+- **The composer**: the first textarea with `autofocus` has keyboard focus
+  whenever it is shown and enabled, no sheet (and no image preview) is
+  open and no other textarea has focus; printable keys typed while focus
+  is outside text fields go into it. Return runs its `submit`; ⇧Return and
+  ⌥Return insert a line break.
+- **Selectable text**: `text`, `markdown` and `raw_json` can be selected
+  and copied (⌘C), except inside a `pressable`. A collapsible's header
+  toggles on a click, not on a drag that selects its text.
+- **Images**: clicking an image of an `images` node opens it in the
+  window's preview sheet (Esc, a click outside or its close button closes
+  it).
 - **Roles, not values**: appearance is chosen by role names (text `style`,
   `surface`, `tint`, button and textarea variants, `symbol`); see
   [design.md](design.md). There are no colors or font sizes in a definition.

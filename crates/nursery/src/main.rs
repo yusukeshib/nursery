@@ -232,6 +232,15 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                     items: vec![MenuItem::action("New Session…", deck::NewSessionSheet)],
                     disabled: false,
                 },
+                Menu {
+                    name: "View".into(),
+                    items: vec![
+                        MenuItem::action("Make Text Bigger", deck::MakeTextBigger),
+                        MenuItem::action("Make Text Smaller", deck::MakeTextSmaller),
+                        MenuItem::action("Make Text Normal Size", deck::MakeTextNormalSize),
+                    ],
+                    disabled: false,
+                },
             ]);
             cx.on_window_closed(|cx, _| cx.quit()).detach();
             let cli = CliTransport::new();
@@ -252,6 +261,10 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                 WindowBounds::Windowed(Bounds::centered(None, size(px(1200.), px(820.)), cx))
             });
             let saved_widths = saved.widths;
+            if let Some(size) = saved.text_size {
+                // Before the window: its theme takes the size.
+                cx.set_global(style::TextSize::clamped(size));
+            }
             let opening = gpui_kit::open_window(
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
@@ -280,8 +293,8 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                         // Remember where the window is and the widths of
                         // resizable containers for the next start.
                         v.keep_window_state(window_path, saved_widths);
-                        cx.observe_window_bounds(window, |v: &mut DeckView, window, _| {
-                            v.save_window_state(window);
+                        cx.observe_window_bounds(window, |v: &mut DeckView, window, cx| {
+                            v.save_window_state(window, cx);
                         })
                         .detach();
                         v

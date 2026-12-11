@@ -4,12 +4,17 @@
 //! engine's data model `$` from its events, and sends it resolved actions.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use futures::StreamExt as _;
-use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::input::{
+    Delete, Enter, InputEvent, MoveToNextWord, MoveToPreviousWord, TextareaState,
+};
 use gpui_kit::component::select::{SelectEvent, SelectState};
+use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::*;
 use nursery_core::engine::{Action, EngineHandle, Event, Op, patch};
 use nursery_core::transport::SessionRef;
@@ -22,7 +27,7 @@ use nursery_core::ui::{
 use serde_json::{Value, json};
 
 use crate::interpret::{Env, render_node};
-use crate::style::{self, Accent, Palette, UI_FONT};
+use crate::style::{self, Accent, Palette, TextSize, UI_FONT};
 use crate::window_state;
 
 actions!(
@@ -36,16 +41,61 @@ actions!(
         AbortRun,
         /// Focus the sidebar filter (⌘F).
         FocusFilter,
+        /// One text size step up (⌘+).
+        MakeTextBigger,
+        /// One text size step down (⌘-).
+        MakeTextSmaller,
+        /// The default text size (⌘0).
+        MakeTextNormalSize,
+        /// Readline ⌃K: cut to the end of the line into the kill buffer.
+        KillToEndOfLine,
+        /// Readline ⌃U: cut to the start of the line into the kill buffer.
+        KillToStartOfLine,
+        /// Readline ⌃W: cut the word before the cursor into the kill buffer.
+        KillWordBackward,
+        /// Readline ⌃Y: insert the kill buffer.
+        Yank,
     ]
 );
 
-/// Key bindings of the deck window.
+/// GPUI Kit's key context of text fields.
+const INPUT_CONTEXT: &str = "Input";
+/// GPUI Kit's key context of a (Markdown) text view.
+const TEXT_VIEW_CONTEXT: &str = "TextView";
+
+/// Key bindings of the deck window. Call after `gpui_kit::init`: the
+/// readline keys here replace GPUI Kit's bindings of the same keys.
 pub fn bind_keys(cx: &mut App) {
+    let input = Some(INPUT_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("cmd-n", NewSessionSheet, None),
         KeyBinding::new("escape", Dismiss, None),
         KeyBinding::new("cmd-.", AbortRun, None),
         KeyBinding::new("cmd-f", FocusFilter, None),
+        KeyBinding::new("cmd-=", MakeTextBigger, None),
+        KeyBinding::new("cmd-+", MakeTextBigger, None),
+        KeyBinding::new("cmd-shift-=", MakeTextBigger, None),
+        KeyBinding::new("cmd--", MakeTextSmaller, None),
+        KeyBinding::new("cmd-0", MakeTextNormalSize, None),
+        // Readline keys GPUI Kit's text fields lack on macOS (it binds
+        // ⌃A/E/B/F/H; ⌃K deletes without keeping the text, so it is
+        // replaced to feed ⌃Y).
+        KeyBinding::new("ctrl-k", KillToEndOfLine, input),
+        KeyBinding::new("ctrl-u", KillToStartOfLine, input),
+        KeyBinding::new("ctrl-w", KillWordBackward, input),
+        KeyBinding::new("ctrl-y", Yank, input),
+        KeyBinding::new("ctrl-d", Delete, input),
+        KeyBinding::new("alt-b", MoveToPreviousWord, input),
+        KeyBinding::new("alt-f", MoveToNextWord, input),
+        // ⌥Return inserts a line break, as ⇧Return does.
+        KeyBinding::new(
+            "alt-enter",
+            Enter {
+                secondary: false,
+                shift: true,
+            },
+            input,
+        ),
     ]);
 }
 
@@ -107,6 +157,10 @@ pub struct DeckView {
     widths: Rc<HashMap<String, f32>>,
     /// The edge drag in progress.
     resizing: Option<Resize>,
+    /// The image shown in the preview sheet, while it is open.
+    preview: Option<Preview>,
+    /// The text ⌃K, ⌃U and ⌃W cut last, for ⌃Y.
+    kill_buffer: String,
     /// `window.json`, where the bounds and `widths` are saved (`None` in
     /// `ui render` and tests).
     window_state: Option<PathBuf>,
@@ -114,6 +168,12 @@ pub struct DeckView {
     focus_handle: FocusHandle,
     _events: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// An image shown in the preview sheet: the image and its size in pixels.
+pub struct Preview {
+    image: Arc<Image>,
+    size: Option<(f32, f32)>,
 }
 
 /// A drag on the right edge of a `resizable` container.
@@ -177,6 +237,8 @@ impl DeckView {
             hovered: None,
             widths: Rc::new(HashMap::new()),
             resizing: None,
+            preview: None,
+            kill_buffer: String::new(),
             window_state: None,
             accent,
             focus_handle: cx.focus_handle(),
@@ -493,10 +555,12 @@ impl DeckView {
         self.window_state = Some(path);
     }
 
-    /// Saves the window bounds and container widths.
-    pub fn save_window_state(&self, window: &Window) {
+    /// Saves the window bounds, container widths and text size.
+    pub fn save_window_state(&self, window: &Window, cx: &App) {
         if let Some(path) = &self.window_state {
-            window_state::save(path, window.window_bounds(), &self.widths);
+            let size = TextSize::global(cx);
+            let size = (!size.is_default()).then_some(size.0);
+            window_state::save(path, window.window_bounds(), &self.widths, size);
         }
     }
 
@@ -537,7 +601,7 @@ impl DeckView {
             return;
         };
         if r.changed {
-            self.save_window_state(window);
+            self.save_window_state(window, cx);
         }
         cx.notify();
     }
@@ -703,7 +767,7 @@ impl DeckView {
             }
             Ok(UiAction::CancelNewSession) => {
                 self.new_session_host = None;
-                self.compose();
+                self.sheet_closed(window, cx);
                 return cx.notify();
             }
             Ok(UiAction::BeginRename(session)) => {
@@ -711,12 +775,12 @@ impl DeckView {
             }
             Ok(UiAction::CancelRename) => {
                 self.rename_target = None;
-                self.compose();
+                self.sheet_closed(window, cx);
                 return cx.notify();
             }
             Ok(UiAction::RenameSession { session, title }) => {
                 self.rename_target = None;
-                self.compose();
+                self.sheet_closed(window, cx);
                 Action::RenameSession {
                     host: session.host,
                     id: session.id,
@@ -751,7 +815,7 @@ impl DeckView {
             },
             Ok(UiAction::NewSession { host, cwd }) => {
                 self.new_session_host = None;
-                self.compose();
+                self.sheet_closed(window, cx);
                 Action::NewSession { host, cwd }
             }
             Ok(UiAction::ToggleHost(host)) => Action::ToggleHost { host },
@@ -890,10 +954,18 @@ impl DeckView {
         self.begin_new_session(host, window, cx);
     }
 
+    /// A sheet closed: its field (hidden now) gives up focus, which goes
+    /// back to the composer on the next render.
+    fn sheet_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        self.compose();
+    }
+
     fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.new_session_host.take().is_some() | self.rename_target.take().is_some() {
-            window.focus(&self.focus_handle, cx);
-            self.compose();
+        if self.preview.is_some() {
+            self.close_preview(window, cx);
+        } else if self.new_session_host.take().is_some() | self.rename_target.take().is_some() {
+            self.sheet_closed(window, cx);
             cx.notify();
         } else {
             cx.propagate();
@@ -931,6 +1003,359 @@ impl DeckView {
         if let Some(state) = search {
             state.update(cx, |s, cx| s.focus(window, cx));
         }
+    }
+
+    // -- Text size --------------------------------------------------------------
+
+    fn on_text_bigger(&mut self, _: &MakeTextBigger, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_text_size(TextSize::global(cx).bigger(), window, cx);
+    }
+
+    fn on_text_smaller(
+        &mut self,
+        _: &MakeTextSmaller,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_text_size(TextSize::global(cx).smaller(), window, cx);
+    }
+
+    fn on_text_normal(
+        &mut self,
+        _: &MakeTextNormalSize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_text_size(TextSize::default(), window, cx);
+    }
+
+    /// Sets the text size of the window, remeasures the lists and saves it.
+    pub fn set_text_size(&mut self, size: TextSize, window: &mut Window, cx: &mut Context<Self>) {
+        if size == TextSize::global(cx) {
+            return;
+        }
+        style::set_text_size(size, cx);
+        for entry in self.lists.values() {
+            let n = entry.state.item_count();
+            if n > 0 {
+                entry.state.remeasure_items(0..n);
+            }
+        }
+        self.save_window_state(window, cx);
+        window.refresh();
+        cx.notify();
+    }
+
+    // -- Composer focus -------------------------------------------------------
+
+    /// The composer (the first `autofocus` textarea) while it can take
+    /// focus: shown and enabled, with no sheet and no preview open.
+    fn composer(&self, cx: &App) -> Option<Entity<TextareaState>> {
+        if self.preview.is_some() {
+            return None;
+        }
+        let input = self.input_values(cx);
+        let scope = Scope::new(&self.data).with_input(&input);
+        if sheet_shown(&self.definition.layout, scope) {
+            return None;
+        }
+        let mut shown = Vec::new();
+        shown_textareas(&self.definition.layout, scope, &mut shown);
+        let (id, props) = shown.into_iter().find(|(_, p)| p.autofocus)?;
+        let disabled = props
+            .disabled
+            .as_ref()
+            .is_some_and(|d| path::condition(d, scope));
+        if disabled {
+            return None;
+        }
+        self.inputs.get(&id).cloned()
+    }
+
+    /// Gives the composer focus when nothing else should have it: after a
+    /// session opened (`focus_pending`), or while focus is on the window
+    /// itself (at launch, after a sheet closed, after a click outside text
+    /// fields). A focused text field (the Filter, a sheet's field) keeps
+    /// it.
+    fn keep_composer_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = std::mem::take(&mut self.focus_pending);
+        if self.preview.is_some() {
+            if !self.focus_handle.is_focused(window) {
+                window.focus(&self.focus_handle, cx);
+            }
+            return;
+        }
+        let idle = self.focus_is_idle(window, cx);
+        match self.composer(cx) {
+            Some(state) if pending || idle => {
+                if !state.read(cx).focus_handle(cx).is_focused(window) {
+                    state.update(cx, |s, cx| s.focus(window, cx));
+                }
+            }
+            // Something must hold focus for key bindings (⌘N, Esc) to
+            // reach the deck.
+            _ if window.focused(cx).is_none() => window.focus(&self.focus_handle, cx),
+            _ => {}
+        }
+    }
+
+    /// Whether focus is somewhere that takes no typing: nowhere, the window
+    /// itself (after a click outside text fields or a closed sheet), or
+    /// selectable text (a Markdown view focuses itself when clicked). Not in
+    /// a text field, menu or other control.
+    fn focus_is_idle(&self, window: &Window, cx: &App) -> bool {
+        match window.focused(cx) {
+            None => true,
+            Some(f) if f == self.focus_handle => true,
+            Some(_) => window
+                .context_stack()
+                .last()
+                .is_some_and(|c| c.contains(TEXT_VIEW_CONTEXT)),
+        }
+    }
+
+    /// A printable key typed while focus is not in a text field (see
+    /// [`Self::focus_is_idle`]) goes to the composer.
+    fn on_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = &e.keystroke.modifiers;
+        if m.control || m.platform || m.function || !self.focus_is_idle(window, cx) {
+            return;
+        }
+        let Some(text) = e
+            .keystroke
+            .key_char
+            .as_deref()
+            .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+        else {
+            return;
+        };
+        let Some(state) = self.composer(cx) else {
+            return;
+        };
+        let text = text.to_owned();
+        state.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.replace(text, window, cx);
+        });
+        cx.stop_propagation();
+    }
+
+    // -- Readline keys --------------------------------------------------------
+
+    /// The textarea that has focus.
+    fn focused_input(&self, window: &Window, cx: &App) -> Option<Entity<TextareaState>> {
+        self.inputs
+            .values()
+            .find(|s| s.read(cx).focus_handle(cx).is_focused(window))
+            .cloned()
+    }
+
+    /// Cuts the selection, or else `kill`'s range from the cursor, of the
+    /// focused textarea into the kill buffer.
+    fn kill(&mut self, kill: Kill, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.focused_input(window, cx) else {
+            return cx.propagate();
+        };
+        let killed = state.update(cx, |s, cx| {
+            let text = s.value().to_string();
+            let selected = s.selected_range();
+            let range = if selected.is_empty() {
+                kill_range(&text, s.cursor(), kill)
+            } else {
+                selected
+            };
+            if range.is_empty() {
+                return None;
+            }
+            let killed = text.get(range.clone())?.to_owned();
+            s.set_selected_range(range, cx);
+            s.replace("", window, cx);
+            Some(killed)
+        });
+        if let Some(k) = killed {
+            self.kill_buffer = k;
+        }
+    }
+
+    fn on_kill_to_end(&mut self, _: &KillToEndOfLine, window: &mut Window, cx: &mut Context<Self>) {
+        self.kill(Kill::ToLineEnd, window, cx);
+    }
+
+    fn on_kill_to_start(
+        &mut self,
+        _: &KillToStartOfLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.kill(Kill::ToLineStart, window, cx);
+    }
+
+    fn on_kill_word(&mut self, _: &KillWordBackward, window: &mut Window, cx: &mut Context<Self>) {
+        self.kill(Kill::WordBackward, window, cx);
+    }
+
+    fn on_yank(&mut self, _: &Yank, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.focused_input(window, cx) else {
+            return cx.propagate();
+        };
+        if self.kill_buffer.is_empty() {
+            return;
+        }
+        let text = self.kill_buffer.clone();
+        state.update(cx, |s, cx| s.replace(text, window, cx));
+    }
+
+    // -- Dropped files --------------------------------------------------------
+
+    /// Inserts `paths` into the textarea `input` at its cursor (replacing
+    /// its selection), as words for a shell, and focuses it. Nothing
+    /// happens while it is hidden or disabled.
+    pub fn drop_paths(
+        &mut self,
+        input: &str,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() || self.preview.is_some() {
+            return;
+        }
+        let values = self.input_values(cx);
+        let scope = Scope::new(&self.data).with_input(&values);
+        let mut shown = Vec::new();
+        shown_textareas(&self.definition.layout, scope, &mut shown);
+        let Some((_, props)) = shown.into_iter().find(|(id, _)| id == input) else {
+            return;
+        };
+        if props
+            .disabled
+            .as_ref()
+            .is_some_and(|d| path::condition(d, scope))
+        {
+            return;
+        }
+        let Some(state) = self.inputs.get(input).cloned() else {
+            return;
+        };
+        let words = paths_text(paths);
+        state.update(cx, |s, cx| {
+            let text = s.value();
+            let start = s.selected_range().start;
+            let after_word = text[..start.min(text.len())]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_whitespace());
+            let insert = if after_word {
+                format!(" {words} ")
+            } else {
+                format!("{words} ")
+            };
+            s.focus(window, cx);
+            s.replace(insert, window, cx);
+        });
+        cx.notify();
+    }
+
+    // -- Image preview --------------------------------------------------------
+
+    /// Opens the preview sheet on `image` (`size` in pixels, when known).
+    pub fn open_preview(
+        &mut self,
+        image: Arc<Image>,
+        size: Option<(f32, f32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview = Some(Preview { image, size });
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Closes the preview sheet; the composer gets focus again.
+    pub fn close_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview.take().is_some() {
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn preview_open(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    /// The preview sheet: the image as large as fits the window, its aspect
+    /// kept, over a dimmed backdrop.
+    /// A click outside the image, the close button or Esc closes it.
+    fn render_preview(&self, p: &Preview, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        const MARGIN: f32 = 48.;
+        let pal = *Palette::global(cx);
+        let viewport = window.viewport_size();
+        let (max_w, max_h) = (
+            (f32::from(viewport.width) - 2. * MARGIN).max(40.),
+            (f32::from(viewport.height) - 2. * MARGIN).max(40.),
+        );
+        let image = img(p.image.clone()).rounded(px(style::RADIUS));
+        let image = match p.size {
+            Some((w, h)) if w > 0. && h > 0. => {
+                let scale = (max_w / w).min(max_h / h);
+                image.w(px(w * scale)).h(px(h * scale))
+            }
+            _ => image
+                .max_w(px(max_w))
+                .max_h(px(max_h))
+                .object_fit(ObjectFit::Contain),
+        };
+        let close = cx.listener(|v, _: &ClickEvent, window, cx| v.close_preview(window, cx));
+        let close_button = div()
+            .id("image-preview-close")
+            .absolute()
+            .top(px(16.))
+            .right(px(16.))
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(pal.window)
+            .border_1()
+            .border_color(pal.separator)
+            .shadow_sm()
+            .cursor_pointer()
+            .child(
+                Icon::new(IconName::Close)
+                    .with_size(px(14.))
+                    .text_color(pal.secondary),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|v, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                v.close_preview(window, cx)
+            }))
+            .test_support();
+        div()
+            .id("image-preview")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0., 0., 0., 0.55))
+            // Not a window move or a text selection under the sheet.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(close)
+            .child(
+                div()
+                    .id("image-preview-image")
+                    .shadow_lg()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(image),
+            )
+            .child(close_button)
+            .test_support()
+            .into_any_element()
     }
 
     // -- Widgets --------------------------------------------------------------
@@ -972,7 +1397,11 @@ impl DeckView {
                 &state,
                 window,
                 move |view, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter { .. } => view.submit(&input_id, window, cx),
+                    // ⇧Return (and ⌥Return) inserted a line break: GPUI Kit
+                    // reports the press all the same.
+                    InputEvent::PressEnter { shift: false, .. } => {
+                        view.submit(&input_id, window, cx)
+                    }
                     InputEvent::Change => view.input_changed(&input_id, window, cx),
                     _ => {}
                 },
@@ -1137,6 +1566,8 @@ impl DeckView {
             hovered: self.hovered.clone(),
             in_hover: false,
             widths: self.widths.clone(),
+            scale: TextSize::global(cx).scale(),
+            selectable: true,
         }
     }
 }
@@ -1238,7 +1669,103 @@ fn collect(
     }
 }
 
-/// Id of the first textarea inside a `sheet` node.
+/// What ⌃K, ⌃U and ⌃W cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kill {
+    /// To the end of the line; the line break when at the end.
+    ToLineEnd,
+    /// To the start of the line; the line break before when at the start.
+    ToLineStart,
+    /// The word before the cursor and the spaces after it (readline's
+    /// `unix-word-rubout`: words are separated by whitespace).
+    WordBackward,
+}
+
+/// The byte range of `text` that `kill` cuts with the cursor at `cursor`.
+fn kill_range(text: &str, cursor: usize, kill: Kill) -> Range<usize> {
+    let mut cursor = cursor.min(text.len());
+    while !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    match kill {
+        Kill::ToLineEnd => {
+            let end = text[cursor..].find('\n').map_or(text.len(), |i| cursor + i);
+            if end == cursor && cursor < text.len() {
+                cursor..cursor + 1
+            } else {
+                cursor..end
+            }
+        }
+        Kill::ToLineStart => {
+            let start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+            if start == cursor && cursor > 0 {
+                cursor - 1..cursor
+            } else {
+                start..cursor
+            }
+        }
+        Kill::WordBackward => {
+            let word_end = text[..cursor].trim_end().len();
+            let start = text[..word_end]
+                .char_indices()
+                .rev()
+                .find(|(_, c)| c.is_whitespace())
+                .map_or(0, |(i, c)| i + c.len_utf8());
+            start..cursor
+        }
+    }
+}
+
+/// Dropped files as text for the composer: absolute paths separated by
+/// spaces, each quoted for a shell when it needs to be (as pi's terminal
+/// interface receives dropped files).
+fn paths_text(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| shell_word(&p.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `s` as one shell word: as is when it has no whitespace or shell
+/// metacharacters, else in single quotes.
+fn shell_word(s: &str) -> String {
+    const SPECIAL: &str = "'\"\\$`!*?[](){}<>|&;";
+    if !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || SPECIAL.contains(c)) {
+        return s.to_owned();
+    }
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Whether `node` and its ancestors (the caller checked those) are shown.
+fn node_shown(node: &Node, scope: Scope<'_>) -> bool {
+    node.visible
+        .as_ref()
+        .is_none_or(|c| path::condition(c, scope))
+}
+
+/// Whether a `sheet` node of the layout is shown.
+fn sheet_shown(node: &Node, scope: Scope<'_>) -> bool {
+    if !node_shown(node, scope) {
+        return false;
+    }
+    matches!(node.kind, NodeKind::Sheet(_)) || node.children.iter().any(|c| sheet_shown(c, scope))
+}
+
+/// The textareas of the layout that are shown (with every ancestor), in
+/// layout order.
+fn shown_textareas(node: &Node, scope: Scope<'_>, out: &mut Vec<(String, TextareaProps)>) {
+    if !node_shown(node, scope) {
+        return;
+    }
+    if let NodeKind::Textarea(p) = &node.kind {
+        out.push((node.id.clone(), p.clone()));
+    }
+    for c in &node.children {
+        shown_textareas(c, scope, out);
+    }
+}
+
 /// The first textarea of the first `sheet` node shown in `scope`.
 fn sheet_textarea(node: &Node, scope: Scope<'_>) -> Option<String> {
     fn first_textarea(n: &Node) -> Option<String> {
@@ -1270,26 +1797,7 @@ fn session_title(data: &Value, session: &SessionRef) -> Option<String> {
 impl Render for DeckView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_selects(window, cx);
-        if self.focus_pending {
-            self.focus_pending = false;
-            let mut textareas = Vec::new();
-            collect(
-                &self.definition.layout,
-                &mut textareas,
-                &mut Vec::new(),
-                &mut Vec::new(),
-            );
-            let target = textareas
-                .iter()
-                .find(|(_, p)| p.autofocus)
-                .and_then(|(id, _)| self.inputs.get(id).cloned());
-            match target {
-                Some(state) => state.update(cx, |s, cx| s.focus(window, cx)),
-                // Something must hold focus for key bindings (⌘N, Esc) to
-                // reach the deck.
-                None => window.focus(&self.focus_handle, cx),
-            }
-        }
+        self.keep_composer_focus(window, cx);
         let title = match self.current_session() {
             Some(s) => format!("nursery — {} on {}", s.id, s.host),
             None => "nursery".to_owned(),
@@ -1312,10 +1820,30 @@ impl Render for DeckView {
             .on_action(cx.listener(Self::on_dismiss))
             .on_action(cx.listener(Self::on_abort_run))
             .on_action(cx.listener(Self::on_focus_filter))
+            .on_action(cx.listener(Self::on_text_bigger))
+            .on_action(cx.listener(Self::on_text_smaller))
+            .on_action(cx.listener(Self::on_text_normal))
+            .on_action(cx.listener(Self::on_kill_to_end))
+            .on_action(cx.listener(Self::on_kill_to_start))
+            .on_action(cx.listener(Self::on_kill_word))
+            .on_action(cx.listener(Self::on_yank))
+            .on_key_down(cx.listener(Self::on_key_down))
+            // After a click or a drag, see where focus went (a click outside
+            // text fields gives it back to the composer).
+            .capture_any_mouse_up(cx.listener(|_, _: &MouseUpEvent, _, cx| cx.notify()))
+            // A text field passes on the Return that submits it (it reports
+            // the press as `PressEnter`); taken here, so the key is not
+            // inserted as text as well.
+            .on_action(|_: &Enter, _, _| {})
             .font_family(UI_FONT)
-            .text_size(px(13.))
+            .text_size(px(13. * env.scale))
             .text_color(p.label)
             .child(render_node(&self.definition.layout, &env, cx))
+            .children(
+                self.preview
+                    .as_ref()
+                    .map(|preview| self.render_preview(preview, window, cx)),
+            )
             // The resize cursor stays while an edge is dragged, wherever the
             // pointer is.
             .children(self.resizing.is_some().then(|| {

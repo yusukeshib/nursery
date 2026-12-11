@@ -1,5 +1,5 @@
 //! The main window's position, size and state (`~/.config/nursery/window.json`):
-//! its bounds and the widths of `resizable` containers.
+//! its bounds, the widths of `resizable` containers and the text size.
 //!
 //! The app owns this file; the engine owns `state.json`. Keeping them apart
 //! means the two never overwrite each other's writes.
@@ -31,6 +31,10 @@ struct Saved {
     /// before containers were resizable).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     widths: BTreeMap<String, f32>,
+    /// The body text size in points (⌘+ / ⌘-), when not the default
+    /// (missing in files written before the text size could change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text_size: Option<f32>,
 }
 
 /// What the window starts with.
@@ -42,6 +46,8 @@ pub struct Loaded {
     /// Saved widths of `resizable` containers by node id (the view clamps
     /// them to each node's limits).
     pub widths: HashMap<String, f32>,
+    /// The saved text size (the view clamps it to the sizes there are).
+    pub text_size: Option<f32>,
 }
 
 pub fn path() -> PathBuf {
@@ -64,7 +70,12 @@ pub fn load(path: &Path, cx: &App) -> Loaded {
                 .any(|d| d.bounds().intersects(&b.get_bounds()))
         }),
         widths: widths(&saved),
+        text_size: text_size(&saved),
     }
+}
+
+fn text_size(saved: &Saved) -> Option<f32> {
+    saved.text_size.filter(|s| s.is_finite() && *s > 0.)
 }
 
 fn bounds(saved: &Saved) -> Option<WindowBounds> {
@@ -91,9 +102,15 @@ fn widths(saved: &Saved) -> HashMap<String, f32> {
         .collect()
 }
 
-/// Saves `bounds` and `widths`. Errors are logged: losing the window
-/// position is not worth interrupting the user for.
-pub fn save(path: &Path, bounds: WindowBounds, widths: &HashMap<String, f32>) {
+/// Saves `bounds`, `widths` and `text_size` (`None`: the default). Errors
+/// are logged: losing the window position is not worth interrupting the
+/// user for.
+pub fn save(
+    path: &Path,
+    bounds: WindowBounds,
+    widths: &HashMap<String, f32>,
+    text_size: Option<f32>,
+) {
     let (mode, b) = match bounds {
         WindowBounds::Windowed(b) => (Mode::Windowed, b),
         WindowBounds::Maximized(b) => (Mode::Maximized, b),
@@ -106,6 +123,7 @@ pub fn save(path: &Path, bounds: WindowBounds, widths: &HashMap<String, f32>) {
         width: f32::from(b.size.width),
         height: f32::from(b.size.height),
         widths: widths.iter().map(|(k, w)| (k.clone(), *w)).collect(),
+        text_size,
     };
     let json = serde_json::to_string_pretty(&saved).expect("serializable") + "\n";
     let result = path
@@ -125,7 +143,7 @@ mod tests {
 
     use gpui_kit::{Bounds, WindowBounds, point, px, size};
 
-    use super::{Saved, bounds, read, save};
+    use super::{Saved, bounds, read, save, text_size};
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -141,10 +159,11 @@ mod tests {
         let path = scratch("widths");
         let b = Bounds::new(point(px(10.), px(20.)), size(px(1200.), px(800.)));
         let widths = HashMap::from([("sidebar".to_owned(), 320.)]);
-        save(&path, WindowBounds::Maximized(b), &widths);
+        save(&path, WindowBounds::Maximized(b), &widths, Some(16.));
         let saved = read(&path).expect("readable");
         assert_eq!(bounds(&saved), Some(WindowBounds::Maximized(b)));
         assert_eq!(super::widths(&saved), widths);
+        assert_eq!(text_size(&saved), Some(16.));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -152,9 +171,10 @@ mod tests {
     fn round_trip_without_widths() {
         let path = scratch("none");
         let b = Bounds::new(point(px(0.), px(0.)), size(px(900.), px(600.)));
-        save(&path, WindowBounds::Windowed(b), &HashMap::new());
+        save(&path, WindowBounds::Windowed(b), &HashMap::new(), None);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("widths"), "{text}");
+        assert!(!text.contains("text_size"), "{text}");
         let saved = read(&path).expect("readable");
         assert_eq!(bounds(&saved), Some(WindowBounds::Windowed(b)));
         assert!(super::widths(&saved).is_empty());
@@ -176,6 +196,17 @@ mod tests {
             )))
         );
         assert!(super::widths(&saved).is_empty());
+        assert_eq!(text_size(&saved), None);
+    }
+
+    #[test]
+    fn invalid_text_size_is_dropped() {
+        let saved: Saved = serde_json::from_str(
+            r#"{"mode": "windowed", "x": 0, "y": 0, "width": 1000, "height": 700,
+                "text_size": -3}"#,
+        )
+        .unwrap();
+        assert_eq!(text_size(&saved), None);
     }
 
     #[test]
