@@ -248,10 +248,19 @@ fn data(cx: &mut VisualTestContext, view: &Entity<DeckView>) -> Value {
     view.read_with(cx, |v, _| v.data().clone())
 }
 
-fn row(data: &Value, host: &str, id: &str) -> Value {
+/// The session items of the sidebar (host items left out).
+fn sessions(data: &Value) -> Vec<Value> {
     data["sessions"]
         .as_array()
         .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "session")
+        .cloned()
+        .collect()
+}
+
+fn row(data: &Value, host: &str, id: &str) -> Value {
+    sessions(data)
         .iter()
         .find(|r| r["host"] == host && r["id"] == id)
         .cloned()
@@ -284,7 +293,7 @@ fn polls_sessions_and_hosts(cx: &mut TestAppContext) {
     let (view, cx) = deck(cx, &fake);
     show_all(cx, &view);
     let d = data(cx, &view);
-    let rows = d["sessions"].as_array().unwrap();
+    let rows = sessions(&d);
     assert_eq!(rows.len(), parse_list(LIST_FIXTURE).unwrap().len() + 2);
     assert!(rows.iter().all(|r| r["kind"] == "session"));
     assert!(rows.iter().any(|r| r["host"] == "local"));
@@ -292,15 +301,11 @@ fn polls_sessions_and_hosts(cx: &mut TestAppContext) {
     assert_eq!(d["hosts"], json!(["local", "ts://h1", "ts://h2"]));
     assert_eq!(d["deck"]["list_loaded"], true);
     assert_eq!(d["session"]["open"], false);
+    let items = d["sessions"].as_array().unwrap().len();
     view.read_with(cx, |v, _| {
-        assert_eq!(v.list_item_count("sessions"), rows.len());
+        assert_eq!(v.list_item_count("sessions"), items);
         assert!(v.driver_session().is_none());
     });
-    // The host select starts at its default.
-    assert_eq!(
-        view.read_with(cx, |v, cx| v.input_values(cx))["new-host"],
-        "local"
-    );
     assert_eq!(fake.log(|l| l.attaches.len()), 0);
 }
 
@@ -313,7 +318,7 @@ fn open_switch_and_back_keeps_one_driver(cx: &mut TestAppContext) {
     }
     let (view, cx) = deck(cx, &fake);
     let d = data(cx, &view);
-    let rows = d["sessions"].as_array().unwrap().clone();
+    let rows = sessions(&d).clone();
     let a = rows[0].clone();
     let b = rows[1].clone();
     let a_ref = SessionRef::new(a["host"].as_str().unwrap(), a["id"].as_str().unwrap());
@@ -404,9 +409,7 @@ fn reopening_a_stopped_session_runs_a_new_driver(cx: &mut TestAppContext) {
     let (view, cx) = deck(cx, &fake);
     show_all(cx, &view);
     let d = data(cx, &view);
-    let stopped = d["sessions"]
-        .as_array()
-        .unwrap()
+    let stopped = sessions(&d)
         .iter()
         .find(|r| r["running"] == false)
         .cloned()
@@ -446,10 +449,18 @@ fn new_session_runs_pi_and_opens_it(cx: &mut TestAppContext) {
     // The list was refreshed and shows the new session, selected.
     assert_eq!(row(&d, "ts://h2", "new1")["selected"], true);
 
-    // The default definition's form: host from the select, cwd from the
-    // textarea (empty: the host's default directory).
-    let form = json!({"name": "new_session", "host": "{{ $.input.new-host }}", "cwd": "{{ $.input.new-cwd }}"});
+    // The default definition's sheet: opened for a host, cwd from its
+    // textarea (empty: the host's default directory); starting closes it.
+    action(
+        cx,
+        &view,
+        json!({"name": "begin_new_session", "host": "local"}),
+        None,
+    );
+    assert_eq!(data(cx, &view)["deck"]["new_session"]["host"], "local");
+    let form = json!({"name": "new_session", "host": "{{ $.deck.new_session.host }}", "cwd": "{{ $.input.new-cwd }}"});
     action(cx, &view, form, None);
+    assert_eq!(data(cx, &view)["deck"]["new_session"], Value::Null);
     let runs = fake.log(|l| l.runs.clone());
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[1].host, "local");
@@ -466,9 +477,7 @@ fn stop_session_kills_item_or_open_session(cx: &mut TestAppContext) {
     let (view, cx) = deck(cx, &fake);
     show_all(cx, &view);
     let d = data(cx, &view);
-    let running = d["sessions"]
-        .as_array()
-        .unwrap()
+    let running = sessions(&d)
         .iter()
         .find(|r| r["running"] == true)
         .cloned()
@@ -496,9 +505,7 @@ fn stop_session_kills_item_or_open_session(cx: &mut TestAppContext) {
     assert_eq!(d["deck"]["notice"]["level"], "info");
 
     // A row's own session (item scope).
-    let other = d["sessions"]
-        .as_array()
-        .unwrap()
+    let other = sessions(&d)
         .iter()
         .find(|r| r["id"] != running["id"])
         .cloned()
@@ -697,7 +704,7 @@ fn composer_is_disabled_while_not_connected(cx: &mut TestAppContext) {
     let d = data(cx, &view);
     assert_eq!(d["session"]["status"], "connecting");
     assert_eq!(d["session"]["connected"], false);
-    for id in ["input", "send", "steer", "abort"] {
+    for id in ["input", "send", "steer"] {
         assert!(disabled(cx, &view, id), "{id} enabled while connecting");
     }
     // Enter does nothing and the text stays.
@@ -712,7 +719,8 @@ fn composer_is_disabled_while_not_connected(cx: &mut TestAppContext) {
     for id in ["input", "send"] {
         assert!(!disabled(cx, &view, id), "{id} disabled while live");
     }
-    assert!(disabled(cx, &view, "abort"), "nothing to abort");
+    // Abort is shown only while there is a run to abort.
+    assert_eq!(data(cx, &view)["session"]["can_abort"], false);
     submit(cx, &view);
     assert_eq!(
         writes_of(&fake, "prompt"),
@@ -720,7 +728,7 @@ fn composer_is_disabled_while_not_connected(cx: &mut TestAppContext) {
     );
     assert_eq!(input_text(cx, &view), "");
     apply(cx, &view, vec![line(json!({"type": "agent_start"}))]);
-    assert!(!disabled(cx, &view, "abort"));
+    assert_eq!(data(cx, &view)["session"]["can_abort"], true);
     assert!(!disabled(cx, &view, "steer"));
 
     // Reconnecting: disabled again, with the offset in the status.
@@ -733,7 +741,7 @@ fn composer_is_disabled_while_not_connected(cx: &mut TestAppContext) {
     assert_eq!(d["session"]["status"], "reconnecting");
     assert_eq!(d["session"]["reconnect_offset"], 4242);
     assert_eq!(d["session"]["status_text"], "reconnecting from offset 4242");
-    for id in ["input", "steer", "abort"] {
+    for id in ["input", "steer"] {
         assert!(disabled(cx, &view, id), "{id} enabled while reconnecting");
     }
     set_input(cx, &view, "later");
@@ -808,9 +816,7 @@ fn collapsible_state_is_per_session(cx: &mut TestAppContext) {
 }
 
 fn row_by_kind(d: &Value, kind: &str, running: bool) -> Value {
-    d["sessions"]
-        .as_array()
-        .unwrap()
+    sessions(d)
         .iter()
         .find(|r| r["session_kind"] == kind && r["running"] == running)
         .cloned()
@@ -826,7 +832,7 @@ fn default_filter_shows_running_pi_rpc_sessions(cx: &mut TestAppContext) {
     let fake = Fake::all_kinds();
     let (view, cx) = deck(cx, &fake);
     let d = data(cx, &view);
-    let rows = d["sessions"].as_array().unwrap();
+    let rows = sessions(&d);
     assert!(!rows.is_empty());
     assert!(
         rows.iter()
@@ -835,9 +841,8 @@ fn default_filter_shows_running_pi_rpc_sessions(cx: &mut TestAppContext) {
     assert!(rows.iter().any(|r| r["host"] != "local"), "across hosts");
     assert_eq!(d["filter"]["is_default"], true);
     assert_eq!(d["filter"]["total"], parse_list(ALL_KINDS).unwrap().len());
-    view.read_with(cx, |v, _| {
-        assert_eq!(v.list_item_count("sessions"), rows.len())
-    });
+    let items = d["sessions"].as_array().unwrap().len();
+    view.read_with(cx, |v, _| assert_eq!(v.list_item_count("sessions"), items));
 }
 
 #[gpui_kit::test]
@@ -869,6 +874,7 @@ fn read_only_kinds_never_attach_or_write(cx: &mut TestAppContext) {
             line(
                 json!({"type": "extension_ui_request", "id": "req-1", "method": "confirm", "title": "ok?"}),
             ),
+            Update::Offset(10),
         ],
     );
     let d = data(cx, &view);
@@ -919,6 +925,7 @@ fn read_only_kinds_never_attach_or_write(cx: &mut TestAppContext) {
             },
             Update::LogLine("one".into()),
             Update::LogLine("two".into()),
+            Update::Offset(4),
         ],
     );
     let d = data(cx, &view);
@@ -979,7 +986,7 @@ fn stop_needs_a_confirming_click_unless_deck(cx: &mut TestAppContext) {
     assert!(fake.log(|l| l.kills.is_empty()), "first click only asks");
     let d = data(cx, &view);
     assert_eq!(d["session"]["stop_pending"], true);
-    assert_eq!(d["session"]["stop_label"], "Click again to stop");
+    assert_eq!(d["session"]["stop_label"], "Confirm Stop");
     assert_eq!(d["deck"]["confirm_stop"]["kind"], "pi_rpc");
     // Another action in between cancels it.
     action(
@@ -1059,9 +1066,7 @@ fn filter_changes_are_persisted(cx: &mut TestAppContext) {
     assert_eq!(d["filter"]["query"], "worker");
     assert_eq!(d["filter"]["kind_process"], true);
     assert!(
-        d["sessions"]
-            .as_array()
-            .unwrap()
+        sessions(&d)
             .iter()
             .all(|r| r["id"].as_str().unwrap().contains("worker"))
     );
@@ -1105,7 +1110,7 @@ fn saved_filter_is_loaded(cx: &mut TestAppContext) {
     let d = data(cx, &view);
     assert_eq!(d["filter"]["query"], "make");
     assert_eq!(d["filter"]["host_choice"], "ts://yusuke-t4");
-    let rows = d["sessions"].as_array().unwrap();
+    let rows = sessions(&d);
     assert_eq!(rows.len(), 1, "{rows:#?}");
     assert_eq!(rows[0]["command"], "/bin/zsh -c make test");
     // The controls start from the saved values.
@@ -1115,10 +1120,6 @@ fn saved_filter_is_loaded(cx: &mut TestAppContext) {
             .value()
             .to_string()),
         "make"
-    );
-    assert_eq!(
-        view.read_with(cx, |v, cx| v.input_values(cx))["filter-host"],
-        "ts://yusuke-t4"
     );
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

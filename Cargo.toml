@@ -22,3 +22,8 @@ serde_json = "1"
 # committed patches/*.patch files (run it before cargo).
 [patch."https://github.com/longbridge/gpui-kit"]
 gpui-component-macros = { path = "patches/gpui-component-macros" }
+
+# Fast edit-run loop: dependencies (GPUI, GPUI Kit, ...) are optimized once;
+# the workspace crates build unoptimized and incrementally.
+[profile.dev.package."*"]
+opt-level = 2

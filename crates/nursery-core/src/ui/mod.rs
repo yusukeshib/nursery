@@ -36,14 +36,15 @@ pub const PRIMITIVES: &[&str] = &[
     "row",
     "column",
     "scroll",
-    "bubble",
+    "sheet",
     "text",
+    "icon",
     "markdown",
     "virtual_list",
     "textarea",
     "button",
+    "menu_button",
     "raw_json",
-    "badge",
     "select",
     "pressable",
     "collapsible",
@@ -53,7 +54,7 @@ const CONTAINERS: &[&str] = &[
     "row",
     "column",
     "scroll",
-    "bubble",
+    "sheet",
     "pressable",
     "collapsible",
 ];
@@ -66,6 +67,9 @@ const ACTION_ARGS: &[(&str, &[&str])] = &[
     ("open_session", &["host", "session"]),
     ("stop_session", &["host", "session"]),
     ("new_session", &["host", "cwd"]),
+    ("begin_new_session", &["host"]),
+    ("cancel_new_session", &[]),
+    ("toggle_host", &["value"]),
     ("set_filter", &["field", "value"]),
     ("toggle_filter", &["field", "value"]),
     ("reset_filter", &[]),
@@ -102,14 +106,15 @@ pub enum NodeKind {
     Row(ContainerProps),
     Column(ContainerProps),
     Scroll(ContainerProps),
-    Bubble(BubbleProps),
+    Sheet(SheetProps),
     Text(TextProps),
+    Icon(IconProps),
     Markdown(MarkdownProps),
     VirtualList(VirtualListProps),
     Textarea(TextareaProps),
     Button(ButtonProps),
+    MenuButton(MenuButtonProps),
     RawJson(RawJsonProps),
-    Badge(BadgeProps),
     Select(SelectProps),
     Pressable(PressableProps),
     Collapsible(CollapsibleProps),
@@ -321,7 +326,10 @@ impl Checker {
                     Some("\"host\": \"{{ $.input.<select id> }}\" or a host name".into()),
                 );
             }
-            if call.host.is_some() && call.session.is_none() && name != "new_session" {
+            if call.host.is_some()
+                && call.session.is_none()
+                && !matches!(name, "new_session" | "begin_new_session")
+            {
                 self.error(
                     &format!("{ptr}/host"),
                     format!("`host` without `session` has no effect on `{name}`"),
@@ -561,21 +569,79 @@ impl Checker {
                     _ => NodeKind::Scroll(c),
                 }
             }
-            "bubble" => NodeKind::Bubble(self.props(p, &ty, &props)?),
+            "sheet" => {
+                let t: SheetProps = self.props(p, &ty, &props)?;
+                if ctx == Ctx::Template {
+                    self.error(p, "sheet cannot be used inside a template", None);
+                }
+                match &t.dismiss {
+                    Some(a) if !self.action(&format!("{p}/dismiss"), a, ctx) => {
+                        NodeKind::Unsupported {
+                            type_name: ty.clone(),
+                            reason: format!("unknown action `{}`", a.name()),
+                        }
+                    }
+                    _ => NodeKind::Sheet(t),
+                }
+            }
             "text" => {
                 let t: TextProps = self.props(p, &ty, &props)?;
                 self.template_string(&format!("{p}/text"), &t.text, ctx);
                 NodeKind::Text(t)
             }
+            "icon" => NodeKind::Icon(self.props(p, &ty, &props)?),
+            "menu_button" => {
+                let t: MenuButtonProps = self.props(p, &ty, &props)?;
+                if let Some(a) = &t.active {
+                    self.condition(&format!("{p}/active"), a, ctx);
+                }
+                let mut ok = true;
+                for (i, e) in t.items.iter().enumerate() {
+                    let ep = format!("{p}/items/{i}");
+                    let kinds = [e.label.is_some(), e.header.is_some(), e.separator]
+                        .iter()
+                        .filter(|x| **x)
+                        .count();
+                    if kinds != 1 {
+                        self.error(
+                            &ep,
+                            "a menu entry is one of: `label` (an item), `header` or `separator`",
+                            None,
+                        );
+                    }
+                    if let Some(f) = &e.for_each {
+                        self.path(&format!("{ep}/for_each"), f, ctx);
+                    }
+                    let ectx = if e.for_each.is_some() {
+                        Ctx::Template
+                    } else {
+                        ctx
+                    };
+                    for (k, s) in [("label", &e.label), ("header", &e.header)] {
+                        if let Some(s) = s {
+                            self.template_string(&format!("{ep}/{k}"), s, ectx);
+                        }
+                    }
+                    if let Some(c) = &e.checked {
+                        self.condition(&format!("{ep}/checked"), c, ectx);
+                    }
+                    if let Some(a) = &e.action {
+                        ok &= self.action(&format!("{ep}/action"), a, ectx);
+                    }
+                }
+                if ok {
+                    NodeKind::MenuButton(t)
+                } else {
+                    NodeKind::Unsupported {
+                        type_name: ty.clone(),
+                        reason: "unknown action in a menu entry".into(),
+                    }
+                }
+            }
             "markdown" => {
                 let t: MarkdownProps = self.props(p, &ty, &props)?;
                 self.template_string(&format!("{p}/text"), &t.text, ctx);
                 NodeKind::Markdown(t)
-            }
-            "badge" => {
-                let t: BadgeProps = self.props(p, &ty, &props)?;
-                self.template_string(&format!("{p}/text"), &t.text, ctx);
-                NodeKind::Badge(t)
             }
             "virtual_list" => {
                 let t: VirtualListProps = self.props(p, &ty, &props)?;
@@ -650,8 +716,10 @@ impl Checker {
             }
             "pressable" => {
                 let t: PressableProps = self.props(p, &ty, &props)?;
-                if let Some(s) = &t.selected {
-                    self.condition(&format!("{p}/selected"), s, ctx);
+                for (k, c) in [("selected", &t.selected), ("dimmed", &t.dimmed)] {
+                    if let Some(c) = c {
+                        self.condition(&format!("{p}/{k}"), c, ctx);
+                    }
                 }
                 if self.action(&format!("{p}/action"), &t.action, ctx) {
                     NodeKind::Pressable(t)
@@ -664,7 +732,14 @@ impl Checker {
             }
             "button" => {
                 let t: ButtonProps = self.props(p, &ty, &props)?;
-                self.template_string(&format!("{p}/label"), &t.label, ctx);
+                if t.label.is_none() && t.icon.is_none() {
+                    self.error(p, "a button needs a `label` or an `icon`", None);
+                }
+                for (k, s) in [("label", &t.label), ("tooltip", &t.tooltip)] {
+                    if let Some(s) = s {
+                        self.template_string(&format!("{p}/{k}"), s, ctx);
+                    }
+                }
                 if let Some(d) = &t.disabled {
                     self.condition(&format!("{p}/disabled"), d, ctx);
                 }
@@ -1036,21 +1111,36 @@ enum NodeSchema {
         #[serde(default)]
         children: Vec<NodeSchema>,
     },
-    /// Chat bubble around its children.
-    Bubble {
+    /// Modal sheet over the window, shown while `visible` holds (only in
+    /// `layout`).
+    Sheet {
         #[serde(flatten)]
         common: Common,
         #[serde(flatten)]
-        props: BubbleProps,
+        props: SheetProps,
         #[serde(default)]
         children: Vec<NodeSchema>,
     },
-    /// Plain text.
+    /// Text in a design-system role.
     Text {
         #[serde(flatten)]
         common: Common,
         #[serde(flatten)]
         props: TextProps,
+    },
+    /// A symbol.
+    Icon {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: IconProps,
+    },
+    /// A borderless button opening a menu.
+    MenuButton {
+        #[serde(flatten)]
+        common: Common,
+        #[serde(flatten)]
+        props: MenuButtonProps,
     },
     /// Rendered Markdown.
     Markdown {
@@ -1085,13 +1175,6 @@ enum NodeSchema {
         common: Common,
         #[serde(flatten)]
         props: RawJsonProps,
-    },
-    /// Small label.
-    Badge {
-        #[serde(flatten)]
-        common: Common,
-        #[serde(flatten)]
-        props: BadgeProps,
     },
     /// Drop-down choice (only in `layout`). Its value is `$.input.<id>`.
     Select {
@@ -1159,8 +1242,11 @@ pub struct DataModel {
     current: CurrentData,
     /// Text of each textarea and the value of each select, by node id.
     input: std::collections::BTreeMap<String, String>,
-    /// babysit sessions of every host that pass `$.filter`, newest first.
-    /// Polled every 5 s; the last list is kept when a poll fails.
+    /// The sidebar: per host (`local`, then `babysit hosts`, then other
+    /// hosts seen; only the filter's hosts when it names some) a `host`
+    /// item, then that host's sessions that pass `$.filter`, newest first
+    /// (none while the host's section is closed). Polled every 5 s; the
+    /// last list is kept when a poll fails.
     sessions: Vec<SessionRowData>,
     /// The session list filter (persisted in `~/.config/nursery/state.json`).
     filter: FilterData,
@@ -1181,6 +1267,16 @@ pub struct DataModel {
 struct SessionData {
     /// A session is open.
     open: bool,
+    /// The host as the sidebar names it (`This Mac`, node name, ...).
+    host_label: String,
+    /// `pi`, `pi (read-only)` or `process (read-only)`.
+    kind_label: String,
+    /// The transcript view is shown and its history has loaded.
+    show_transcript: bool,
+    /// A read-only session's history is still being read.
+    loading: bool,
+    /// Stop applies (running, no confirmation pending).
+    can_stop: bool,
     /// The open session has not exited (connecting, live or reconnecting).
     running: bool,
     /// Synced and attached: commands can be sent (status `live`).
@@ -1211,7 +1307,7 @@ struct SessionData {
     /// Stop was clicked once for this read-only session; the next Stop
     /// kills it.
     stop_pending: bool,
-    /// `Stop session`, or `Click again to stop` while `stop_pending`.
+    /// `Stop`, or `Confirm Stop` while `stop_pending`.
     stop_label: String,
     /// `local`, an SSH destination, or `ts://<name>` (empty when none is open).
     host: String,
@@ -1233,7 +1329,9 @@ struct SessionData {
     error: Option<String>,
 }
 
-/// A row of `$.sessions` (template kind `session`).
+/// A row of `$.sessions`: template kind `session` (fields below) or `host`
+/// (`key` = `host:<host>`, `host`, `label` such as `This Mac`, `local`,
+/// `collapsed`, `count`, `empty`).
 #[allow(dead_code)]
 #[derive(JsonSchema)]
 struct SessionRowData {
@@ -1286,6 +1384,8 @@ struct DeckData {
     notice: Option<NoticeData>,
     /// A Stop waiting for its confirming click: `{host, id, kind}`.
     confirm_stop: Option<Value>,
+    /// The new-session sheet is open: `{host, label}`.
+    new_session: Option<Value>,
 }
 
 #[allow(dead_code)]
@@ -1305,6 +1405,10 @@ struct FilterData {
     kind_deck: bool,
     kind_pi_rpc: bool,
     kind_process: bool,
+    /// No host restriction (`hosts` is empty).
+    all_hosts: bool,
+    /// One entry per known host: `{host, label, checked}`.
+    host_items: Vec<Value>,
     /// `all`, the one host shown, or `N hosts`.
     host_choice: String,
     /// Options for a host select: `all`, `local`, then every known host.
@@ -1382,6 +1486,8 @@ struct ExtensionData {
     widgets_below_text: String,
     /// Last setTitle.
     title: Option<String>,
+    /// Last info notify (pi shows it as a transient toast).
+    toast: Option<String>,
     /// There is a status or an above-editor widget to show.
     visible: bool,
 }
@@ -1404,8 +1510,12 @@ struct QueueData {
 struct ItemData {
     /// Stable key.
     key: u64,
-    /// user, assistant, message, tool, extension_ui, raw, text, notice.
+    /// user, assistant, message, tool, extension_ui, raw, text, notice;
+    /// `earlier` marks output not loaded yet before a read-only transcript
+    /// (first item; loaded when scrolled to).
     kind: String,
+    /// earlier: the earlier output is being read.
+    loading: Option<bool>,
     /// user/assistant/message/text/notice: the text.
     text: Option<String>,
     /// assistant: thinking text.
@@ -1487,8 +1597,9 @@ struct ItemData {
     pending: Option<bool>,
     /// notice: info, warning, error.
     level: Option<String>,
-    /// notice: `level` is warning.
+    /// notice: `level` is warning / info.
     is_warning: Option<bool>,
+    is_info: Option<bool>,
 }
 
 #[allow(dead_code)]
@@ -1509,7 +1620,10 @@ pub fn json_schema() -> Value {
         "send_prompt": "Send the input textarea's text as `prompt` (with streamingBehavior `steer` while streaming); clears it.",
         "abort": "Send `abort`.",
         "open_session": "Open a session: `session` (and `host`), or the template item's `host`/`id`. Closes the previously open session's connection (the session keeps running). Deck sessions get full control; pi_rpc sessions a read-only transcript; processes read-only Log and Screen views.",
-        "new_session": "Start `pi --mode rpc` under babysit on `host` (namespace pi-rpc, optional `cwd`), then open it.",
+        "new_session": "Start `pi --mode rpc` under babysit on `host` (namespace pi-rpc, optional `cwd`), then open it. Closes the new-session sheet.",
+        "begin_new_session": "Open the new-session sheet for `host` (default: the open session's host, else local); `$.deck.new_session` is set while it is open.",
+        "cancel_new_session": "Close the new-session sheet.",
+        "toggle_host": "Open or close the sidebar section of host `value` (default: the template item's `host`). Persisted.",
         "stop_session": "Kill a session (`session`/`host`, the template item, or the open one) with babysit kill. Sessions that are not deck sessions need a second, confirming Stop.",
         "send_rpc": "Send `rpc` (interpolated) as a pi RPC command. Never sent to read-only sessions.",
         "set_filter": "Set filter `field` (query, hosts, kinds, running_only, namespace) to `value`; lists are comma-separated, hosts `all` means every host. Persisted.",
@@ -1547,7 +1661,7 @@ mod tests {
         let text = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
             {"id": "a", "type": "text", "text": "{{ $.nope }}"},
             {"id": "a", "type": "text", "txt": "x"},
-            {"type": "badge", "text": "x"},
+            {"type": "icon", "symbol": "plus"},
             {"id": "b", "type": "button", "label": "go", "action": {"name": "send_prompt", "input": "missing"}},
             {"id": "c", "type": "text", "text": "{{ item.text }}"},
             {"id": "d", "type": "text", "text": "{{ $.current"}
@@ -1716,7 +1830,7 @@ mod tests {
             {"id": "in", "type": "textarea", "disabled": "!$.session.connected"}
         ]}, "templates": [
             {"name": "t", "match": {"kind": "tool"}, "layout": {"id": "c", "type": "collapsible",
-             "open": "item.running", "border": true, "tone": "danger", "children": [
+             "open": "item.running", "surface": "card", "children": [
                 {"id": "h", "type": "text", "text": "{{ item.tool_name }}"},
                 {"id": "b", "type": "markdown", "text": "{{ item.result_text }}", "breaks": true}
              ]}}
@@ -1726,7 +1840,10 @@ mod tests {
         let def = c.definition.unwrap();
         assert!(matches!(
             def.templates[0].layout.kind,
-            NodeKind::Collapsible(CollapsibleProps { border: true, .. })
+            NodeKind::Collapsible(CollapsibleProps {
+                surface: Some(Surface::Card),
+                ..
+            })
         ));
         assert_eq!(def.templates[0].layout.children.len(), 2);
         assert!(matches!(
@@ -1745,6 +1862,47 @@ mod tests {
             "/layout/children/0/disabled",
             "/layout/children/1",
             "/layout/children/2/open",
+        ] {
+            assert!(p.contains(&e(want)), "{want} missing in {p:?}");
+        }
+    }
+
+    #[test]
+    fn design_system_primitives() {
+        let ok = r#"{"version": 1, "layout": {"id": "root", "type": "row", "children": [
+            {"id": "bar", "type": "row", "surface": "bar", "separator": ["top"], "drag": true, "children": [
+                {"id": "i", "type": "icon", "symbol": "globe", "style": "tertiary"},
+                {"id": "t", "type": "text", "text": "x", "style": "headline", "truncate": true},
+                {"id": "plus", "type": "button", "icon": "plus", "variant": "borderless", "hover_only": true,
+                 "action": {"name": "begin_new_session", "host": "local"}},
+                {"id": "m", "type": "menu_button", "icon": "filter", "upward": true, "active": "!$.filter.is_default", "items": [
+                    {"header": "Hosts"},
+                    {"label": "{{ item.label }}", "for_each": "$.filter.host_items", "checked": "item.checked",
+                     "action": {"name": "toggle_filter", "field": "hosts", "value": "{{ item.host }}"}},
+                    {"separator": true},
+                    {"label": "Running Only", "checked": "$.filter.running_only", "action": {"name": "toggle_filter", "field": "running_only"}}
+                ]}
+            ]},
+            {"id": "sheet", "type": "sheet", "visible": "$.deck.new_session", "dismiss": "cancel_new_session", "children": [
+                {"id": "cwd", "type": "textarea", "submit": {"name": "new_session", "host": "{{ $.deck.new_session.host }}", "cwd": "{{ $.input.cwd }}"}}
+            ]}
+        ]}}"#;
+        let c = check(ok);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+
+        let bad = r#"{"version": 1, "layout": {"id": "root", "type": "row", "children": [
+            {"id": "a", "type": "text", "text": "x", "color": "red"},
+            {"id": "b", "type": "button", "action": "abort"},
+            {"id": "c", "type": "menu_button", "icon": "filter", "items": [{"label": "x", "separator": true}]},
+            {"id": "d", "type": "icon", "symbol": "rocket"}
+        ]}}"#;
+        let p = pointers(bad);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        for want in [
+            "/layout/children/0/color",
+            "/layout/children/1",
+            "/layout/children/2/items/0",
+            "/layout/children/3",
         ] {
             assert!(p.contains(&e(want)), "{want} missing in {p:?}");
         }

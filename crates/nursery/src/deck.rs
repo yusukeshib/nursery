@@ -22,26 +22,54 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use futures::StreamExt as _;
 use futures::channel::mpsc::{self, UnboundedSender};
 use futures::future::{Either, select};
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::*;
 use nursery_core::filter::{DeckState, Filter};
-use nursery_core::protocol::{StreamingBehavior, command};
-use nursery_core::reducer::{NoticeLevel, Transcript};
+use nursery_core::framing::Frame;
+use nursery_core::protocol::{Line, StreamingBehavior, command};
+use nursery_core::reducer::{NoticeLevel, Transcript, apply};
 use nursery_core::screen::Screen;
 use nursery_core::sessions::{self, POLL_INTERVAL, SessionKind, classify};
 use nursery_core::sync::{ConnState, Update, exit_text, run_session};
-use nursery_core::tail::{LogBuffer, TailMode, run_tail};
+use nursery_core::tail::{LogBuffer, TRANSCRIPT_STEP_BYTES, TailMode, fetch_earlier, run_tail};
 use nursery_core::transport::{
     SessionInfo, SessionRef, SessionState, SharedTransport, Transport as _,
 };
 use nursery_core::ui::action::{self, Action};
 use nursery_core::ui::path::{self, Scope};
-use nursery_core::ui::{ActionSpec, Definition, Issue, Node, NodeKind, SelectProps, TextareaProps};
+use nursery_core::ui::{
+    ActionSpec, Definition, Issue, Node, NodeKind, SelectProps, TextareaProps, TextareaVariant,
+};
+use nursery_core::watch::{HostEvent, HostSessions, watch_host};
 use serde_json::{Value, json};
 
 use crate::interpret::{Env, render_node};
+use crate::style::{self, Accent, Palette, UI_FONT};
+
+actions!(
+    nursery,
+    [
+        /// Open the new-session sheet (⌘N) for the open session's host.
+        NewSessionSheet,
+        /// Close the sheet (Esc).
+        Dismiss,
+        /// Abort the run of the open session (⌘.).
+        AbortRun,
+        /// Focus the sidebar filter (⌘F).
+        FocusFilter,
+    ]
+);
+
+/// Key bindings of the deck window.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-n", NewSessionSheet, None),
+        KeyBinding::new("escape", Dismiss, None),
+        KeyBinding::new("cmd-.", AbortRun, None),
+        KeyBinding::new("cmd-f", FocusFilter, None),
+    ]);
+}
 
 /// State of a `select` node: its options are strings.
 pub type OptionSelect = SelectState<Vec<String>>;
@@ -75,6 +103,10 @@ pub struct Connection {
     pub kind: SessionKind,
     pub state: ConnState,
     pub offset: u64,
+    /// While replaying the backlog of a read-only session: the start of the
+    /// replay and the output size when reading began. Cleared once the
+    /// offset reaches the end; until then the view is not redrawn per batch.
+    pub catch_up: Option<(u64, u64)>,
 }
 
 impl Connection {
@@ -85,7 +117,14 @@ impl Connection {
             kind,
             state: ConnState::Connecting,
             offset: 0,
+            catch_up: None,
         }
+    }
+    /// Replay progress in percent while catching up.
+    fn loading_percent(&self) -> Option<u64> {
+        let (start, end) = self.catch_up?;
+        let total = end.saturating_sub(start).max(1);
+        Some(self.offset.saturating_sub(start).min(total) * 100 / total)
     }
     fn session_ref(&self) -> SessionRef {
         SessionRef::new(self.host.clone(), self.id.clone())
@@ -98,7 +137,10 @@ impl Connection {
     fn to_value(&self, streaming: bool, view: View, stop_pending: bool) -> Value {
         let (status, text) = match &self.state {
             ConnState::Connecting => ("connecting", "connecting…".to_owned()),
-            ConnState::Live => ("live", "live".to_owned()),
+            ConnState::Live => match self.loading_percent() {
+                Some(p) => ("loading", format!("loading history… {p}%")),
+                None => ("live", "live".to_owned()),
+            },
             ConnState::Reconnecting { offset } => {
                 ("reconnecting", format!("reconnecting from offset {offset}"))
             }
@@ -117,12 +159,22 @@ impl Connection {
         };
         let live = self.is_live();
         let writable = !self.kind.is_read_only();
+        let kind_label = match self.kind {
+            SessionKind::Deck => "pi",
+            SessionKind::PiRpc => "pi (read-only)",
+            SessionKind::Process => "process (read-only)",
+        };
         json!({
             "open": true,
+            "host_label": sessions::host_label(&self.host),
+            "kind_label": kind_label,
+            "show_transcript": view == View::Transcript && status != "loading",
+            "can_stop": status != "exited" && !stop_pending,
             "running": status != "exited",
             "connected": live && writable,
             "live": live,
             "connecting": status == "connecting",
+            "loading": status == "loading",
             "reconnecting": status == "reconnecting",
             "exited": status == "exited",
             "can_abort": live && writable && streaming,
@@ -156,11 +208,7 @@ impl Connection {
 }
 
 fn stop_label(pending: bool) -> &'static str {
-    if pending {
-        "Click again to stop"
-    } else {
-        "Stop session"
-    }
+    if pending { "Confirm Stop" } else { "Stop" }
 }
 
 /// The running driver of the open session.
@@ -205,6 +253,8 @@ pub struct DeckView {
     /// session.
     expanded: Rc<HashMap<SharedString, bool>>,
     focus_pending: bool,
+    /// Last progress redraw while replaying a read-only backlog.
+    last_progress: Option<std::time::Instant>,
     title: String,
     pollers: Vec<Task<()>>,
     /// Session list filter, persisted to `state_path`.
@@ -215,6 +265,19 @@ pub struct DeckView {
     pending_stop: Option<SessionRef>,
     /// A session to open once the first list tells its kind.
     pending_open: Option<SessionRef>,
+    /// Lines a read-only transcript was built from (to rebuild it when
+    /// earlier output is loaded).
+    history: Vec<Line>,
+    /// Where the read-only transcript's output starts, when it does not
+    /// start at byte 0.
+    history_from: Option<u64>,
+    loading_earlier: Option<Task<()>>,
+    /// Hosts whose sidebar section is closed (persisted).
+    collapsed_hosts: Vec<String>,
+    /// The host the new-session sheet starts a session on, while it is open.
+    new_session_host: Option<String>,
+    accent: Accent,
+    focus_handle: FocusHandle,
     view: View,
     log: LogBuffer,
     screen: Option<Screen>,
@@ -258,6 +321,14 @@ impl DeckView {
                 },
             },
         };
+        let accent = Accent::from_system();
+        style::load_fonts(cx);
+        style::apply_appearance(accent, window, cx);
+        let appearance = cx.observe_window_appearance(window, |v: &mut Self, window, cx| {
+            style::apply_appearance(v.accent, window, cx);
+            cx.notify();
+        });
+        let activation = cx.observe_window_activation(window, |_: &mut Self, _, cx| cx.notify());
         let mut view = Self {
             definition: Rc::new(definition),
             ui_errors: Vec::new(),
@@ -280,17 +351,25 @@ impl DeckView {
             lists: HashMap::new(),
             expanded: Rc::new(HashMap::new()),
             focus_pending: true,
+            last_progress: None,
             title: String::new(),
             pollers: Vec::new(),
             filter: state.filter,
             state_path,
             pending_stop: None,
             pending_open: None,
+            history: Vec::new(),
+            history_from: None,
+            loading_earlier: None,
+            collapsed_hosts: state.collapsed_hosts,
+            new_session_host: None,
+            accent,
+            focus_handle: cx.focus_handle(),
             view: View::Transcript,
             log: LogBuffer::default(),
             screen: None,
             screen_error: None,
-            _subscriptions: Vec::new(),
+            _subscriptions: vec![appearance, activation],
         };
         if let Some(e) = state_error {
             view.set_notice("error", e);
@@ -373,11 +452,24 @@ impl DeckView {
                 cx.background_executor().timer(POLL_INTERVAL).await;
             }
         });
+        // `babysit events` per host when the transport has it; else polling.
+        if let Ok(probe) = transport.events("local") {
+            drop(probe);
+            self.pollers = vec![hosts, self.watch_sessions(transport, cx)];
+            return;
+        }
         let list = cx.spawn(async move |this, cx| {
             loop {
                 let t = transport.clone();
                 let r = cx.background_spawn(async move { t.list().await }).await;
-                if this.update(cx, |v, cx| v.set_sessions(r, cx)).is_err() {
+                let ok = r.is_ok();
+                let updated = this.update(cx, |v, cx| {
+                    if ok {
+                        v.list_error = None;
+                    }
+                    v.set_sessions(r, cx)
+                });
+                if updated.is_err() {
                     return;
                 }
                 let timer = cx.background_executor().timer(POLL_INTERVAL);
@@ -393,6 +485,79 @@ impl DeckView {
         self.pollers = vec![hosts, list];
     }
 
+    /// Keeps the session list current with one `babysit events` stream per
+    /// host (local, then every host `babysit hosts` names, checked again
+    /// every minute). Changes are applied at most twice a second.
+    fn watch_sessions(&mut self, transport: SharedTransport, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let (tx, mut rx) = mpsc::unbounded::<(String, HostEvent)>();
+            let mut watchers: HashMap<String, Task<()>> = HashMap::new();
+            let mut state = HostSessions::default();
+            let mut next_hosts = std::time::Instant::now();
+            loop {
+                if std::time::Instant::now() >= next_hosts {
+                    let t = transport.clone();
+                    let hosts = cx
+                        .background_spawn(async move { t.hosts().await })
+                        .await
+                        .unwrap_or_default();
+                    for host in std::iter::once("local".to_owned()).chain(hosts) {
+                        if watchers.contains_key(&host) {
+                            continue;
+                        }
+                        let (t, tx, h) = (transport.clone(), tx.clone(), host.clone());
+                        watchers.insert(
+                            host,
+                            cx.background_spawn(async move { watch_host(&t, h, tx).await }),
+                        );
+                    }
+                    next_hosts = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                }
+                let timer = cx.background_executor().timer(POLL_INTERVAL);
+                let next = rx.next();
+                futures::pin_mut!(timer, next);
+                let mut changed = false;
+                if let Either::Right((Some((host, e)), _)) = select(timer, next).await {
+                    changed |= state.apply(&host, e);
+                    // Take what else arrived, then wait a little so a burst
+                    // of changes is drawn once.
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(500))
+                        .await;
+                    while let Ok((host, e)) = rx.try_recv() {
+                        changed |= state.apply(&host, e);
+                    }
+                }
+                let errors = state.errors.clone();
+                let rows = changed.then(|| state.rows());
+                let alive = this.update(cx, |v, cx| {
+                    let error = (!errors.is_empty()).then(|| {
+                        errors
+                            .iter()
+                            .map(|(h, e)| format!("{}: {e}", sessions::host_label(h)))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    });
+                    let error_changed = error != v.list_error;
+                    match rows {
+                        Some(rows) => {
+                            v.list_error = error;
+                            v.set_sessions(Ok(rows), cx);
+                        }
+                        None if error_changed => {
+                            v.list_error = error;
+                            v.finish(cx);
+                        }
+                        None => {}
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
     /// Polls the session list now.
     fn request_refresh(&self) {
         if let Some(tx) = &self.refresh {
@@ -406,9 +571,19 @@ impl DeckView {
         cx: &mut Context<Self>,
     ) {
         match result {
+            // Unchanged list (the usual case): nothing to redraw. Rebuilding
+            // the view for thousands of rows every poll kept the UI thread
+            // busy.
+            Ok(rows)
+                if self.list_loaded
+                    && self.list_error.is_none()
+                    && self.pending_open.is_none()
+                    && rows == self.sessions =>
+            {
+                return;
+            }
             Ok(rows) => {
                 self.sessions = rows;
-                self.list_error = None;
             }
             // The last list is kept.
             Err(e) => self.list_error = Some(format!("session list failed: {e:#}")),
@@ -494,6 +669,9 @@ impl DeckView {
             return self.finish(cx);
         };
         self.transcript = Transcript::new();
+        self.history = Vec::new();
+        self.history_from = None;
+        self.loading_earlier = None;
         self.log = LogBuffer::default();
         self.screen = None;
         self.screen_error = None;
@@ -555,6 +733,7 @@ impl DeckView {
             pump,
             screen: None,
         });
+        self.last_progress = None;
         self.focus_pending = true;
         self.finish(cx);
     }
@@ -588,13 +767,51 @@ impl DeckView {
         };
         for u in &updates {
             match u {
-                Update::Reset { .. } | Update::Tail { .. } => conn.state = ConnState::Live,
+                Update::Tail {
+                    start,
+                    output_bytes,
+                } => {
+                    conn.state = ConnState::Live;
+                    conn.catch_up = (*output_bytes > *start).then_some((*start, *output_bytes));
+                    if conn.kind == SessionKind::PiRpc {
+                        self.history_from = (*start > 0).then_some(*start);
+                    }
+                }
+                Update::Line(line) if conn.kind == SessionKind::PiRpc => {
+                    self.history.push(line.clone());
+                }
+                Update::Reset { .. } => conn.state = ConnState::Live,
                 Update::State(s) => conn.state = s.clone(),
                 Update::Offset(o) => conn.offset = *o,
                 Update::LogLine(text) => self.log.push(text.clone()),
                 _ => {}
             }
             u.apply_to(&mut self.transcript);
+        }
+        // Replaying the backlog: rebuilding the view per batch made the
+        // transcript scroll through the whole history for seconds and kept
+        // the UI busy. Redraw only a progress status (throttled) until the
+        // offset reaches the output size at open, then render once.
+        if let Some((_, end)) = conn.catch_up {
+            let exited = updates.iter().any(|u| {
+                matches!(
+                    u,
+                    Update::State(ConnState::Exited(_)) | Update::State(ConnState::Error(_))
+                )
+            });
+            if conn.offset < end && !exited {
+                let now = std::time::Instant::now();
+                if self
+                    .last_progress
+                    .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(500))
+                {
+                    self.last_progress = Some(now);
+                    self.finish(cx);
+                }
+                return;
+            }
+            conn.catch_up = None;
+            self.last_progress = None;
         }
         if updates
             .iter()
@@ -603,6 +820,78 @@ impl DeckView {
             self.request_refresh();
         }
         self.finish(cx);
+    }
+
+    /// Reads the output before what a read-only transcript shows (one
+    /// [`TRANSCRIPT_STEP_BYTES`] step) and rebuilds the transcript with it,
+    /// keeping the scroll position. Runs when the transcript is scrolled to
+    /// the top.
+    pub fn load_earlier(&mut self, cx: &mut Context<Self>) {
+        let (Some(until), None, Some(transport), Some(conn)) = (
+            self.history_from,
+            self.loading_earlier.as_ref(),
+            self.transport.clone(),
+            self.connection.as_ref(),
+        ) else {
+            return;
+        };
+        if conn.catch_up.is_some() {
+            return;
+        }
+        let session = conn.session_ref();
+        let from = until.saturating_sub(TRANSCRIPT_STEP_BYTES);
+        self.loading_earlier = Some(cx.spawn(async move |this, cx| {
+            let target = session.clone();
+            let r = cx
+                .background_spawn(
+                    async move { fetch_earlier(&transport, &target, from, until).await },
+                )
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.loading_earlier = None;
+                // Another session was opened meanwhile.
+                if v.connection.as_ref().map(Connection::session_ref) != Some(session)
+                    || v.history_from != Some(until)
+                {
+                    return;
+                }
+                match r {
+                    Ok(frames) => v.prepend_history(frames, from, cx),
+                    Err(e) => {
+                        v.set_notice("error", format!("loading earlier output failed: {e:#}"));
+                        v.finish(cx);
+                    }
+                }
+            });
+        }));
+        self.finish(cx);
+    }
+
+    fn prepend_history(&mut self, frames: Vec<Frame>, from: u64, cx: &mut Context<Self>) {
+        let old_count = self.transcript.items.len();
+        let mut lines: Vec<Line> = frames.iter().map(|f| Line::parse(&f.bytes)).collect();
+        lines.append(&mut self.history);
+        let mut t = Transcript::new();
+        for l in &lines {
+            apply(&mut t, l);
+        }
+        self.history = lines;
+        self.history_from = (from > 0).then_some(from);
+        let added = t.items.len().saturating_sub(old_count);
+        self.transcript = t;
+        let top = self
+            .lists
+            .get("transcript")
+            .map(|e| e.state.logical_scroll_top());
+        self.finish(cx);
+        // Keep showing what was shown: the old items moved down by the
+        // added ones (the `earlier` marker row stays first).
+        if let (Some(top), Some(entry)) = (top, self.lists.get("transcript")) {
+            entry.state.scroll_to(ListOffset {
+                item_ix: top.item_ix + added,
+                offset_in_item: top.offset_in_item,
+            });
+        }
     }
 
     /// Sends a pi command through the open session's driver. While it
@@ -721,7 +1010,21 @@ impl DeckView {
                 self.send(rpc);
             }
             Ok(Action::OpenSession(s)) => self.open_session(s, cx),
-            Ok(Action::NewSession { host, cwd }) => self.new_session(host, cwd, cx),
+            Ok(Action::NewSession { host, cwd }) => {
+                self.new_session_host = None;
+                self.new_session(host, cwd, cx)
+            }
+            Ok(Action::BeginNewSession(host)) => self.begin_new_session(host, window, cx),
+            Ok(Action::CancelNewSession) => self.new_session_host = None,
+            Ok(Action::ToggleHost(host)) => {
+                match self.collapsed_hosts.iter().position(|h| *h == host) {
+                    Some(i) => {
+                        self.collapsed_hosts.remove(i);
+                    }
+                    None => self.collapsed_hosts.push(host),
+                }
+                self.save_state();
+            }
             Ok(Action::StopSession(s)) => self.stop_session(s, cx),
             Ok(Action::SetFilter { field, value }) => {
                 self.change_filter(|f| f.set(&field, &value));
@@ -762,6 +1065,7 @@ impl DeckView {
         };
         let state = DeckState {
             filter: self.filter.clone(),
+            collapsed_hosts: self.collapsed_hosts.clone(),
         };
         let result = path
             .parent()
@@ -901,6 +1205,84 @@ impl DeckView {
         if self.send(command::prompt(&text, behavior)) {
             state.update(cx, |s, cx| s.set_value("", window, cx));
         }
+    }
+
+    /// Opens the new-session sheet for `host` and focuses its first field.
+    fn begin_new_session(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_session_host = Some(host);
+        self.refresh_data();
+        // The sheet's textarea: the first textarea inside a `sheet` node.
+        if let Some(state) =
+            sheet_textarea(&self.definition.layout).and_then(|id| self.inputs.get(&id).cloned())
+        {
+            state.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.focus(window, cx);
+            });
+        }
+    }
+
+    fn on_new_session_sheet(
+        &mut self,
+        _: &NewSessionSheet,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = self
+            .connection
+            .as_ref()
+            .map(|c| c.host.clone())
+            .unwrap_or_else(|| "local".to_owned());
+        self.begin_new_session(host, window, cx);
+        self.finish(cx);
+    }
+
+    fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.new_session_host.take().is_some() {
+            window.focus(&self.focus_handle, cx);
+            self.finish(cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn on_abort_run(&mut self, _: &AbortRun, _: &mut Window, cx: &mut Context<Self>) {
+        if self.transcript.streaming {
+            self.send(command::abort());
+            self.finish(cx);
+        }
+    }
+
+    fn on_focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
+        let mut textareas = Vec::new();
+        collect(
+            &self.definition.layout,
+            &mut textareas,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        let search = textareas
+            .iter()
+            .find(|(_, p)| p.variant == Some(TextareaVariant::Search))
+            .and_then(|(id, _)| self.inputs.get(id).cloned());
+        if let Some(state) = search {
+            state.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    /// Hosts in sidebar order: `local`, `babysit hosts`, then hosts only
+    /// seen in the list; only the filter's hosts when it names some.
+    fn sidebar_hosts(&self) -> Vec<String> {
+        let mut out = self.host_options();
+        for s in &self.sessions {
+            if !out.contains(&s.host) {
+                out.push(s.host.clone());
+            }
+        }
+        if !self.filter.hosts.is_empty() {
+            out.retain(|h| self.filter.hosts.contains(h));
+        }
+        out
     }
 
     /// Starts `pi --mode rpc` on `host`, then opens it.
@@ -1182,6 +1564,8 @@ impl DeckView {
             Some(c) => c.to_value(self.transcript.streaming, self.view, stop_pending),
             None => json!({
                 "open": false, "running": false, "connected": false, "live": false,
+                "host_label": "", "kind_label": "", "show_transcript": false, "can_stop": false,
+                "loading": false,
                 "connecting": false, "reconnecting": false, "exited": false, "can_abort": false,
                 "kind": "", "writable": false, "read_only": false, "is_process": false,
                 "view": "transcript", "view_transcript": true, "view_log": false,
@@ -1190,6 +1574,17 @@ impl DeckView {
                 "reconnect_offset": null, "exit_state": null, "exit_code": null, "error": null,
             }),
         };
+        let mut transcript = self.transcript.to_value();
+        // A read-only transcript that does not start at the beginning of the
+        // output: a first row for the earlier part (loaded on scrolling up).
+        if self.history_from.is_some()
+            && let Some(items) = transcript["items"].as_array_mut()
+        {
+            items.insert(
+                0,
+                json!({"key": "earlier", "kind": "earlier", "loading": self.loading_earlier.is_some()}),
+            );
+        }
         let shown = self.filter.apply(&self.sessions);
         let filter = self
             .filter
@@ -1207,10 +1602,15 @@ impl DeckView {
             .map(|s| json!({"host": s.host, "id": s.id, "kind": self.kind_of(s).as_str()}));
         let data = json!({
             "session": session,
-            "current": self.transcript.to_value(),
+            "current": transcript,
             // Filled at render time from the input states.
             "input": {},
-            "sessions": sessions::session_rows(shown, current.as_ref()),
+            "sessions": sessions::sidebar_items(
+                &shown,
+                &self.sidebar_hosts(),
+                &self.collapsed_hosts,
+                current.as_ref(),
+            ),
             "filter": filter,
             "log": self.log.to_value(),
             "screen": screen,
@@ -1226,15 +1626,34 @@ impl DeckView {
                     "text": text,
                 })),
                 "confirm_stop": confirm_stop,
+                "new_session": self.new_session_host.as_ref().map(|h| json!({
+                    "host": h,
+                    "label": sessions::host_label(h),
+                })),
             },
             "ui": { "status": ui_status, "errors": self.ui_errors },
         });
         let mut list_nodes = Vec::new();
         collect_lists(&self.definition.layout, &mut list_nodes);
+        // While a read-only backlog is replayed, the transcript and log lists
+        // stay empty: filling them at every progress redraw showed the
+        // history scrolling by from the start. They are filled once the
+        // replay reaches the end.
+        let loading = self
+            .connection
+            .as_ref()
+            .is_some_and(|c| c.catch_up.is_some());
         for (id, items_path) in list_nodes {
             let Some(entry) = self.lists.get_mut(&id) else {
                 continue;
             };
+            if loading && !items_path.trim().starts_with("$.sessions") {
+                if !entry.items.is_empty() {
+                    entry.state.reset(0);
+                    entry.items = Rc::new(Vec::new());
+                }
+                continue;
+            }
             let new_items: Vec<Value> = path::eval(&items_path, Scope::new(&data))
                 .as_array()
                 .cloned()
@@ -1275,10 +1694,9 @@ impl DeckView {
     }
 
     fn env(&self, cx: &App) -> Env {
-        let mut data = (*self.data).clone();
-        data["input"] = self.input_values(cx);
         Env {
-            data: Rc::new(data),
+            data: self.data.clone(),
+            input: Rc::new(self.input_values(cx)),
             item: None,
             prefix: SharedString::default(),
             view: None,
@@ -1293,6 +1711,9 @@ impl DeckView {
             ),
             expanded: self.expanded.clone(),
             list_item: None,
+            on_accent: false,
+            dimmed: false,
+            window_active: true,
         }
     }
 }
@@ -1321,6 +1742,20 @@ fn collect(
     }
 }
 
+/// Id of the first textarea inside a `sheet` node.
+fn sheet_textarea(node: &Node) -> Option<String> {
+    fn first_textarea(n: &Node) -> Option<String> {
+        if let NodeKind::Textarea(_) = n.kind {
+            return Some(n.id.clone());
+        }
+        n.children.iter().find_map(first_textarea)
+    }
+    if let NodeKind::Sheet(_) = node.kind {
+        return first_textarea(node);
+    }
+    node.children.iter().find_map(sheet_textarea)
+}
+
 fn collect_lists(node: &Node, out: &mut Vec<(String, String)>) {
     if let NodeKind::VirtualList(p) = &node.kind {
         out.push((node.id.clone(), p.items.clone()));
@@ -1346,8 +1781,11 @@ impl Render for DeckView {
                 .iter()
                 .find(|(_, p)| p.autofocus)
                 .and_then(|(id, _)| self.inputs.get(id).cloned());
-            if let Some(state) = target {
-                state.update(cx, |s, cx| s.focus(window, cx));
+            match target {
+                Some(state) => state.update(cx, |s, cx| s.focus(window, cx)),
+                // Something must hold focus for key bindings (⌘N, Esc) to
+                // reach the deck.
+                None => window.focus(&self.focus_handle, cx),
             }
         }
         let title = match &self.connection {
@@ -1360,13 +1798,21 @@ impl Render for DeckView {
         }
         let mut env = self.env(cx);
         env.view = Some(cx.entity().downgrade());
-        let theme = cx.theme();
+        env.window_active = window.is_window_active();
+        let p = Palette::global(cx);
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .track_focus(&self.focus_handle)
+            .key_context("Deck")
+            .on_action(cx.listener(Self::on_new_session_sheet))
+            .on_action(cx.listener(Self::on_dismiss))
+            .on_action(cx.listener(Self::on_abort_run))
+            .on_action(cx.listener(Self::on_focus_filter))
+            .font_family(UI_FONT)
+            .text_size(px(13.))
+            .text_color(p.label)
             .child(render_node(&self.definition.layout, &env, cx))
     }
 }

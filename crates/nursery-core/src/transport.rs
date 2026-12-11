@@ -189,6 +189,12 @@ pub trait Transport: Send + Sync + 'static {
     fn log(&self, session: &SessionRef, since: u64) -> Result<LogStream>;
     /// The session's current rendered terminal screen.
     fn screenshot(&self, session: &SessionRef) -> impl Future<Output = Result<Screen>> + Send;
+    /// `babysit events` of `host`: a snapshot of its sessions, then their
+    /// changes, as JSON lines (see [`crate::watch`]). Transports without it
+    /// return an error and the app polls [`Self::list`] instead.
+    fn events(&self, host: &str) -> Result<LogStream> {
+        bail!("no session events on {host}")
+    }
     /// Every session on every known host (local included), any namespace.
     fn list(&self) -> impl Future<Output = Result<Vec<SessionInfo>>> + Send;
     /// Remote hosts, as `--host` values (`local` is not included).
@@ -204,6 +210,7 @@ trait DynTransport: Send + Sync + 'static {
     fn dyn_status<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, SessionStatus>;
     fn dyn_attach(&self, session: &SessionRef, since: u64) -> Result<Attachment>;
     fn dyn_log(&self, session: &SessionRef, since: u64) -> Result<LogStream>;
+    fn dyn_events(&self, host: &str) -> Result<LogStream>;
     fn dyn_screenshot<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, Screen>;
     fn dyn_list(&self) -> BoxFuture<'_, Vec<SessionInfo>>;
     fn dyn_hosts(&self) -> BoxFuture<'_, Vec<String>>;
@@ -220,6 +227,9 @@ impl<T: Transport> DynTransport for T {
     }
     fn dyn_log(&self, session: &SessionRef, since: u64) -> Result<LogStream> {
         self.log(session, since)
+    }
+    fn dyn_events(&self, host: &str) -> Result<LogStream> {
+        self.events(host)
     }
     fn dyn_screenshot<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, Screen> {
         Box::pin(self.screenshot(session))
@@ -263,6 +273,9 @@ impl Transport for SharedTransport {
     }
     fn log(&self, session: &SessionRef, since: u64) -> Result<LogStream> {
         self.0.dyn_log(session, since)
+    }
+    fn events(&self, host: &str) -> Result<LogStream> {
+        self.0.dyn_events(host)
     }
     async fn screenshot(&self, session: &SessionRef) -> Result<Screen> {
         self.0.dyn_screenshot(session).await
@@ -496,6 +509,35 @@ impl Transport for CliTransport {
                 child,
                 registry: self.attached.clone(),
             }),
+        })
+    }
+
+    fn events(&self, host: &str) -> Result<LogStream> {
+        let mut c = self.command(host);
+        // `babysit events` ends when its stdin closes: keep a pipe open
+        // (nothing is ever written to it).
+        c.args(["events", "--interval", "1s"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child =
+            spawn_clean(&mut c).with_context(|| format!("spawning {} events", self.program))?;
+        let reader = child.stdout.take().expect("piped stdout");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let child = Arc::new(Mutex::new(child));
+        if let Ok(mut r) = self.attached.lock() {
+            r.push(child.clone());
+        }
+        Ok(LogStream {
+            reader: Box::pin(reader),
+            guard: Box::new((
+                AttachGuard {
+                    child,
+                    registry: self.attached.clone(),
+                },
+                stdin,
+            )),
         })
     }
 

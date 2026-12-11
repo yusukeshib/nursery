@@ -23,7 +23,13 @@ pub enum Action {
         host: String,
         cwd: Option<String>,
     },
+    /// Ask where to start a new session on `host` (opens the sheet).
+    BeginNewSession(String),
+    /// Close the new-session sheet.
+    CancelNewSession,
     StopSession(SessionRef),
+    /// Open or close the sidebar section of a host.
+    ToggleHost(String),
     /// Set filter `field` to `value` (see [`crate::filter::Filter::set`]).
     SetFilter {
         field: String,
@@ -116,6 +122,24 @@ pub fn resolve(
             }
         }
         "reset_filter" => Ok(Action::ResetFilter),
+        "begin_new_session" => call
+            .and_then(|c| text(&c.host, scope))
+            .or_else(|| current.map(|s| s.host.clone()))
+            .or_else(|| Some("local".to_owned()))
+            .map(Action::BeginNewSession)
+            .ok_or_else(|| "begin_new_session: no host".to_owned()),
+        "cancel_new_session" => Ok(Action::CancelNewSession),
+        "toggle_host" => call
+            .and_then(|c| text(&c.value, scope))
+            .or_else(|| {
+                scope
+                    .item
+                    .and_then(|i| i.get("host"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .map(Action::ToggleHost)
+            .ok_or_else(|| "toggle_host: no host (needs `value` or a host item)".to_owned()),
         "set_view" => call
             .and_then(|c| text(&c.value, scope))
             .map(Action::SetView)

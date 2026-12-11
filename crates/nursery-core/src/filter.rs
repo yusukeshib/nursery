@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::sessions::{SessionKind, classify, command_text};
+use crate::sessions::{SessionKind, classify, command_text, host_label};
 use crate::transport::SessionInfo;
 
 /// Fields `set_filter` / `toggle_filter` accept.
@@ -192,7 +192,20 @@ impl Filter {
             many => format!("{} hosts", many.len()),
         };
         let has = |k: SessionKind| self.kinds.contains(&k);
+        let host_items: Vec<Value> = choices
+            .iter()
+            .filter(|h| *h != ALL_HOSTS)
+            .map(|h| {
+                json!({
+                    "host": h,
+                    "label": host_label(h),
+                    "checked": self.hosts.contains(h),
+                })
+            })
+            .collect();
         json!({
+            "all_hosts": self.hosts.is_empty(),
+            "host_items": host_items,
             "query": self.query,
             "hosts": self.hosts,
             "kinds": self.kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
@@ -220,6 +233,8 @@ fn unknown_field(f: &str) -> String {
 #[serde(default)]
 pub struct DeckState {
     pub filter: Filter,
+    /// Hosts whose sidebar section is closed.
+    pub collapsed_hosts: Vec<String>,
 }
 
 impl DeckState {

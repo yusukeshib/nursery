@@ -96,21 +96,9 @@ impl Update {
                     t.push_notice(NoticeLevel::Error, e.clone());
                 }
             },
-            Update::Tail {
-                start,
-                output_bytes,
-            } => t.push_notice(
-                NoticeLevel::Info,
-                if *start == 0 {
-                    format!("read-only: showing the whole output ({output_bytes} bytes)")
-                } else {
-                    format!(
-                        "read-only: showing the output from byte {start} of {output_bytes} \
-                         (earlier output is not shown)"
-                    )
-                },
-            ),
-            Update::Offset(_) | Update::LogLine(_) => {}
+            // Where reading starts is shown by the view (an `earlier` row),
+            // not as a transcript notice.
+            Update::Tail { .. } | Update::Offset(_) | Update::LogLine(_) => {}
         }
     }
 }

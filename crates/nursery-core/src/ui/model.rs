@@ -3,6 +3,11 @@
 //! These types are the source of the JSON Schema printed by `nursery schema`
 //! (doc comments become descriptions), and validation deserializes node props
 //! into them.
+//!
+//! Styling is semantic: a definition names a role (a text style, a surface,
+//! a button variant), and the app's design system decides the font, color,
+//! size and shape for it, following macOS (system fonts, system colors,
+//! light and dark appearance). There are no free colors or font sizes.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -29,37 +34,85 @@ pub enum Justify {
     Between,
 }
 
-/// Theme colors.
+/// Text roles of the design system (macOS text styles and label colors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum Tone {
-    Default,
-    Muted,
-    Accent,
-    Success,
+pub enum TextStyle {
+    /// Window or pane title: 13 pt semibold, primary label.
+    Title,
+    /// Section header: 11 pt semibold, secondary label.
+    Headline,
+    /// Regular text: 13 pt, primary label.
+    Body,
+    /// Supporting text: 13 pt, secondary label.
+    Secondary,
+    /// Small supporting text: 11 pt, secondary label.
+    Caption,
+    /// Least important text (times, counts): 11 pt, tertiary label.
+    Tertiary,
+    /// Monospaced text (transcripts, commands): 12 pt, primary label.
+    Code,
+    /// Monospaced, secondary label.
+    CodeSecondary,
+    /// Monospaced, tertiary label.
+    CodeTertiary,
+    /// An error: 13 pt, system red.
+    Error,
+    /// Monospaced error output: 12 pt, system red.
+    CodeError,
+}
+
+/// Backgrounds of the design system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Surface {
+    /// Source-list sidebar: translucent window material.
+    Sidebar,
+    /// The content area (text background).
+    Content,
+    /// A bar at the edge of the sidebar or content (bottom bar, toolbar).
+    Bar,
+    /// A subtle full-width band (e.g. a user message).
+    Band,
+    /// A grouped box with a hairline border (e.g. a dialog request).
+    Card,
+    /// A code or output block.
+    Code,
+}
+
+/// A side of a container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+/// Symbols of the design system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Symbol {
+    /// A pi agent session.
+    Agent,
+    /// A process (terminal) session.
+    Terminal,
+    /// This Mac.
+    Laptop,
+    /// A remote host.
+    Globe,
+    Plus,
+    Filter,
+    Search,
+    ChevronRight,
+    ChevronDown,
+    Stop,
     Warning,
-    Danger,
+    Ellipsis,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TextSize {
-    Xs,
-    Sm,
-    Md,
-    Lg,
-    Xl,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Weight {
-    Normal,
-    Medium,
-    Bold,
-}
-
-/// Layout props shared by `row`, `column`, `scroll` and `bubble`.
+/// Layout props shared by `row`, `column`, `scroll` and `sheet`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContainerProps {
@@ -69,6 +122,12 @@ pub struct ContainerProps {
     /// Inner padding on all sides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub padding: Option<Px>,
+    /// Horizontal inner padding (overrides `padding` left and right).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding_x: Option<Px>,
+    /// Vertical inner padding (overrides `padding` top and bottom).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding_y: Option<Px>,
     /// Take the remaining space of the parent along its main axis.
     #[serde(default)]
     pub grow: bool,
@@ -78,15 +137,28 @@ pub struct ContainerProps {
     /// Main-axis distribution of children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub justify: Option<Justify>,
-    /// Draw a border.
-    #[serde(default)]
-    pub border: bool,
-    /// Background tone.
+    /// Background.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub background: Option<Tone>,
+    pub surface: Option<Surface>,
+    /// Hairline separators on these sides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub separator: Vec<Edge>,
     /// Fixed width in logical pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<Px>,
+    /// Fixed height in logical pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<Px>,
+    /// Dragging this area moves the window (title bar areas).
+    #[serde(default)]
+    pub drag: bool,
+    /// Monospaced text inside (transcripts).
+    #[serde(default)]
+    pub mono: bool,
+    /// Buttons with `hover_only` inside appear while the pointer is over
+    /// this container. Pressables always behave so.
+    #[serde(default)]
+    pub hover_group: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -96,46 +168,47 @@ pub enum Direction {
     Column,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PressStyle {
+    /// A source-list row: fixed row height, rounded selection in the
+    /// accent color with white text.
+    Row,
+    /// No highlight of its own (e.g. a section header).
+    Plain,
+}
+
 /// A container that runs an action when clicked (e.g. a list row). Inside a
 /// template the action sees the template's `item`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PressableProps {
     pub action: ActionSpec,
+    /// Look (default `row`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<PressStyle>,
     /// Condition (`path` or `!path`); highlighted as selected while it holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<String>,
-    /// Layout direction of the children (default `column`).
+    /// Condition; the contents are drawn in the tertiary label color while
+    /// it holds (e.g. a finished session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimmed: Option<String>,
+    /// Layout direction of the children (default `row`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<Direction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<Px>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub padding: Option<Px>,
+    pub padding_x: Option<Px>,
+    /// Extra space before the contents (a nested row); the selection still
+    /// spans the full width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indent: Option<Px>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align: Option<Align>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub justify: Option<Justify>,
-    #[serde(default)]
-    pub border: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub width: Option<Px>,
-}
-
-impl PressableProps {
-    /// The layout part, as for `row` / `column`.
-    pub fn container(&self) -> ContainerProps {
-        ContainerProps {
-            gap: self.gap,
-            padding: self.padding,
-            grow: false,
-            align: self.align,
-            justify: self.justify,
-            border: self.border,
-            background: None,
-            width: self.width,
-        }
-    }
 }
 
 /// A drop-down choice. Its selected value is `$.input.<id>` (`""` while
@@ -165,17 +238,26 @@ pub struct SelectProps {
 pub struct TextProps {
     /// Text with `{{ path }}` interpolation.
     pub text: String,
+    /// Role (default `body`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size: Option<TextSize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color: Option<Tone>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub weight: Option<Weight>,
+    pub style: Option<TextStyle>,
     #[serde(default)]
     pub italic: bool,
-    /// Monospace font.
+    /// One line, cut with an ellipsis when it does not fit.
     #[serde(default)]
-    pub mono: bool,
+    pub truncate: bool,
+    /// Take the remaining space of the parent along its main axis.
+    #[serde(default)]
+    pub grow: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IconProps {
+    pub symbol: Symbol,
+    /// Color role (default: the surrounding text color).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<TextStyle>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -205,38 +287,8 @@ pub struct CollapsibleProps {
     pub gap: Option<Px>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub padding: Option<Px>,
-    #[serde(default)]
-    pub border: bool,
-    /// Border color tone (with `border`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tone: Option<Tone>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub background: Option<Tone>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum BubbleSide {
-    /// Aligned to the left (assistant).
-    Start,
-    /// Aligned to the right (user).
-    End,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct BubbleProps {
-    /// Which side the bubble sits on.
-    #[serde(default = "default_side")]
-    pub side: BubbleSide,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tone: Option<Tone>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gap: Option<Px>,
-}
-
-fn default_side() -> BubbleSide {
-    BubbleSide::Start
+    pub surface: Option<Surface>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -263,11 +315,23 @@ fn yes() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextareaVariant {
+    /// A standard text field.
+    Field,
+    /// A rounded search field with a magnifying glass.
+    Search,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TextareaProps {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<String>,
+    /// Look (default `field`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<TextareaVariant>,
     /// Action run on Enter (Shift+Enter inserts a newline). Its `input` defaults
     /// to this textarea.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,26 +359,97 @@ pub struct TextareaProps {
     pub change: Option<ActionSpec>,
 }
 
+/// macOS button kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ButtonVariant {
-    Primary,
-    Secondary,
-    Ghost,
-    Danger,
+    /// The default button of a dialog (accent color; Return).
+    Default,
+    /// A standard push button.
+    Bordered,
+    /// No bezel until hovered (toolbar and inline buttons).
+    Borderless,
+    /// A push button for an action that destroys something.
+    Destructive,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ButtonProps {
-    /// Label with `{{ path }}` interpolation.
-    pub label: String,
+    /// Label with `{{ path }}` interpolation. Icon-only buttons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<Symbol>,
+    /// Help tag shown on hover (`{{ path }}` interpolation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
     pub action: ActionSpec,
+    /// Look (default `bordered`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<ButtonVariant>,
     /// Condition (`path` or `!path`); the button is disabled while it holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled: Option<String>,
+    /// Shown only while the pointer is over the enclosing pressable or
+    /// `hover_group` container.
+    #[serde(default)]
+    pub hover_only: bool,
+}
+
+/// One entry of a `menu_button` menu.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MenuEntry {
+    /// Item title (`{{ path }}` interpolation; inside `for_each`, `item` is
+    /// the element).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// A section title instead of an item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// A separator line instead of an item.
+    #[serde(default)]
+    pub separator: bool,
+    /// Condition for the checkmark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ActionSpec>,
+    /// Path to an array: one item per element, with the element as `item`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_each: Option<String>,
+}
+
+/// A borderless button that opens a menu.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MenuButtonProps {
+    pub icon: Symbol,
+    /// Help tag shown on hover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    /// Open the menu above the button (for buttons in a bottom bar).
+    #[serde(default)]
+    pub upward: bool,
+    /// Condition; the icon is drawn in the accent color while it holds
+    /// (e.g. a filter is active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+    pub items: Vec<MenuEntry>,
+}
+
+/// A modal sheet over the window (shown while `visible` holds).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SheetProps {
+    /// Action run on Escape or a click outside the sheet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismiss: Option<ActionSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<Px>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<Px>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -327,26 +462,20 @@ pub struct RawJsonProps {
     pub max_lines: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct BadgeProps {
-    /// Text with `{{ path }}` interpolation.
-    pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tone: Option<Tone>,
-}
-
 /// Action names known to this build.
 pub const ACTIONS: &[&str] = &[
     "send_prompt",
     "abort",
     "open_session",
     "new_session",
+    "begin_new_session",
+    "cancel_new_session",
     "stop_session",
     "send_rpc",
     "set_filter",
     "toggle_filter",
     "reset_filter",
+    "toggle_host",
     "set_view",
 ];
 
@@ -365,8 +494,9 @@ pub enum ActionSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ActionCall {
-    /// One of: send_prompt, abort, open_session, new_session, stop_session,
-    /// send_rpc, set_filter, toggle_filter, reset_filter, set_view.
+    /// One of: send_prompt, abort, open_session, new_session,
+    /// begin_new_session, cancel_new_session, stop_session, send_rpc,
+    /// set_filter, toggle_filter, reset_filter, toggle_host, set_view.
     pub name: String,
     /// `send_prompt`: id of the textarea whose text is sent (and cleared).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -376,7 +506,8 @@ pub struct ActionCall {
     /// is assigned by nursery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rpc: Option<Value>,
-    /// `new_session`: babysit host (`local`, `ts://<name>`, ...);
+    /// `new_session` / `begin_new_session`: babysit host (`local`,
+    /// `ts://<name>`, ...);
     /// `open_session` / `stop_session`: host of `session` (default `local`).
     /// `{{ path }}` interpolation, e.g. `{{ $.input.new-host }}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -397,7 +528,8 @@ pub struct ActionCall {
     /// `set_filter`: the new value (`{{ path }}` interpolation; lists are
     /// comma-separated, `hosts` takes `all` for every host);
     /// `toggle_filter`: the kind or host to add or remove; `set_view`:
-    /// transcript, log or screen.
+    /// transcript, log or screen; `toggle_host`: the host whose section
+    /// opens or closes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
 }

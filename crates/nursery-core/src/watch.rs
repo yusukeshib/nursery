@@ -1,0 +1,171 @@
+//! The session list kept current with `babysit events` (one stream per
+//! host) instead of polling `babysit list --all-hosts` (5 MB every 5 s for
+//! about 5,000 sessions).
+//!
+//! `babysit events` prints a `snapshot` of the host's sessions, then
+//! `changed` (a whole session row) and `removed` (an id) as the registry
+//! changes. [`HostSessions`] applies those lines; [`watch_host`] follows one
+//! host and reconnects when its stream ends.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use futures::AsyncReadExt as _;
+use futures::channel::mpsc::UnboundedSender;
+use serde_json::Value;
+
+use crate::framing::Framer;
+use crate::transport::{SessionInfo, Transport};
+
+/// What a host's event stream said.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostEvent {
+    /// Every session of the host (replaces what was known).
+    Snapshot(Vec<SessionInfo>),
+    Changed(Box<SessionInfo>),
+    Removed(String),
+    /// The stream ended or could not start; the last rows are kept.
+    Disconnected(String),
+}
+
+/// Parses one `babysit events` line of `host`. Lines that change nothing
+/// (`hello`, `synced`, unknown types) give `None`.
+pub fn parse_event(host: &str, line: &[u8]) -> Option<HostEvent> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let row = |mut r: Value| {
+        r["host"] = Value::String(host.to_owned());
+        SessionInfo::from_value(r).ok()
+    };
+    match v.get("type").and_then(Value::as_str)? {
+        "snapshot" => Some(HostEvent::Snapshot(
+            v.get("sessions")?
+                .as_array()?
+                .iter()
+                .filter_map(|r| row(r.clone()))
+                .collect(),
+        )),
+        "changed" => row(v.get("session")?.clone()).map(|s| HostEvent::Changed(Box::new(s))),
+        "removed" => Some(HostEvent::Removed(v.get("id")?.as_str()?.to_owned())),
+        "error" => Some(HostEvent::Disconnected(
+            v.get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("error")
+                .to_owned(),
+        )),
+        _ => None,
+    }
+}
+
+/// Every host's sessions, by host and id.
+#[derive(Debug, Clone, Default)]
+pub struct HostSessions {
+    hosts: BTreeMap<String, BTreeMap<String, SessionInfo>>,
+    /// Hosts whose stream is down, with why.
+    pub errors: BTreeMap<String, String>,
+}
+
+impl HostSessions {
+    /// Applies an event of `host`; returns whether the rows changed.
+    pub fn apply(&mut self, host: &str, event: HostEvent) -> bool {
+        match event {
+            HostEvent::Snapshot(rows) => {
+                self.errors.remove(host);
+                let new: BTreeMap<String, SessionInfo> =
+                    rows.into_iter().map(|s| (s.id.clone(), s)).collect();
+                let old = self.hosts.insert(host.to_owned(), new);
+                old.as_ref() != self.hosts.get(host)
+            }
+            HostEvent::Changed(s) => {
+                let rows = self.hosts.entry(host.to_owned()).or_default();
+                rows.insert(s.id.clone(), (*s).clone()) != Some(*s)
+            }
+            HostEvent::Removed(id) => self
+                .hosts
+                .get_mut(host)
+                .is_some_and(|r| r.remove(&id).is_some()),
+            HostEvent::Disconnected(why) => {
+                self.errors.insert(host.to_owned(), why);
+                false
+            }
+        }
+    }
+
+    /// All rows (any order; the sidebar sorts them).
+    pub fn rows(&self) -> Vec<SessionInfo> {
+        self.hosts
+            .values()
+            .flat_map(|r| r.values().cloned())
+            .collect()
+    }
+}
+
+/// Follows `host`'s `babysit events` until the receiver goes away,
+/// reconnecting after a pause whenever the stream ends.
+pub async fn watch_host<T: Transport>(
+    transport: &T,
+    host: String,
+    events: UnboundedSender<(String, HostEvent)>,
+) {
+    let send = |e: HostEvent| events.unbounded_send((host.clone(), e)).is_ok();
+    loop {
+        let why = match transport.events(&host) {
+            Err(e) => format!("{e:#}"),
+            Ok(mut stream) => {
+                let mut framer = Framer::new(0);
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    match stream.reader.read(&mut buf).await {
+                        Ok(0) => break "event stream ended".to_owned(),
+                        Err(e) => break format!("event stream failed: {e}"),
+                        Ok(n) => {
+                            for frame in framer.push(&buf[..n]) {
+                                if let Some(e) = parse_event(&host, &frame.bytes)
+                                    && !send(e)
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if !send(HostEvent::Disconnected(why)) {
+            return;
+        }
+        async_io::Timer::after(Duration::from_secs(3)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_keep_a_host_current() {
+        let mut s = HostSessions::default();
+        let snap = br#"{"type":"snapshot","sessions":[{"id":"a","state":"running"},{"id":"b","state":"exited"}]}"#;
+        let e = parse_event("ts://h", snap).unwrap();
+        assert!(s.apply("ts://h", e.clone()));
+        assert!(!s.apply("ts://h", e), "same snapshot changes nothing");
+        assert_eq!(s.rows().len(), 2);
+        assert!(s.rows().iter().all(|r| r.host == "ts://h"));
+
+        let changed = br#"{"type":"changed","session":{"id":"a","state":"exited"}}"#;
+        assert!(s.apply("ts://h", parse_event("ts://h", changed).unwrap()));
+        let a = s.rows().into_iter().find(|r| r.id == "a").unwrap();
+        assert_eq!(a.state, "exited");
+
+        let removed = br#"{"type":"removed","id":"b"}"#;
+        assert!(s.apply("ts://h", parse_event("ts://h", removed).unwrap()));
+        assert_eq!(s.rows().len(), 1);
+
+        assert_eq!(
+            parse_event("ts://h", br#"{"type":"hello","protocol":1}"#),
+            None
+        );
+        assert!(!s.apply("ts://h", HostEvent::Disconnected("down".into())));
+        assert_eq!(s.rows().len(), 1, "rows are kept while disconnected");
+        assert_eq!(s.errors["ts://h"], "down");
+    }
+}
