@@ -1891,12 +1891,18 @@ fn session_history_and_keys(cx: &mut TestAppContext) {
     let cursor = |cx: &mut VisualTestContext| {
         view.read_with(cx, |v, cx| v.inputs["input"].read(cx).cursor())
     };
+    // (GPUI Kit binds the caret keys to ⌘ only on macOS.)
+    let mac = cfg!(target_os = "macos");
     cx.simulate_keystrokes("cmd-left");
     idle(cx);
-    assert_eq!(cursor(cx), 0);
+    if mac {
+        assert_eq!(cursor(cx), 0);
+    }
     cx.simulate_keystrokes("cmd-right");
     idle(cx);
-    assert_eq!(cursor(cx), 5);
+    if mac {
+        assert_eq!(cursor(cx), 5);
+    }
     cx.simulate_keystrokes("cmd-up");
     cx.simulate_keystrokes("cmd-down");
     idle(cx);
