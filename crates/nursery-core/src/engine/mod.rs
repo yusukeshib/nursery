@@ -99,7 +99,7 @@ pub struct Options {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateFile {
     pub path: PathBuf,
-    /// Load only: a headless render must not change the app's saved state.
+    /// Load only: `ui render --live` must not change the app's saved state.
     pub read_only: bool,
 }
 
