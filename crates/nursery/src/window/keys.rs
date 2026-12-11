@@ -58,21 +58,33 @@ struct BoundKeys(std::collections::HashSet<String>);
 
 impl Global for BoundKeys {}
 
-/// Binds the keys `definition` binds that are not bound yet.
+/// Binds the keys `definition` binds that are not bound yet. Keys GPUI
+/// Kit's text fields bind too ([`shortcut::TEXT_FIELD_KEYS`]) are bound in
+/// their context as well, so the definition's binding comes first there
+/// (and passes a caret key on to the field while it has text, see
+/// [`WindowView::on_definition_key`]).
 pub(super) fn bind_definition_keys(definition: &Definition, cx: &mut App) {
     let keys: Vec<String> = definition_keys(definition)
         .into_iter()
         .filter(|k| !cx.default_global::<BoundKeys>().0.contains(k))
         .collect();
-    let bindings: Vec<KeyBinding> = keys
-        .iter()
-        .filter_map(|k| {
+    let input = KeyBindingContextPredicate::parse(INPUT_CONTEXT)
+        .ok()
+        .map(std::rc::Rc::new);
+    let mut bindings: Vec<KeyBinding> = Vec::new();
+    for k in &keys {
+        let mut contexts = vec![None];
+        if shortcut::TEXT_FIELD_KEYS.contains(&k.as_str()) {
+            contexts.push(input.clone());
+        }
+        for context in contexts {
             let action = Box::new(DefinitionKey { key: k.clone() });
-            KeyBinding::load(k, action, None, false, None, cx)
-                .inspect_err(|e| eprintln!("nursery: cannot bind `{k}`: {e}"))
-                .ok()
-        })
-        .collect();
+            match KeyBinding::load(k, action, context, false, None, cx) {
+                Ok(b) => bindings.push(b),
+                Err(e) => eprintln!("nursery: cannot bind `{k}`: {e}"),
+            }
+        }
+    }
     cx.bind_keys(bindings);
     cx.default_global::<BoundKeys>().0.extend(keys);
 }
@@ -237,13 +249,22 @@ impl WindowView {
     /// else presses the button, or focuses the textarea, whose `shortcut`
     /// it is while it is shown and enabled, else runs the `shortcuts`
     /// entry's action. An entry runs only while its `when` holds. Passed
-    /// on when nothing takes it (e.g. to Esc's Dismiss).
+    /// on when nothing takes it (e.g. to Esc's Dismiss), and a caret key
+    /// ([`shortcut::CARET_KEYS`]) while the focused text field has text,
+    /// to move its caret.
     pub(super) fn on_definition_key(
         &mut self,
         key: &DefinitionKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if shortcut::CARET_KEYS.contains(&key.key.as_str())
+            && self
+                .focused_input(window, cx)
+                .is_some_and(|s| !s.read(cx).value().is_empty())
+        {
+            return cx.propagate();
+        }
         if let Some((input, action)) = self.focused_key(&key.key, window, cx) {
             return self.run_action(&action, Some(&input), None, window, cx);
         }

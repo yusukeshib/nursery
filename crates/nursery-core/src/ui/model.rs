@@ -136,6 +136,9 @@ pub enum Symbol {
     Plus,
     Filter,
     Search,
+    /// Back (e.g. in the history).
+    ChevronLeft,
+    /// Forward, or a closed section.
     ChevronRight,
     ChevronDown,
     Stop,

@@ -45,8 +45,10 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     `EngineHandle::subscribe`. A subscription gets a snapshot,
     then patches, each with the typed `SessionHeader` of its revision (the
     open session, its title, how far earlier output moved the transcript,
-    whether earlier output can be loaded, the engine's notice): what the
-    window acts on, so it never reads `$` by fixed paths. Patches are
+    whether earlier output can be loaded, the engine's notice, and every
+    session the hosts list, which `$` has only filtered): what the
+    window acts on, so it never reads `$` by fixed paths. A patch can
+    carry only a new header (the listed sessions changed, `$` did not). Patches are
     `set` for a changed key, `splice` for the long lists
     (transcript items, sessions, log lines). Patches are coalesced (at most
     about 30 per second). They are built from what changed, not by
@@ -55,7 +57,7 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     only the transcript items the reducer changed (each item has a
     revision), with
     the same result as the full diff (checked in every engine test, as is
-    the header against the `$` it comes with).
+    the header against the `$` it comes with and the list).
     `uses` names the large raw fields the window's definition reads; the
     others are left out of `$`.
   - `pi`: what nursery knows about `pi --mode rpc` sessions: `pi::rpc`
@@ -82,19 +84,24 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     `ActionSpec::problems`. `resolve` evaluates an action's bindings into
     an `engine::protocol::Action` (actions on the open session name it)
     or a window-only `LocalAction` (the sheets, reading the composer for
-    `send_prompt`, `apply_update` and `dismiss_update`). A definition's action prop is an
+    `send_prompt`, `apply_update`, `dismiss_update`, and `go_back` /
+    `go_forward` through the window's history). A definition's action prop is an
     `ActionProp`: the parsed action, or the JSON as written when it does
     not parse, so `ui check` can say why.
 - **`crates/nursery`**: the GPUI app. The window holds only view state
   (scroll, expanded blocks, focus, hover, draft text, the New Session and
-  Rename sheets, its notice, the app update). It applies engine events to
+  Rename sheets, its notice, the app update, the history of sessions it
+  showed: every change of the header's session is a visit, and
+  `go_back` / `go_forward` open an earlier or later one the header still
+  lists). It applies engine events to
   its copy of `$`, resolves the definition's bindings, and sends resolved
   actions (`ui::action::resolve`; it carries out the `LocalAction`s
   itself). The boundary is strict both ways: the window writes only
   `$.view` (and `$.input`, its controls' values), keys the engine never
   builds, and reads the engine only through the definition's bindings and
   the `SessionHeader`. What the window does on its own is declared in the
-  definition: keys (`shortcut`, `shortcuts`, a textarea's `keys`), a
+  definition: keys (`shortcut`, `shortcuts`, a textarea's `keys`; the
+  window only keeps ⌘ arrows for the caret while a text field has text), a
   list's `on_reach_start`
   (the transcript's `load_earlier`), a sheet's `focus`. Appearance comes
   from `style.rs` (see [design.md](design.md)). The window is
@@ -104,9 +111,9 @@ check with `ui check` and `ui render`, which renders recorded data or, with
   their actions), `actions` (running definition actions and handling the
   answers), `overlays` (sheets, image preview, context menu), `keys`
   (key bindings and menus), `focus` (the composer's focus), `editing`
-  (readline keys, dropped files), `update_offer` (`$.view.update`) and
-  `layout` (queries over the definition's layout). `interpret.rs` turns
-  definition nodes into GPUI elements.
+  (readline keys, dropped files), `update_offer` (`$.view.update`),
+  `history` (the sessions shown, `$.view.history`; pure) and
+  `layout` (queries over the definition's layout). `interpret.rs` turns definition nodes into GPUI elements.
 
 No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
 `async-io`).

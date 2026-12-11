@@ -1151,6 +1151,116 @@ fn default_filter_shows_running_pi_rpc_sessions() {
     assert_eq!(d["filter"]["total"], parse_list(ALL_KINDS).unwrap().len());
 }
 
+/// The open session, if any.
+fn open_ref(d: &Value) -> Option<SessionRef> {
+    let s = &d["session"];
+    (s["open"] == true).then(|| item_ref(s))
+}
+
+/// Runs `open_adjacent_session` in `direction` until the open session
+/// stays: the sessions it opened, in order.
+fn walk(deck: &Deck, direction: &str) -> Vec<SessionRef> {
+    let mut opened: Vec<SessionRef> = Vec::new();
+    loop {
+        let before = open_ref(&deck.data());
+        deck.act(json!({"name": "open_adjacent_session", "direction": direction}))
+            .unwrap();
+        let now = open_ref(&deck.data());
+        if now == before {
+            return opened;
+        }
+        opened.push(now.expect("a session opened"));
+        assert!(opened.len() < 100, "no end: {opened:?}");
+    }
+}
+
+/// The sessions of the sidebar's rows, in order.
+fn row_refs(d: &Value) -> Vec<SessionRef> {
+    sessions(d).iter().map(item_ref).collect()
+}
+
+#[test]
+fn adjacent_sessions_follow_the_sidebar_rows() {
+    let fake = Fake::all_kinds();
+    // Nothing open: `previous` opens the last row.
+    let deck = Deck::new(&fake);
+    deck.show_all();
+    let rows = row_refs(&deck.data());
+    assert!(rows.len() > 3, "{rows:?}");
+    deck.act(json!({"name": "open_adjacent_session", "direction": "previous"}))
+        .unwrap();
+    assert_eq!(open_ref(&deck.data()).as_ref(), rows.last());
+    drop(deck);
+
+    // Nothing open: `next` opens the first row, then each row below in
+    // turn, and stops at the last.
+    let deck = Deck::new(&fake);
+    deck.show_all();
+    assert_eq!(walk(&deck, "next"), rows);
+    // Back up to the first, where it stops.
+    let mut up = rows[..rows.len() - 1].to_vec();
+    up.reverse();
+    assert_eq!(walk(&deck, "previous"), up);
+    assert_eq!(open_ref(&deck.data()).as_ref(), rows.first());
+
+    // A closed host section's rows are skipped.
+    let d = deck.data();
+    let first_host = rows[0].host.clone();
+    let other = rows
+        .iter()
+        .find(|r| r.host != first_host)
+        .expect("rows on two hosts")
+        .host
+        .clone();
+    deck.act(json!({"name": "toggle_host", "host": other}))
+        .unwrap();
+    let shown = row_refs(&deck.data());
+    assert!(shown.iter().all(|r| r.host != other));
+    assert!(shown.len() < row_refs(&d).len());
+    assert_eq!(walk(&deck, "next"), shown[1..]);
+    deck.act(json!({"name": "toggle_host", "host": other}))
+        .unwrap();
+
+    // The filter's rows only; with the open session filtered out, `next`
+    // opens the first row and `previous` the last.
+    let open = open_ref(&deck.data()).unwrap();
+    deck.act(json!({"name": "set_filter", "field": "hosts", "value": other}))
+        .unwrap();
+    let filtered = row_refs(&deck.data());
+    assert!(!filtered.is_empty() && !filtered.contains(&open));
+    assert!(filtered.iter().all(|r| r.host == other));
+    assert_eq!(walk(&deck, "next"), filtered);
+    deck.act(json!({"name": "open_session", "host": open.host, "id": open.id}))
+        .unwrap();
+    deck.act(json!({"name": "open_adjacent_session", "direction": "previous"}))
+        .unwrap();
+    assert_eq!(open_ref(&deck.data()).as_ref(), filtered.last());
+
+    // No rows: nothing opens.
+    deck.act(json!({"name": "set_filter", "field": "query", "value": "no such session"}))
+        .unwrap();
+    assert!(row_refs(&deck.data()).is_empty());
+    let before = open_ref(&deck.data());
+    deck.act(json!({"name": "open_adjacent_session", "direction": "next"}))
+        .unwrap();
+    assert_eq!(open_ref(&deck.data()), before);
+}
+
+#[test]
+fn the_header_lists_every_session_filtered_or_not() {
+    let fake = Fake::all_kinds();
+    let deck = Deck::new(&fake);
+    let listed = deck.h.with(|e| e.header().listed);
+    let all: std::collections::BTreeSet<SessionRef> = parse_list(ALL_KINDS)
+        .unwrap()
+        .iter()
+        .map(|s| SessionRef::new(s.host.clone(), s.id.clone()))
+        .collect();
+    assert_eq!(*listed, all);
+    // More than the default filter shows.
+    assert!(row_refs(&deck.data()).len() < all.len());
+}
+
 #[test]
 fn read_only_kinds_never_attach_or_write() {
     let fake = Fake::all_kinds();

@@ -3,7 +3,7 @@
 //! (`state.json`).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Weak;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +17,7 @@ use futures::{FutureExt as _, StreamExt as _};
 use super::{Engine, StateFile};
 use crate::filter::{Filter, SavedSession, SavedState};
 use crate::pi::reducer::NoticeLevel;
-use crate::sessions::{self, POLL_INTERVAL};
+use crate::sessions::{self, Direction, POLL_INTERVAL};
 use crate::tags::{self, TagColor, Tags};
 use crate::transport::{SessionInfo, SessionRef, SharedTransport, Transport as _};
 use crate::watch::{HostEvent, HostSessions, watch_host};
@@ -44,6 +44,8 @@ pub(super) struct SessionList {
     pub(super) sessions: Vec<Arc<SessionInfo>>,
     /// Changes whenever `sessions` does (see [`Engine::changes`]).
     pub(super) list_rev: u64,
+    /// The sessions of `sessions` (see [`super::SessionHeader::listed`]).
+    pub(super) listed: Arc<BTreeSet<SessionRef>>,
     /// Remote hosts from `babysit hosts`.
     pub(super) hosts: Vec<String>,
     pub(super) list_error: Option<String>,
@@ -93,6 +95,7 @@ impl SessionList {
         let list = Self {
             sessions: Vec::new(),
             list_rev: 0,
+            listed: Arc::default(),
             hosts: Vec::new(),
             list_error: None,
             hosts_error: None,
@@ -193,6 +196,11 @@ impl Engine {
             return;
         }
         if rows != list.sessions {
+            list.listed = Arc::new(
+                rows.iter()
+                    .map(|s| SessionRef::new(s.host.clone(), s.id.clone()))
+                    .collect(),
+            );
             list.sessions = rows;
             list.list_rev += 1;
         }
@@ -243,6 +251,20 @@ impl Engine {
         self.list.filter = next;
         self.save_state();
         Ok(())
+    }
+
+    /// Opens the session of the sidebar row before or after the open
+    /// session's (the rows the filter shows, without those of closed host
+    /// sections). Nothing past either end; with no row of the open session,
+    /// the first row going down and the last going up.
+    pub(super) fn open_adjacent_session(&mut self, direction: Direction) {
+        let list = &self.list;
+        let shown = list.filter.apply(&list.sessions, &list.tags);
+        let rows = sessions::sidebar_sessions(&shown, &list.sidebar_hosts(), &list.collapsed_hosts);
+        let current = self.current_ref();
+        if let Some(s) = sessions::adjacent(&rows, current.as_ref(), direction) {
+            self.open_session(s.clone());
+        }
     }
 
     /// Opens or closes the sidebar section of `host`.

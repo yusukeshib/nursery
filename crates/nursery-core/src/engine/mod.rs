@@ -204,6 +204,7 @@ impl Engine {
                 e.notify(NoticeLevel::Error, err);
             }
             e.publishing.published = e.data();
+            e.publishing.header = e.header();
         }
         engine
     }
@@ -294,6 +295,10 @@ impl Engine {
             Action::SendRpc { rpc, .. } => return self.send(rpc, reply),
             Action::OpenSession { host, id } => {
                 self.open_session(SessionRef::new(host, id));
+                Ok(())
+            }
+            Action::OpenAdjacentSession { direction } => {
+                self.open_adjacent_session(direction);
                 Ok(())
             }
             Action::RestoreSession => {

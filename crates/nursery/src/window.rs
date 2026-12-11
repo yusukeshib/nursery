@@ -1,7 +1,7 @@
 //! The window: a client of the engine. It holds view state only (the
 //! definition, input and select states, list states, expanded blocks,
 //! resized containers, focus, the new-session and rename sheets, the
-//! appearance), keeps a local copy of the engine's data model `$` and its
+//! appearance, the history of sessions shown), keeps a local copy of the engine's data model `$` and its
 //! [`SessionHeader`] from its events, and sends it resolved actions.
 //!
 //! The boundary: the window writes only `$.view` (and `$.input`, which is
@@ -28,12 +28,15 @@
 //! - [`focus`]: keeping keyboard focus on the composer;
 //! - [`editing`]: readline keys and dropped files in text fields;
 //! - [`update_offer`]: the app update offered in `$.view.update`;
+//! - [`history`]: the sessions shown, for Back and Forward
+//!   (`$.view.history`);
 //! - [`layout`]: queries over the definition's layout (its widgets, what is
 //!   shown, sheets).
 
 mod actions;
 mod editing;
 mod focus;
+mod history;
 mod keys;
 mod layout;
 mod lists;
@@ -58,6 +61,7 @@ use crate::menu::{self, ContextMenuState};
 use crate::style::{self, Accent, Palette, TextSize, UI_FONT};
 use crate::{update, window_state};
 
+use history::{History, Step};
 use keys::{MenuConfirm, MenuDown, MenuUp, NewSessionSheet, bind_definition_keys};
 use lists::ListEntry;
 use overlays::Preview;
@@ -123,6 +127,9 @@ pub struct WindowView {
     context_menu: Option<ContextMenuState>,
     /// The text ⌃K, ⌃U and ⌃W cut last, for ⌃Y.
     kill_buffer: String,
+    /// The sessions shown, for `go_back` and `go_forward`
+    /// (`$.view.history`).
+    history: History,
     /// `window.json`, where the bounds and `widths` are saved (`None` in
     /// `ui render` and tests).
     window_state: Option<PathBuf>,
@@ -197,6 +204,7 @@ impl WindowView {
             preview: None,
             context_menu: None,
             kill_buffer: String::new(),
+            history: History::default(),
             window_state: None,
             accent,
             focus_handle: cx.focus_handle(),
@@ -374,11 +382,14 @@ impl WindowView {
         if self.header.notice != notice_before {
             self.local_notice = None;
         }
-        // Another session: its own collapsibles and focus.
+        // Another session: its own collapsibles and focus, and a visit.
         let session = self.current_session();
         if session != session_before {
             self.expanded = Rc::new(HashMap::new());
             self.focus_pending = true;
+            if let Some(s) = &session {
+                self.history.shown(s);
+            }
         }
         // Earlier output prepended: keep showing what was shown.
         let added = if session == session_before {
@@ -399,7 +410,8 @@ impl WindowView {
     }
 
     /// Puts the window's keys into the data: `$.view` (its sheets, notice,
-    /// update and definition status). Nothing else of `$` is written.
+    /// update, definition status and history). Nothing else of `$` is
+    /// written.
     fn compose(&mut self) {
         let ui_status = if self.ui_errors.is_empty() {
             "ok"
@@ -434,13 +446,34 @@ impl WindowView {
             Some(text) => json!({"level": "error", "error": true, "text": text}),
             None => Value::Null,
         };
+        let listed = |s: &SessionRef| self.header.listed.contains(s);
+        let history = json!({
+            "can_go_back": self.history.can_go(Step::Back, listed),
+            "can_go_forward": self.history.can_go(Step::Forward, listed),
+        });
         Rc::make_mut(&mut self.data)["view"] = json!({
             "notice": notice,
             "new_session": new_session,
             "rename": rename,
             "update": update,
             "ui": { "status": ui_status, "errors": self.ui_errors },
+            "history": history,
         });
+    }
+
+    /// Shows the session one step back or forward in the history, past
+    /// sessions no longer listed (see [`History::go`]).
+    fn go(&mut self, step: Step, cx: &mut Context<Self>) {
+        let listed = self.header.listed.clone();
+        let shown = self.current_session();
+        if let Some(s) = self
+            .history
+            .go(step, shown.as_ref(), |s| listed.contains(s))
+        {
+            self.open_session(s, cx);
+        }
+        self.compose();
+        cx.notify();
     }
 
     /// Restores the widths of `resizable` containers and saves them (with

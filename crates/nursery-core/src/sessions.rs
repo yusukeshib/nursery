@@ -325,17 +325,8 @@ pub fn session_rows<'a>(
     tags: &Tags,
     with_raw: bool,
 ) -> Vec<SessionRow<'a>> {
-    let mut rows: Vec<(SessionKind, &SessionInfo)> =
-        list.into_iter().map(|s| (classify(s), s)).collect();
-    // Kinds in their order (deck, pi_rpc, process); then RFC 3339 UTC
-    // timestamps sort as strings, and rows without one go last.
-    rows.sort_by(|(ka, a), (kb, b)| {
-        ka.cmp(kb)
-            .then_with(|| b.started_at.cmp(&a.started_at))
-            .then_with(|| a.host.cmp(&b.host))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    rows.into_iter()
+    sorted(list)
+        .into_iter()
         .map(|(kind, s)| {
             let is = |r: Option<&SessionRef>| r.is_some_and(|r| r.host == s.host && r.id == s.id);
             let is_selected = is(selected);
@@ -373,6 +364,69 @@ pub fn session_rows<'a>(
             }
         })
         .collect()
+}
+
+/// `list` in the order of the sidebar's rows, with each row's kind: agents
+/// (deck) first, then subagents (pi_rpc), then processes, each group newest
+/// first.
+fn sorted<'a>(
+    list: impl IntoIterator<Item = &'a SessionInfo>,
+) -> Vec<(SessionKind, &'a SessionInfo)> {
+    let mut rows: Vec<(SessionKind, &SessionInfo)> =
+        list.into_iter().map(|s| (classify(s), s)).collect();
+    // Kinds in their order (deck, pi_rpc, process); then RFC 3339 UTC
+    // timestamps sort as strings, and rows without one go last.
+    rows.sort_by(|(ka, a), (kb, b)| {
+        ka.cmp(kb)
+            .then_with(|| b.started_at.cmp(&a.started_at))
+            .then_with(|| a.host.cmp(&b.host))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    rows
+}
+
+/// The sessions of the sidebar's rows, in its order (see
+/// [`sidebar_items`]): those of `shown` on each of `hosts` that is not in
+/// `collapsed`.
+pub fn sidebar_sessions(
+    shown: &[&SessionInfo],
+    hosts: &[String],
+    collapsed: &[String],
+) -> Vec<SessionRef> {
+    hosts
+        .iter()
+        .filter(|h| !collapsed.contains(h))
+        .flat_map(|host| sorted(shown.iter().copied().filter(|s| &s.host == host)))
+        .map(|(_, s)| SessionRef::new(s.host.clone(), s.id.clone()))
+        .collect()
+}
+
+/// A step through the sidebar's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    /// The row above.
+    Previous,
+    /// The row below.
+    Next,
+}
+
+/// The session of the row next to `current`'s in `rows` in `direction`:
+/// none past either end. When `current` is none of `rows` (nothing is
+/// selected), the first row going down and the last going up.
+pub fn adjacent<'a>(
+    rows: &'a [SessionRef],
+    current: Option<&SessionRef>,
+    direction: Direction,
+) -> Option<&'a SessionRef> {
+    let at = current.and_then(|c| rows.iter().position(|r| r == c));
+    let i = match (at, direction) {
+        (None, Direction::Next) => 0,
+        (None, Direction::Previous) => rows.len().checked_sub(1)?,
+        (Some(i), Direction::Next) => i + 1,
+        (Some(i), Direction::Previous) => i.checked_sub(1)?,
+    };
+    rows.get(i)
 }
 
 /// How a host is named in the sidebar: `This Mac` for `local`, the node
@@ -491,6 +545,43 @@ mod tests {
         );
         assert_eq!(items[2]["collapsed"], true);
         assert_eq!(items[2]["count"], 2);
+
+        // The sessions of the rows, in the same order; none of a collapsed
+        // host.
+        let ids = |collapsed: &[String]| -> Vec<String> {
+            sidebar_sessions(&shown, &hosts, collapsed)
+                .into_iter()
+                .map(|s| format!("{}/{}", s.host, s.id))
+                .collect()
+        };
+        assert_eq!(ids(&[]), ["local/l1", "ts://a/a2", "ts://a/a1"]);
+        assert_eq!(ids(&["ts://a".to_owned()]), ["local/l1"]);
+        assert_eq!(ids(&["local".to_owned()]), ["ts://a/a2", "ts://a/a1"]);
+    }
+
+    #[test]
+    fn adjacent_rows_stop_at_the_ends() {
+        let rows: Vec<SessionRef> = ["a", "b", "c"]
+            .iter()
+            .map(|id| SessionRef::new("local", *id))
+            .collect();
+        let step = |current: Option<&str>, direction| {
+            let current = current.map(|id| SessionRef::new("local", id));
+            adjacent(&rows, current.as_ref(), direction).map(|s| s.id.clone())
+        };
+        use Direction::{Next, Previous};
+        assert_eq!(step(Some("a"), Next).as_deref(), Some("b"));
+        assert_eq!(step(Some("b"), Next).as_deref(), Some("c"));
+        assert_eq!(step(Some("c"), Next), None);
+        assert_eq!(step(Some("c"), Previous).as_deref(), Some("b"));
+        assert_eq!(step(Some("a"), Previous), None);
+        // Nothing selected (or a session no row shows): the first row going
+        // down, the last going up.
+        assert_eq!(step(None, Next).as_deref(), Some("a"));
+        assert_eq!(step(None, Previous).as_deref(), Some("c"));
+        assert_eq!(step(Some("hidden"), Next).as_deref(), Some("a"));
+        assert_eq!(adjacent(&[], None, Next), None);
+        assert_eq!(adjacent(&[], None, Previous), None);
     }
 
     #[test]

@@ -19,6 +19,30 @@ Download `nursery-<version>-arm64.dmg` from the latest
 (Apple silicon, macOS 13 or later), open it and drag nursery to
 Applications. The app is signed with a Developer ID and notarized by Apple.
 
+## Keys
+
+The default UI definition binds these (a custom `ui.json` can change
+them; see [docs/ui-definition.md](docs/ui-definition.md)):
+
+| Key | Does |
+|---|---|
+| ⌘N | New Session… |
+| ⌘F | Focus the sidebar's Filter |
+| ⌘[ or ⌘← | Back: the session shown before, as in a browser |
+| ⌘] or ⌘→ | Forward |
+| ⌘↑ / ⌘↓ | The session above / below in the sidebar |
+| ⌘. or Esc | Interrupt the run (Esc in the composer) |
+| ⌥↑ | Put queued messages back in the composer |
+| ⌘+ / ⌘- / ⌘0 | Text size |
+
+In a text field that has text, ⌘←, ⌘→, ⌘↑ and ⌘↓ move the caret as
+usual (line start and end, start and end of the text); in an empty one,
+or with focus outside text fields, they navigate. ⌘[ and ⌘] always go
+back and forward. The Back and Forward buttons at the left of the
+session header do the same. The history is the window's, in memory
+(the last 100 sessions shown); sessions that no longer exist are
+skipped.
+
 ## Updates
 
 Only the app bundle updates itself: when nursery runs as

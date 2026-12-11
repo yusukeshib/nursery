@@ -88,9 +88,9 @@ pub struct DataModel {
     hosts: Vec<String>,
     /// Session list and action status.
     deck: DeckData<'static>,
-    /// The window's own state: its sheets, its notice, the app update and
-    /// the definition's load status (set by the window; the engine never
-    /// sees it).
+    /// The window's own state: its sheets, its notice, the app update,
+    /// the definition's load status and the history of sessions shown (set
+    /// by the window; the engine never sees it).
     view: ViewData,
 }
 
@@ -112,6 +112,20 @@ struct ViewData {
     update: Option<UpdateData>,
     /// The definition's load status.
     ui: UiData,
+    /// The window's history of sessions shown (`go_back`, `go_forward`).
+    history: HistoryData,
+}
+
+/// `$.view.history`: the sessions this window showed, as a browser's
+/// history (in memory only).
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct HistoryData {
+    /// `go_back` shows another session: one shown before the current one
+    /// is still listed.
+    can_go_back: bool,
+    /// `go_forward` shows another session: one Back left is still listed.
+    can_go_forward: bool,
 }
 
 /// `$.view.notice`, shaped as `$.deck.notice`.

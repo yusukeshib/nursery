@@ -18,7 +18,9 @@ use serde_json::Value;
 use crate::screen::{Screen, parse_screenshot};
 
 /// A session on a host. `host` is `local`, an SSH destination or `ts://name`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct SessionRef {
     pub host: String,
     pub id: String,

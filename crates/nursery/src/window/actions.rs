@@ -12,6 +12,7 @@ use nursery_core::ui::path::Scope;
 use serde_json::Value;
 
 use super::WindowView;
+use super::history::Step;
 
 /// What to do when the engine answers an action.
 pub(super) enum Then {
@@ -207,6 +208,8 @@ impl WindowView {
             }
             LocalAction::ApplyUpdate => self.apply_update(cx),
             LocalAction::DismissUpdate => self.dismiss_update(cx),
+            LocalAction::GoBack => self.go(Step::Back, cx),
+            LocalAction::GoForward => self.go(Step::Forward, cx),
         }
     }
 
