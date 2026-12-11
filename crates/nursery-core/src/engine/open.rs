@@ -6,7 +6,7 @@
 //! its connection, driver and transcript depends on how it was opened
 //! ([`Body`]), so no field is there for a kind it does not apply to.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -19,12 +19,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::cache::Cached;
 use super::{Engine, Reply};
 use crate::framing::Frame;
 use crate::pi::reducer::{NoticeLevel, Transcript, apply};
 use crate::pi::rpc::{DialogAnswer, Kind, Line, Response, StreamingBehavior, command};
 use crate::pi::sync::{
-    Command, ConnState, Update, client_prefix, gap_source, line_source, run_session,
+    Command, ConnState, Start, SyncState, Update, client_prefix, gap_source, line_source,
+    run_session_from,
 };
 use crate::screen::Screen;
 use crate::sessions::{SessionKind, classify};
@@ -142,6 +144,13 @@ pub(super) enum Body {
         /// Commands whose response the engine waits for (`clear_queue`),
         /// by id. Dropped with the session: the waiters then give up.
         awaiting: HashMap<String, oneshot::Sender<Response>>,
+        /// The driver's command ids and sync phase, kept with the
+        /// transcript when the session is switched away from.
+        sync: Rc<RefCell<SyncState>>,
+        /// The transcript is synced: every line before `conn.offset` is
+        /// applied to it and none after (from a snapshot, or resumed from
+        /// the cache), so it can be kept and resumed.
+        synced: bool,
     },
     /// A read-only transcript replayed from the session's output, with
     /// load earlier: `pi_rpc` sessions, and deck sessions that do not run
@@ -188,14 +197,20 @@ pub(super) enum ProcessView {
 }
 
 impl Body {
-    /// The body of a session opened with `conn`.
-    fn new(conn: &Connection, commands: Option<mpsc::UnboundedSender<Command>>) -> Self {
+    /// The body of a session opened with `conn` (its driver's `commands`
+    /// and `start` for a deck session).
+    fn new(conn: &Connection, deck: Option<(mpsc::UnboundedSender<Command>, &Start)>) -> Self {
         if conn.control {
             // Without a driver (`ui render`): nothing reads the commands.
-            let commands = commands.unwrap_or_else(|| mpsc::unbounded().0);
+            let (commands, sync, synced) = match deck {
+                Some((commands, start)) => (commands, start.sync.clone(), start.resume.is_some()),
+                None => (mpsc::unbounded().0, Rc::default(), false),
+            };
             Body::Deck {
                 commands,
                 awaiting: HashMap::new(),
+                sync,
+                synced,
             }
         } else if conn.kind == SessionKind::Process {
             Body::Process(Process {
@@ -405,6 +420,10 @@ impl Engine {
     /// that runs (by its row) with the deck driver, anything else
     /// read-only. Opening the open session again only reconnects when its
     /// driver has stopped or it would now open as another kind.
+    ///
+    /// A deck session switched away from keeps its transcript in the cache
+    /// ([`super::cache`]); reopened, it shows that at once and resumes from
+    /// its offset, unless its row says it started again since.
     pub(super) fn open_session_as(&mut self, session: SessionRef, kind: SessionKind) {
         // Liveness comes from the row (`babysit status` says running for a
         // dead session). A session without a row is taken as running.
@@ -424,6 +443,8 @@ impl Engine {
         if self.waiting.remove(&session).is_some() {
             self.track_waiting();
         }
+        // After `leave_open_session`, which reads the open transcript.
+        self.keep_open_transcript();
         self.close_session();
         self.pending_restore = None;
         if self.list.last_session.as_ref() != Some(&session) {
@@ -437,7 +458,27 @@ impl Engine {
             );
             return self.mark();
         };
-        let conn = Connection::new(&session, kind, control);
+        let mut conn = Connection::new(&session, kind, control);
+        // Kept when switched away from: only a deck session that runs and
+        // has not started again resumes (any other open drops the entry).
+        let started_at = self.list.row(&session).and_then(|r| r.started_at.clone());
+        let cached = self
+            .cache
+            .take(&session)
+            .filter(|c| control && c.started_at == started_at);
+        let (transcript, start) = match cached {
+            Some(c) => {
+                // Shown as it was, reconnecting until attached.
+                conn.offset = c.offset;
+                conn.state = ConnState::Reconnecting { offset: c.offset };
+                let start = Start {
+                    sync: Rc::new(RefCell::new(c.sync)),
+                    resume: Some(c.offset),
+                };
+                (c.transcript, start)
+            }
+            None => (Transcript::new(), Start::default()),
+        };
         let (up_tx, mut up_rx) = mpsc::unbounded();
         let target = session.clone();
         let done = Rc::new(Cell::new(false));
@@ -453,8 +494,11 @@ impl Engine {
         };
         let (commands, run) = if control {
             let (cmd_tx, cmd_rx) = mpsc::unbounded();
+            let driver_start = start.clone();
             let run = self.ex.spawn(async move {
-                if let Err(e) = run_session(&transport, target, cmd_rx, end_rx, up_tx).await {
+                let r =
+                    run_session_from(&transport, target, driver_start, cmd_rx, end_rx, up_tx).await;
+                if let Err(e) = r {
                     eprintln!("nursery: session driver: {e:#}");
                 }
                 done_flag.set(true);
@@ -487,7 +531,7 @@ impl Engine {
         });
         self.open = Some(OpenSession {
             session,
-            body: Body::new(&conn, commands),
+            body: Body::new(&conn, commands.map(|c| (c, &start))),
             conn,
             driver: Some(Driver {
                 end,
@@ -495,11 +539,43 @@ impl Engine {
                 run,
                 pump,
             }),
-            transcript: Transcript::new(),
+            transcript,
             last_progress: None,
             expiry: None,
         });
+        // A kept transcript's dialogs may have timed out while away.
+        self.track_dialogs();
         self.mark();
+    }
+
+    /// Keeps the open session's transcript in the cache when it can resume
+    /// later: a synced deck session that has not exited.
+    fn keep_open_transcript(&mut self) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let Body::Deck {
+            sync, synced: true, ..
+        } = &open.body
+        else {
+            return;
+        };
+        if !open.conn.control
+            || open.driver.is_none()
+            || matches!(open.conn.state, ConnState::Exited(_))
+        {
+            return;
+        }
+        let cached = Cached {
+            transcript: std::mem::take(&mut open.transcript),
+            offset: open.conn.offset,
+            sync: sync.borrow().clone(),
+            started_at: self
+                .list
+                .row(&open.session)
+                .and_then(|r| r.started_at.clone()),
+        };
+        self.cache.put(open.session.clone(), cached);
     }
 
     /// Ends the open session's driver (and its screenshots). The session
@@ -550,7 +626,7 @@ impl Engine {
                 (Update::Notice { .. } | Update::State(_), Body::Replay(r)) => {
                     r.history.push_other(transcript.source(), u.clone());
                 }
-                (Update::Reset { .. }, _) => conn.state = ConnState::Live,
+                (Update::Reset { .. } | Update::Resumed, _) => conn.state = ConnState::Live,
                 (Update::Offset(o), _) => conn.offset = *o,
                 (Update::LogLine(text), Body::Process(p)) => p.log.push(text.clone()),
                 (Update::Line(Line::Json(r)), Body::Deck { awaiting, .. }) => {
@@ -564,6 +640,14 @@ impl Engine {
             }
             if let Update::State(s) = u {
                 conn.state = s.clone();
+            }
+            if let Body::Deck { synced, .. } = &mut *body {
+                match u {
+                    Update::Reset { .. } | Update::Resumed => *synced = true,
+                    // Syncing (again) from a snapshot.
+                    Update::State(ConnState::Connecting) => *synced = false,
+                    _ => {}
+                }
             }
             u.apply_to(transcript);
             // Dialogs found before the snapshot that nursery answered

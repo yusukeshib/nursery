@@ -63,6 +63,13 @@ impl Framer {
         self.buf_start + self.buf.len() as u64 + self.dropped
     }
 
+    /// Stream offset of the first byte of the incomplete line: every line
+    /// before it has been returned. A new framer reading the stream from
+    /// here gives the lines after those, the incomplete one first.
+    pub fn committed(&self) -> u64 {
+        self.buf_start
+    }
+
     /// Bytes of an incomplete trailing line (as kept).
     pub fn pending(&self) -> &[u8] {
         &self.buf
