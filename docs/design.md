@@ -53,7 +53,8 @@ Decide details from these.
   kind · status).
 - **Transcript**: SF Mono. The user's messages are on an accent-tinted band.
   Thinking is dim italic. A tool call is a one-line header (tool name,
-  summary, status) that expands to its arguments and result. Images in a
+  summary, status) that expands to its arguments and result on a click; it
+  stays collapsed while it runs, so the transcript does not jump. Images in a
   result (e.g. `read` of a screenshot) show below the header even while it
   is collapsed, as in pi's TUI. A read-only
   session shows a note where the composer would be.
