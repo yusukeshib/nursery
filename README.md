@@ -12,6 +12,13 @@ session on every host (this Mac, SSH, tailnet), with full control of `pi
 - [docs/ui-definition.md](docs/ui-definition.md): the JSON UI definition
   agents can edit.
 
+## Install
+
+Download `nursery-<version>-arm64.dmg` from the latest
+[GitHub Release](https://github.com/yusukeshib/nursery/releases/latest)
+(Apple silicon, macOS 13 or later), open it and drag nursery to
+Applications. The app is signed with a Developer ID and notarized by Apple.
+
 ## Build and run
 
 Rust 1.100.0 is pinned in `rust-toolchain.toml` (gpui-macros 0.3.0 needs it).
@@ -45,6 +52,44 @@ Started this way the app gets launchd's minimal `PATH`. When `babysit` is not
 on it and `NURSERY_BABYSIT` is unset, nursery takes `PATH` from your login
 shell (`$SHELL -l -i`), as a terminal would have it.
 
+## Releases
+
+Every push to `main` publishes a release (`.github/workflows/release.yml`,
+on an arm64 macOS runner):
+
+- Version `0.1.<N>`, N = the number of commits on `main`
+  (`git rev-list --count HEAD`); tag `v0.1.<N>`. The app's
+  `CFBundleShortVersionString` is `0.1.<N>` and `CFBundleVersion` is `N`;
+  `Cargo.toml` keeps its version. When the tag exists already, the run
+  publishes nothing, so re-runs are safe.
+- `scripts/release.sh` builds the release, bundles `nursery.app`, signs it
+  with the Developer ID Application identity (team `4TZUUASNPN`, hardened
+  runtime, no entitlements), packs it into a DMG with an `/Applications`
+  link, signs the DMG, notarizes it with `notarytool`, staples the ticket
+  to the DMG and checks both with `spctl`. The workflow then creates the
+  GitHub Release with the DMG attached.
+- Pull requests that change the release tooling build an unsigned DMG in
+  CI to check the macOS build and packaging.
+
+Repository secrets the workflow needs (without them the run fails at its
+"Signing secrets" step and publishes nothing):
+
+| Secret | Value |
+| --- | --- |
+| `MACOS_CERTIFICATE` | base64 of the Developer ID Application `.p12` (certificate and private key) |
+| `MACOS_CERTIFICATE_PASSWORD` | the `.p12` password |
+| `APPLE_API_KEY` | base64 of an App Store Connect API key (`AuthKey_….p8`) |
+| `APPLE_API_KEY_ID` | that key's ID |
+| `APPLE_API_ISSUER_ID` | the issuer ID of the App Store Connect team |
+
+Instead of the API key, notarization can use an Apple ID: `APPLE_ID`,
+`APPLE_APP_PASSWORD` (an app-specific password) and `APPLE_TEAM_ID`.
+
+Locally, `scripts/release.sh --unsigned` builds
+`target/release/dist/nursery-<version>-arm64-unsigned.dmg` (ad-hoc app,
+unsigned DMG, not notarized) to check packaging; the same environment
+variables make a signed release (see the header of `scripts/release.sh`).
+
 ## Development
 
 ```sh
@@ -60,7 +105,7 @@ connection drops mid-line. Without `babysit` on `PATH` it is skipped, unless
 `NURSERY_REQUIRE_BABYSIT` is set (as in CI).
 
 CI (GitHub Actions, ubuntu): fmt, clippy, core tests (with babysit installed),
-and `cargo check` of the app with GPUI's Linux system libraries.
+and the app tests with GPUI's Linux system libraries. Releases: see above.
 
 ### GPUI and GPUI Kit
 
