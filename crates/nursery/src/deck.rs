@@ -38,6 +38,10 @@ struct UpdateOffer {
     bundle: PathBuf,
     staged: update::Staged,
     state: UpdateState,
+    /// The user closed its toast (`dismiss_update`). Kept while the same
+    /// build is offered again; a newer build or a restart shows the toast
+    /// again. The sidebar notice stays either way.
+    dismissed: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -524,7 +528,8 @@ impl DeckView {
         self.update_checker = Some(checker);
     }
 
-    /// Offers a verified update of `bundle` (`$.deck.update`). Nothing is
+    /// Offers a verified update of `bundle` (`$.deck.update`), with its
+    /// toast unless the user dismissed it for this build. Nothing is
     /// installed until the user runs `apply_update`.
     pub fn offer_update(
         &mut self,
@@ -539,10 +544,15 @@ impl DeckView {
         {
             return;
         }
+        let dismissed = self
+            .update
+            .as_ref()
+            .is_some_and(|u| u.dismissed && u.staged.build == staged.build);
         self.update = Some(UpdateOffer {
             bundle,
             staged,
             state: UpdateState::Ready,
+            dismissed,
         });
         self.compose();
         cx.notify();
@@ -583,6 +593,16 @@ impl DeckView {
         .detach();
     }
 
+    /// Hides the update toast for the offered build (`dismiss_update`).
+    fn dismiss_update(&mut self, cx: &mut Context<Self>) {
+        let Some(offer) = &mut self.update else {
+            return self.set_local_notice("dismiss_update: no update is offered", cx);
+        };
+        offer.dismissed = true;
+        self.compose();
+        cx.notify();
+    }
+
     /// Puts the view's keys into the data: `ui`, `deck.new_session`,
     /// `deck.rename`, `deck.update` and the notice.
     fn compose(&mut self) {
@@ -613,7 +633,8 @@ impl DeckView {
                     UpdateState::Failed(e) => ("failed", Some(e)),
                 };
                 json!({"version": u.staged.version, "state": state,
-                    "installing": state == "installing", "error": error})
+                    "ready": state == "ready", "installing": state == "installing",
+                    "failed": state == "failed", "toast": !u.dismissed, "error": error})
             }
             None => Value::Null,
         };
@@ -965,6 +986,7 @@ impl DeckView {
                 cx.notify();
             }
             LocalAction::ApplyUpdate => self.apply_update(cx),
+            LocalAction::DismissUpdate => self.dismiss_update(cx),
         }
     }
 

@@ -113,8 +113,15 @@ struct UpdateData {
     version: String,
     /// `ready`, `installing` or `failed`.
     state: String,
+    /// `state` is ready: offered, not being installed, no failure.
+    ready: bool,
     /// `state` is installing: the bundle is being replaced.
     installing: bool,
+    /// `state` is failed: the last `apply_update` failed (see `error`).
+    failed: bool,
+    /// The update toast is shown: not dismissed (`dismiss_update`) for
+    /// this version since nursery started.
+    toast: bool,
     /// Why the last `apply_update` failed (nursery keeps running the old
     /// version), null otherwise.
     error: Option<String>,

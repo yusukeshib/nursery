@@ -77,7 +77,15 @@ Decide details from these.
   notice sits above the Filter field: "Update available (0.1.N)" in
   secondary text and a bordered Restart to Update button. It stays until
   clicked (nursery never restarts on its own); a failed install shows why
-  in red below the text. At the bottom, a Filter
+  in red below the text. The same update also shows as a toast floating
+  at the top center of the window, over the content (nothing moves): a
+  pill on a translucent material (dark in dark mode, light in light mode)
+  with a leading check icon, "nursery 0.1.N is ready", an accent Restart
+  to Update button and a small round ✕. It shows "Installing nursery
+  0.1.N…" while it installs and the error after a failed install (with
+  Restart to Update to retry). ✕ hides the toast for that version until a
+  newer one is ready or nursery restarts; the sidebar notice stays. At the
+  bottom, a Filter
   field and a menu that opens upward (kinds, Running Only, hosts, Reset).
 - **Header**: the session title with its color dot and one line of
   secondary text (host · kind · status; the id first when the session has

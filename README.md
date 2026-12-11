@@ -46,12 +46,17 @@ check.
   Gatekeeper accepts it as notarized (`spctl -a -t exec`), and its
   `CFBundleVersion` is N. A build that fails any check is deleted and never
   offered.
-- **Apply**: a verified update shows "Update available (0.1.N)" with
-  Restart to Update at the bottom of the sidebar. nursery never restarts on
-  its own. The click copies the update next to the running bundle, checks
-  its signature again, moves the old bundle aside, moves the new one into
-  place and removes the old one (the old bundle is put back when a step
-  fails, and the notice says why), then opens it with `open -n` (passing
+- **Apply**: a verified update shows a toast at the top center of the
+  window, "nursery 0.1.N is ready" with Restart to Update, and "Update
+  available (0.1.N)" with Restart to Update at the bottom of the sidebar.
+  The toast stays until it is applied or closed (✕); closing it hides it
+  for that version until a newer one is ready or nursery restarts, while
+  the sidebar notice stays. Installing and a failed install show in both.
+  nursery never restarts on its own. The click copies the update next to
+  the running bundle, checks its signature again, moves the old bundle
+  aside, moves the new one into place and removes the old one (the old
+  bundle is put back when a step fails, and the notice says why), then
+  opens it with `open -n` (passing
   on `HOME` and `NURSERY_BABYSIT`) and quits.
 
 The same updater runs from the command line:
@@ -192,7 +197,10 @@ and the app tests with GPUI's Linux system libraries. Releases: see above.
 - Optional `driver` feature: GPUI Kit's in-process driver for scripted checks
   of the real window (debug builds, `GPUI_KIT_DRIVER=stdin` or
   `socket:<path>`; see GPUI Kit's `docs/DRIVER.md`). It does not take focus
-  or send global input. Example:
+  or send global input. With the feature, `NURSERY_DRIVER_UPDATE=<N>`
+  offers a fake update 0.1.N at launch, so the update toast and sidebar
+  notice can be checked; its staged app does not exist, so Restart to
+  Update fails without installing anything. Example:
 
   ```sh
   cargo build -p nursery --features driver

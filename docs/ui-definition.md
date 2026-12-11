@@ -47,7 +47,7 @@ refused.
 ```
 
 - **Nodes**: containers (`row`, `column`, `scroll`, `pressable`,
-  `collapsible`, `sheet`), content (`text`, `spans`, `markdown`, `icon`,
+  `collapsible`, `sheet`, `toast`), content (`text`, `spans`, `markdown`, `icon`,
   `tag`, `raw_json`, `images`, `virtual_list`) and controls (`textarea`, `select`, `button`,
   `menu_button`). Every node needs a stable `id`; any node can have
   `visible: "<condition>"`.
@@ -114,6 +114,23 @@ refused.
   click runs `action` as usual, the double click runs only
   `double_action` (the default definition opens a session on a click and
   renames it on a double click). `ui check` checks it like `action`.
+- **Toasts**: a `toast` (only in `layout`) is a notice floating at the
+  top center of its parent, just under the title bar, over the content:
+  it takes no room, so nothing moves when it appears. It is a pill on
+  the toast material (translucent; dark in dark mode, light in light
+  mode, with a hairline border and a shadow) with its children in a
+  row, then, when it has a `dismiss` action, a small round close button
+  (✕) that runs it. It shows while its `visible` holds; nursery never
+  hides it on a timer. `gap` spaces the children (default 10) and
+  `max_width` caps its width (default 560; long text should `truncate`).
+  Put it in the root to center it in the window, after the content and
+  before any sheets (later siblings draw on top). Toasts shown at once
+  overlap, so show one at a time. `ui check` checks `dismiss` like a
+  sheet's and reports a toast inside a template. The default definition
+  shows the app update in one (`update-toast`): "nursery 0.1.N is
+  ready" with Restart to Update (`apply_update`), "Installing nursery
+  0.1.N…" while it installs, and the error after a failed install, with
+  Restart to Update to retry; ✕ runs `dismiss_update`.
 - **Images**: clicking an image of an `images` node opens it in the
   window's preview sheet (Esc, a click outside or its close button closes
   it).
@@ -142,9 +159,11 @@ refused.
   `stop_session`, `cancel_stop`, `rename_session`, `set_filter`, `toggle_filter`,
   `reset_filter`, `toggle_host`, `set_tag`, `set_view`, and the window-only
   `begin_new_session` / `cancel_new_session` (the New Session sheet) and
-  `begin_rename` / `cancel_rename` (the Rename sheet) and `apply_update`
+  `begin_rename` / `cancel_rename` (the Rename sheet), `apply_update`
   (install the update in `$.deck.update` and restart; see the README's
-  Updates). A name alone works
+  Updates) and `dismiss_update` (hide the update toast for that
+  version: `$.deck.update.toast` turns false until a newer version is
+  offered or nursery restarts; the update stays offered). A name alone works
   for actions that need no argument (`"stop_session"`); otherwise write
   `{"name": "set_view", "value": "screen"}`. The schema (`Action` and
   `ActionSpec`, and `x-actions`) lists every action, its description and
@@ -187,8 +206,9 @@ refused.
   `$.screen` (process views), `$.filter`, `$.hosts`, `$.deck` (list errors,
   busy, notices, pending Stop, the open New Session and Rename sheets, and
   `update`: a verified app update with `version`, `state` (`ready`,
-  `installing`, `failed`), `installing` and `error`, null while there is
-  none),
+  `installing`, `failed`), the booleans `ready`, `installing` and
+  `failed` for conditions, `toast` (not dismissed with `dismiss_update`)
+  and `error`, null while there is none),
   `$.input.<id>` (controls) and `$.ui` (definition status). The window sets
   `$.input`, `$.ui`, `$.deck.new_session`, `$.deck.rename` and
   `$.deck.update`; the engine

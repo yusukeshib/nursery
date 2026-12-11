@@ -340,6 +340,30 @@
         ]
       },
       {
+        "id": "update-toast",
+        "type": "toast",
+        "visible": "$.deck.update.toast",
+        "dismiss": "dismiss_update",
+        "children": [
+          { "id": "update-toast-ready-icon", "type": "icon", "symbol": "check_circle", "style": "title", "visible": "$.deck.update.ready" },
+          { "id": "update-toast-installing-icon", "type": "icon", "symbol": "download_circle", "style": "title", "tint": "accent", "visible": "$.deck.update.installing" },
+          { "id": "update-toast-failed-icon", "type": "icon", "symbol": "warning", "style": "title", "tint": "orange", "visible": "$.deck.update.failed" },
+          { "id": "update-toast-ready-text", "type": "text", "text": "nursery {{ $.deck.update.version }} is ready", "style": "title", "truncate": true, "visible": "$.deck.update.ready" },
+          { "id": "update-toast-installing-text", "type": "text", "text": "Installing nursery {{ $.deck.update.version }}…", "style": "title", "truncate": true, "visible": "$.deck.update.installing" },
+          {
+            "id": "update-toast-failed",
+            "type": "column",
+            "grow": true,
+            "visible": "$.deck.update.failed",
+            "children": [
+              { "id": "update-toast-failed-text", "type": "text", "text": "nursery {{ $.deck.update.version }} could not be installed", "style": "title", "truncate": true },
+              { "id": "update-toast-error", "type": "text", "text": "{{ $.deck.update.error }}", "style": "caption", "tint": "red", "truncate": true }
+            ]
+          },
+          { "id": "update-toast-restart", "type": "button", "label": "Restart to Update", "variant": "default", "action": "apply_update", "visible": "!$.deck.update.installing" }
+        ]
+      },
+      {
         "id": "rename-sheet",
         "type": "sheet",
         "visible": "$.deck.rename",

@@ -26,6 +26,7 @@ const CONTAINERS: &[&str] = &[
     "column",
     "scroll",
     "sheet",
+    "toast",
     "pressable",
     "collapsible",
 ];
@@ -749,6 +750,34 @@ impl Checker {
                     _ => NodeKind::Sheet(t),
                 }
             }
+            "toast" => {
+                let t: ToastProps = self.props(p, &ty, &props)?;
+                if ctx.in_template() {
+                    self.error(
+                        p,
+                        "toast cannot be used inside a template",
+                        Some("a toast in `layout` (e.g. a child of the root)".into()),
+                    );
+                }
+                if let Some(w) = t.max_width
+                    && !(w.is_finite() && w > 0.)
+                {
+                    self.error(
+                        &format!("{p}/max_width"),
+                        format!("max_width must be positive, not {w}"),
+                        Some("a width in logical pixels, e.g. 560".into()),
+                    );
+                }
+                match &t.dismiss {
+                    Some(a) if !self.action(&format!("{p}/dismiss"), a, ctx) => {
+                        NodeKind::Unsupported {
+                            type_name: ty.clone(),
+                            reason: format!("unknown action `{}`", a.name().unwrap_or_default()),
+                        }
+                    }
+                    _ => NodeKind::Toast(t),
+                }
+            }
             "text" => {
                 let t: TextProps = self.props(p, &ty, &props)?;
                 self.template_string(&format!("{p}/text"), &t.text, ctx);
@@ -1261,6 +1290,12 @@ fn check_inputs(c: &mut Checker, n: &Node, inputs: &Inputs) {
                 );
             }
         }
+        NodeKind::Sheet(SheetProps {
+            dismiss: Some(a), ..
+        })
+        | NodeKind::Toast(ToastProps {
+            dismiss: Some(a), ..
+        }) => check_action_inputs(c, &format!("{ptr}/dismiss"), a, inputs),
         _ => {}
     }
     for ch in &n.children {
@@ -1830,6 +1865,78 @@ mod tests {
         ] {
             assert!(p.contains(&e(want)), "{want} missing in {p:?}");
         }
+    }
+
+    /// A `toast` is a container in `layout` with an optional `dismiss`
+    /// action; it is checked like a sheet.
+    #[test]
+    fn toast_is_a_layout_container_with_a_dismiss_action() {
+        let ok = r#"{"version": 1, "layout": {"id": "root", "type": "row", "children": [
+            {"id": "t", "type": "toast", "visible": "$.deck.update.toast", "dismiss": "dismiss_update",
+             "gap": 8, "max_width": 480, "children": [
+                {"id": "t-icon", "type": "icon", "symbol": "check_circle", "visible": "$.deck.update.ready"},
+                {"id": "t-busy", "type": "icon", "symbol": "download_circle", "visible": "$.deck.update.installing"},
+                {"id": "t-text", "type": "text", "text": "nursery {{ $.deck.update.version }} is ready", "style": "title"},
+                {"id": "t-err", "type": "text", "text": "{{ $.deck.update.error }}", "visible": "$.deck.update.failed"},
+                {"id": "t-go", "type": "button", "label": "Restart to Update", "variant": "default", "action": "apply_update"}
+            ]},
+            {"id": "plain", "type": "toast", "children": [{"id": "p", "type": "text", "text": "hi"}]}
+        ]}}"#;
+        let c = check(ok);
+        assert!(c.issues.is_empty(), "{:#?}", c.issues);
+        let root = &c.definition.unwrap().layout;
+        match &root.children[0].kind {
+            NodeKind::Toast(t) => {
+                assert_eq!(
+                    t.dismiss,
+                    Some(ActionProp::Valid(ActionSpec::DismissUpdate {}))
+                );
+                assert_eq!((t.gap, t.max_width), (Some(8.), Some(480.)));
+            }
+            other => panic!("not a toast: {other:?}"),
+        }
+        assert_eq!(root.children[0].children.len(), 5);
+        assert!(matches!(&root.children[1].kind, NodeKind::Toast(t) if t.dismiss.is_none()));
+
+        let bad = r#"{"version": 1, "layout": {"id": "root", "type": "row", "children": [
+            {"id": "a", "type": "toast", "position": "bottom"},
+            {"id": "b", "type": "toast", "max_width": 0},
+            {"id": "c", "type": "toast", "visible": "$.deck.update.toastt"},
+            {"id": "in", "type": "textarea"},
+            {"id": "d", "type": "toast", "dismiss": {"name": "set_filter", "field": "query", "value": "{{ $.input.nope }}"}}
+        ]}, "templates": [{"name": "t", "match": {"kind": "user"}, "layout":
+            {"id": "t", "type": "toast", "children": []}}]}"#;
+        let c = check(bad);
+        assert!(!c.ok());
+        let p = pointers(bad);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        let w = |s: &str| (Severity::Warning, s.to_owned());
+        for want in [
+            e("/layout/children/0/position"),
+            e("/layout/children/1/max_width"),
+            w("/layout/children/2/visible"),
+            e("/layout/children/4/dismiss/value"),
+            e("/templates/0/layout"),
+        ] {
+            assert!(p.contains(&want), "{want:?} missing in {p:?}");
+        }
+        assert!(
+            c.issues.iter().all(|i| i.expected.is_some()),
+            "{:#?}",
+            c.issues
+        );
+
+        // An unknown dismiss action renders the toast as a placeholder.
+        let unknown = r#"{"version": 1, "layout": {"id": "root", "type": "row", "children": [
+            {"id": "a", "type": "toast", "dismiss": "dismiss_updat"}
+        ]}}"#;
+        let c = check(unknown);
+        assert!(c.ok(), "{:#?}", c.issues);
+        assert_eq!(pointers(unknown), vec![w("/layout/children/0/dismiss")]);
+        assert!(matches!(
+            c.definition.unwrap().layout.children[0].kind,
+            NodeKind::Unsupported { .. }
+        ));
     }
 
     /// Paths that do not resolve in the data model are warnings with the

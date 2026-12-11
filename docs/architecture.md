@@ -71,7 +71,7 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     `ActionSpec::problems`. `resolve` evaluates an action's bindings into
     an `engine::protocol::Action` (actions on the open session name it)
     or a window-only `LocalAction` (the sheets, reading the composer for
-    `send_prompt`, and `apply_update`). A definition's action prop is an
+    `send_prompt`, `apply_update` and `dismiss_update`). A definition's action prop is an
     `ActionProp`: the parsed action, or the JSON as written when it does
     not parse, so `ui check` can say why.
 - **`crates/nursery`**: the GPUI app. The window holds only view state
