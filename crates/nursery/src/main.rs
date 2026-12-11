@@ -75,15 +75,28 @@ enum UiCommand {
     },
     /// Print the built-in default definition.
     Default,
-    /// Render a definition against recorded pi RPC records to a PNG.
+    /// Render a definition to a PNG without a window: against recorded pi
+    /// RPC records (`--fixture`), or against the real babysit hosts as the
+    /// app would show them now (`--live`).
     Render {
         file: PathBuf,
         /// Raw session output (`babysit log --raw`), JSONL.
-        #[arg(long)]
-        fixture: PathBuf,
+        #[arg(long, required_unless_present = "live", conflicts_with = "live")]
+        fixture: Option<PathBuf>,
         /// Session list for `$.sessions` (`babysit list --all-hosts --json`).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "live")]
         sessions: Option<PathBuf>,
+        /// Read the session list (and `--session`) from babysit, with the
+        /// app's saved filter, and render once it has loaded.
+        #[arg(long)]
+        live: bool,
+        /// With `--live`: open this session first, as `HOST/ID` (`local/ID`,
+        /// `ts://name/ID`). Read-only unless it is a deck session.
+        #[arg(long, requires = "live")]
+        session: Option<String>,
+        /// With `--live`: give up waiting for the data after this many seconds.
+        #[arg(long, default_value_t = 30)]
+        wait: u64,
         #[arg(long)]
         out: PathBuf,
         #[arg(long, default_value_t = 900.)]
@@ -118,12 +131,23 @@ fn main() -> ExitCode {
                     file,
                     fixture,
                     sessions,
+                    live,
+                    session,
+                    wait,
                     out,
                     width,
                     height,
                 },
-        }) => ui_render(&file, &fixture, sessions.as_deref(), &out, width, height)
-            .map(|()| ExitCode::SUCCESS),
+        }) => {
+            let data = if live {
+                live_data(session.as_deref(), Duration::from_secs(wait))
+            } else {
+                let fixture = fixture.expect("clap requires --fixture without --live");
+                fixture_data(&fixture, sessions.as_deref())
+            };
+            data.and_then(|d| ui_render(&file, d, &out, width, height))
+                .map(|()| ExitCode::SUCCESS)
+        }
         None => {
             let preselect = cli.session.map(|id| SessionRef::new(cli.host, id));
             run_window(preselect, cli.ui);
@@ -291,24 +315,8 @@ fn ready<T: 'static>(task: Task<T>) -> Result<T> {
     }
 }
 
-fn ui_render(
-    file: &Path,
-    fixture: &Path,
-    sessions: Option<&Path>,
-    out: &Path,
-    width: f32,
-    height: f32,
-) -> Result<()> {
-    let text =
-        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let checked = ui::check(&text);
-    let Some(definition) = checked.definition else {
-        bail!(
-            "{} has errors:\n{}",
-            file.display(),
-            serde_json::to_string_pretty(&checked.to_json())?
-        );
-    };
+/// The data model for a recorded session (`ui render --fixture`).
+fn fixture_data(fixture: &Path, sessions: Option<&Path>) -> Result<serde_json::Value> {
     let bytes = std::fs::read(fixture).with_context(|| format!("reading {}", fixture.display()))?;
     let mut transcript = Transcript::new();
     let mut framer = Framer::new(0);
@@ -332,6 +340,73 @@ fn ui_render(
         )?),
         None => None,
     };
+    Ok(engine::render_data(connection, transcript, session_rows))
+}
+
+/// The data model the app would show now (`ui render --live`): an engine on
+/// the real babysit hosts with the saved filter, `session` opened, once the
+/// list and the session have loaded.
+fn live_data(session: Option<&str>, wait: Duration) -> Result<serde_json::Value> {
+    use nursery_core::engine::protocol::{Action, Method};
+    let session = session
+        .map(|s| {
+            s.rsplit_once('/')
+                .map(|(host, id)| SessionRef::new(host, id))
+                .with_context(|| format!("--session {s}: expected HOST/ID"))
+        })
+        .transpose()?;
+    let cli = CliTransport::new();
+    let state = definition::config_dir().join("state.json");
+    let engine = Engine::spawn(SharedTransport::new(cli.clone()), Some(state));
+    let result = (|| {
+        let block = |m: Method| futures::executor::block_on(engine.call(m));
+        if let Some(s) = &session {
+            block(Method::Action(Action::OpenSession {
+                host: s.host.clone(),
+                id: s.id.clone(),
+            }))
+            .map_err(anyhow::Error::msg)?;
+        }
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            let data = block(Method::State).map_err(anyhow::Error::msg)?;
+            let listed = data["deck"]["list_loaded"].as_bool() == Some(true);
+            let status = data["session"]["status"].as_str().unwrap_or("none");
+            let opened = session.is_none()
+                || !matches!(status, "none" | "connecting" | "loading" | "reconnecting");
+            if listed && opened {
+                // Let a live stream deliver what is already buffered.
+                std::thread::sleep(Duration::from_millis(500));
+                return block(Method::State).map_err(anyhow::Error::msg);
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!("data not loaded after {wait:?} (list loaded: {listed}, session: {status})");
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    })();
+    cli.kill_attached();
+    result
+}
+
+/// Renders `data` with the definition in `file` offscreen to `out`.
+fn ui_render(
+    file: &Path,
+    data: serde_json::Value,
+    out: &Path,
+    width: f32,
+    height: f32,
+) -> Result<()> {
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let checked = ui::check(&text);
+    let Some(definition) = checked.definition else {
+        bail!(
+            "{} has errors:\n{}",
+            file.display(),
+            serde_json::to_string_pretty(&checked.to_json())?
+        );
+    };
 
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
@@ -354,10 +429,7 @@ fn ui_render(
             move |window, cx| {
                 cx.new(|cx| {
                     let mut v = DeckView::new(definition, None, window, cx);
-                    v.show_data(
-                        engine::render_data(connection, transcript, session_rows),
-                        cx,
-                    );
+                    v.show_data(data, cx);
                     v
                 })
             },
