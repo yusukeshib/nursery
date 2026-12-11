@@ -1444,7 +1444,10 @@ fn definition_keys(cx: &mut TestAppContext) {
 /// Every key the window binds itself (and GPUI Kit's text fields) is one a
 /// definition cannot bind (`nursery_core::ui::shortcut::RESERVED`), but for
 /// GPUI Kit's code editor keys, which the window's textareas do not handle
-/// (a key they do not handle goes on to the window's binding).
+/// (a key they do not handle goes on to the window's binding). macOS only:
+/// GPUI Kit binds other keys elsewhere (ctrl for cmd), and nursery is a Mac
+/// app.
+#[cfg(target_os = "macos")]
 #[gpui_kit::test]
 fn window_keys_cannot_be_bound_by_a_definition(cx: &mut TestAppContext) {
     cx.update(|cx| {
