@@ -58,7 +58,7 @@ mod open;
 mod publish;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -167,6 +167,17 @@ pub struct Engine {
     pending_stop: Option<PendingStop>,
     /// Deck sessions nursery has titled (or tried to) from a prompt.
     titled: HashSet<SessionRef>,
+    /// The extension dialogs nursery answered (written), by request id:
+    /// the response. A session opened again shows them answered, although
+    /// its output does not say so.
+    answered: HashMap<String, Value>,
+    /// Sessions left (another one was opened) while a dialog in them
+    /// waited for the user, with when all those dialogs time out at the
+    /// latest (`None`: never). Their rows `needs_attention` until then,
+    /// until they end, or until they are opened again.
+    waiting: HashMap<SessionRef, Option<u64>>,
+    /// The timer that drops the next `waiting` entry when it times out.
+    waiting_timer: Option<(u64, Task<()>)>,
     /// What was published, and to whom.
     publishing: Publishing,
 }
@@ -195,6 +206,9 @@ impl Engine {
                 notice: None,
                 pending_stop: None,
                 titled: HashSet::new(),
+                answered: HashMap::new(),
+                waiting: HashMap::new(),
+                waiting_timer: None,
                 publishing: Publishing::new(),
             })
         });
@@ -231,6 +245,7 @@ impl Engine {
             tasks.extend(open.into_tasks());
         }
         tasks.extend(self.publishing.task.take());
+        tasks.extend(self.waiting_timer.take().map(|(_, t)| t));
         self.publishing.subscribers.clear();
         tasks
     }
@@ -269,6 +284,7 @@ impl Engine {
                     | Action::Abort { .. }
                     | Action::Dequeue { .. }
                     | Action::SendRpc { .. }
+                    | Action::AnswerDialog { .. }
             )
         {
             return self.fail_reply(reply, "this engine only observes sessions: refused");
@@ -293,6 +309,9 @@ impl Engine {
             Action::Abort { .. } => return self.take_queue(true, reply),
             Action::Dequeue { .. } => return self.take_queue(false, reply),
             Action::SendRpc { rpc, .. } => return self.send(rpc, reply),
+            Action::AnswerDialog {
+                request_id, answer, ..
+            } => return self.answer_dialog(request_id, answer, reply),
             Action::OpenSession { host, id } => {
                 self.open_session(SessionRef::new(host, id));
                 Ok(())

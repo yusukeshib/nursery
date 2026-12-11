@@ -123,6 +123,16 @@ Decide details from these.
   "This session has ended.", with its transcript still readable. A
   session that runs keeps its composer, disabled with the reason while it
   connects or reconnects.
+- **Extension dialogs** are cards in the transcript: an orange warning
+  symbol while pi waits, the title and message, then the answer controls
+  of pi's dialog: one push button per option (select), a text field with
+  a default Submit button (input; editor, prefilled with the extension's
+  text; Return submits, ⇧Return breaks the line), a default Confirm and
+  a Deny button (confirm), and a borderless Cancel. Once answered (or
+  closed, or timed out) the controls go and a quiet line says how it
+  ended. A read-only session shows the options or prefilled text and
+  "The session's owner answers this request." instead. A session row
+  whose session waits on a dialog has an orange dot at its end.
 - **Composer**: a text field that grows with its text up to 8 lines, then
   scrolls. During a run, messages sent steer it; pi queues them, and the
   composer lists them above it as pi's terminal interface does
@@ -159,8 +169,8 @@ Decide details from these.
 - **The composer has focus** whenever an open, live pi session shows it
   and no sheet or preview is open: at launch, after opening a session,
   after sending, after a sheet closes and after a click outside text
-  fields and controls (the transcript, its text, empty space). The Filter field and a
-  sheet's field keep focus while the user is in them. A printable key
+  fields and controls (the transcript, its text, empty space). The Filter field, a
+  sheet's field and a dialog's text field keep focus while the user is in them. A printable key
   typed while no text field has focus goes into the composer.
 - **Text is selectable** as in a document: dragging over the transcript
   (messages, replies, thinking, tool headers, arguments, results, diffs,

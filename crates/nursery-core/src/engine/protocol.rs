@@ -20,6 +20,7 @@ use serde_json::Value;
 use super::View;
 use crate::filter::FilterField;
 use crate::pi::reducer::NoticeLevel;
+use crate::pi::rpc::DialogAnswer;
 use crate::sessions::Direction;
 use crate::transport::SessionRef;
 use crate::ui::DataUses;
@@ -50,7 +51,7 @@ pub enum Method {
 /// ones).
 ///
 /// Actions on the open session (`send_prompt`, `abort`, `dequeue`,
-/// `send_rpc`, `set_view`, `load_earlier`) name it with `host` and `id`; the engine
+/// `send_rpc`, `answer_dialog`, `set_view`, `load_earlier`) name it with `host` and `id`; the engine
 /// refuses them when another session is open (the client's view of the open
 /// session can lag behind the engine's).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -131,6 +132,18 @@ pub enum Action {
         id: String,
         rpc: Value,
     },
+    /// Answer the open (deck) session's pending extension dialog
+    /// `request_id` with an `extension_ui_response`: `{"value": text}`
+    /// (select, input, editor), `{"confirmed": bool}` (confirm) or
+    /// `"cancelled"` (any). Refused for a dialog that is not pending or
+    /// does not take the answer. The reply comes once it is written; the
+    /// dialog then shows how it was answered.
+    AnswerDialog {
+        host: String,
+        id: String,
+        request_id: String,
+        answer: DialogAnswer,
+    },
     /// Set filter `field` to `value`.
     SetFilter {
         field: FilterField,
@@ -176,6 +189,7 @@ impl Action {
             | Action::Abort { host, id }
             | Action::Dequeue { host, id }
             | Action::SendRpc { host, id, .. }
+            | Action::AnswerDialog { host, id, .. }
             | Action::SetView { host, id, .. }
             | Action::LoadEarlier { host, id } => Some((host, id)),
             _ => None,
@@ -326,6 +340,36 @@ mod tests {
                     host: "local".into(),
                     id: "x".into(),
                     rpc: json!({"type": "get_state"}),
+                },
+            ),
+            (
+                json!({"name": "answer_dialog", "host": "local", "id": "x", "request_id": "r1",
+                    "answer": {"value": "Allow"}}),
+                Action::AnswerDialog {
+                    host: "local".into(),
+                    id: "x".into(),
+                    request_id: "r1".into(),
+                    answer: DialogAnswer::Value("Allow".into()),
+                },
+            ),
+            (
+                json!({"name": "answer_dialog", "host": "local", "id": "x", "request_id": "r2",
+                    "answer": {"confirmed": false}}),
+                Action::AnswerDialog {
+                    host: "local".into(),
+                    id: "x".into(),
+                    request_id: "r2".into(),
+                    answer: DialogAnswer::Confirmed(false),
+                },
+            ),
+            (
+                json!({"name": "answer_dialog", "host": "local", "id": "x", "request_id": "r3",
+                    "answer": "cancelled"}),
+                Action::AnswerDialog {
+                    host: "local".into(),
+                    id: "x".into(),
+                    request_id: "r3".into(),
+                    answer: DialogAnswer::Cancelled,
                 },
             ),
             (

@@ -44,6 +44,9 @@ pub struct Env {
     pub prefix: SharedString,
     pub view: Option<WeakEntity<WindowView>>,
     pub inputs: Rc<HashMap<String, Entity<TextareaState>>>,
+    /// The text fields of textareas inside templates, one per list item,
+    /// by element id (see [`crate::deck`]'s item inputs).
+    pub item_inputs: Rc<HashMap<String, Entity<TextareaState>>>,
     pub selects: Rc<HashMap<String, Entity<OptionSelect>>>,
     pub templates: Rc<Vec<Template>>,
     pub lists: Rc<HashMap<String, ListSnapshot>>,
@@ -421,12 +424,40 @@ fn shown(node: &Node, env: &Env) -> bool {
         .is_none_or(|cond| path::condition(cond, env.scope()))
 }
 
-/// The visible children (hidden ones take no space, not even a gap).
+/// The visible children (hidden ones take no space, not even a gap); a
+/// `for_each` child gives its elements' children in its place.
 fn children(node: &Node, env: &Env, cx: &App) -> Vec<AnyElement> {
     node.children
         .iter()
         .filter(|c| shown(c, env))
-        .map(|c| render_node(c, env, cx))
+        .flat_map(|c| placed(c, env, cx))
+        .collect()
+}
+
+/// A shown node as children of its parent: itself, or for a `for_each`
+/// its children once per element.
+fn placed(node: &Node, env: &Env, cx: &App) -> Vec<AnyElement> {
+    match &node.kind {
+        NodeKind::ForEach(p) => for_each(node, &p.items, env, cx),
+        _ => vec![render_node(node, env, cx)],
+    }
+}
+
+/// The children of a `for_each` once per element of `items`, each with the
+/// element as `item` and ids made unique by its index.
+fn for_each(node: &Node, items: &str, env: &Env, cx: &App) -> Vec<AnyElement> {
+    let Some(elements) = path::eval(items, env.scope()).as_array().cloned() else {
+        return Vec::new();
+    };
+    elements
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, element)| {
+            let mut each = env.clone();
+            each.prefix = format!("{}{}-{i}-", env.prefix, node.id).into();
+            each.item = Some(Rc::new(element));
+            children(node, &each, cx)
+        })
         .collect()
 }
 
@@ -678,7 +709,7 @@ fn untemplated(item: &Value, env: &Env, cx: &App) -> AnyElement {
 }
 
 /// Element-id fragment for a list item: its `key` (strings without quotes).
-fn item_key(item: &Value) -> String {
+pub(crate) fn item_key(item: &Value) -> String {
     match item.get("key") {
         Some(Value::String(s)) => s.clone(),
         Some(k) => k.to_string(),
@@ -1404,7 +1435,7 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                     kids.enumerate()
                         .filter(|(i, _)| (*i < preview) != open)
                         .filter(|(_, c)| shown(c, env))
-                        .map(|(_, c)| render_node(c, env, cx))
+                        .flat_map(|(_, c)| placed(c, env, cx))
                         .collect()
                 },
                 env,
@@ -1424,8 +1455,13 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             p.max_height.unwrap_or(300.),
             env,
         ),
-        NodeKind::Textarea(p) => match (env.item.is_none(), env.inputs.get(&node.id)) {
-            (true, Some(state)) => {
+        // A layout textarea by its id; a template's, one per list item, by
+        // its element id.
+        NodeKind::Textarea(p) => match match &env.item {
+            None => env.inputs.get(&node.id),
+            Some(_) => env.item_inputs.get(env.element_id(&node.id).as_ref()),
+        } {
+            Some(state) => {
                 let disabled = env.condition(&p.disabled);
                 let field = Textarea::new(state).disabled(disabled);
                 let mut d = match p.variant.unwrap_or(TextareaVariant::Field) {
@@ -1451,7 +1487,7 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 }
                 keep_mouse_down(d).into_any_element()
             }
-            _ => unsupported("textarea", "only in the main layout", cx),
+            None => unsupported("textarea", "no text field state", cx),
         },
         NodeKind::Select(p) => match (env.item.is_none(), env.selects.get(&node.id)) {
             (true, Some(state)) => {
@@ -1542,6 +1578,13 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             }
             d.into_any_element()
         }
+        // In place in its parent (see `children`); alone (e.g. a template's
+        // root), its elements in a column.
+        NodeKind::ForEach(p) => div()
+            .flex()
+            .flex_col()
+            .children(for_each(node, &p.items, env, cx))
+            .into_any_element(),
         NodeKind::Unsupported { type_name, reason } => unsupported(type_name, reason, cx),
     }
 }

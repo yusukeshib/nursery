@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use super::{Engine, Reply};
 use crate::framing::Frame;
 use crate::pi::reducer::{NoticeLevel, Transcript, apply};
-use crate::pi::rpc::{Kind, Line, Response, StreamingBehavior, command};
+use crate::pi::rpc::{DialogAnswer, Kind, Line, Response, StreamingBehavior, command};
 use crate::pi::sync::{
     Command, ConnState, Update, client_prefix, gap_source, line_source, run_session,
 };
@@ -30,6 +30,13 @@ use crate::screen::Screen;
 use crate::sessions::{SessionKind, classify};
 use crate::tail::{LogBuffer, TRANSCRIPT_STEP_BYTES, TailMode, fetch_earlier, run_tail};
 use crate::transport::{SessionInfo, SessionRef, SessionStatus, Transport as _};
+
+/// Now, in milliseconds since the epoch (the clock of dialog timeouts).
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 
 /// How often the Screen view takes a screenshot.
 const SCREEN_INTERVAL: Duration = Duration::from_secs(1);
@@ -121,6 +128,9 @@ pub(super) struct OpenSession {
     pub(super) body: Body,
     /// Last progress redraw while replaying a read-only backlog.
     last_progress: Option<Instant>,
+    /// When the next pending dialog times out (milliseconds since the
+    /// epoch), and the timer that marks it then.
+    expiry: Option<(u64, Task<()>)>,
 }
 
 /// What an open session holds for the way it was opened.
@@ -223,6 +233,7 @@ impl OpenSession {
             driver: None,
             transcript,
             last_progress: None,
+            expiry: None,
         }
     }
 
@@ -232,6 +243,7 @@ impl OpenSession {
         if let Some(d) = self.driver {
             tasks.extend([d.run, d.pump]);
         }
+        tasks.extend(self.expiry.map(|(_, t)| t));
         match self.body {
             Body::Replay(r) => tasks.extend(r.loading),
             Body::Process(p) => tasks.extend(p.poller),
@@ -407,6 +419,11 @@ impl Engine {
         }) {
             return;
         }
+        self.leave_open_session();
+        // Opened again: it shows whether a dialog waits.
+        if self.waiting.remove(&session).is_some() {
+            self.track_waiting();
+        }
         self.close_session();
         self.pending_restore = None;
         if self.list.last_session.as_ref() != Some(&session) {
@@ -480,6 +497,7 @@ impl Engine {
             }),
             transcript: Transcript::new(),
             last_progress: None,
+            expiry: None,
         });
         self.mark();
     }
@@ -509,7 +527,6 @@ impl Engine {
             conn,
             transcript,
             body,
-            last_progress,
             ..
         } = open;
         for u in &updates {
@@ -549,7 +566,27 @@ impl Engine {
                 conn.state = s.clone();
             }
             u.apply_to(transcript);
+            // Dialogs found before the snapshot that nursery answered
+            // already (e.g. before it opened another session).
+            if let Update::Dialogs(dialogs) = u {
+                for d in dialogs {
+                    let id = d.record.get("id").and_then(Value::as_str);
+                    if let Some((id, response)) = id.and_then(|id| self.answered.get_key_value(id))
+                    {
+                        transcript.extension_ui_responded(id, response);
+                    }
+                }
+            }
         }
+        self.track_dialogs();
+        let Some(OpenSession {
+            conn,
+            last_progress,
+            ..
+        }) = self.open.as_mut()
+        else {
+            return;
+        };
         // Replaying the backlog: publishing per batch scrolled the
         // transcript through the whole history for seconds. Publish only a
         // progress status (throttled) until the offset reaches the output
@@ -668,6 +705,7 @@ impl Engine {
             .unwrap_or(row(t.items.len()) + new_first - (row(old_keys.len()) + 1));
         replay.prepended += shift;
         *transcript = t;
+        self.track_dialogs();
         self.mark();
     }
 
@@ -683,6 +721,106 @@ impl Engine {
         match self.submit(&cmd) {
             Ok(written) => self.sending(cmd, ty, written, reply),
             Err(text) => self.done(reply, Err(text)),
+        }
+    }
+
+    /// Answers the open session's pending dialog `request_id` (see
+    /// [`super::Action::AnswerDialog`]). A dialog that is not shown, no
+    /// longer pending or of a method that does not take `answer` is refused
+    /// (a transcript notice), as any command is when the session is not
+    /// connected.
+    pub(super) fn answer_dialog(&mut self, request_id: String, answer: DialogAnswer, reply: Reply) {
+        let refused = match self.open.as_ref().map(|o| o.transcript.dialog(&request_id)) {
+            None => None, // `send` says why
+            Some(None) => Some(format!("no dialog {request_id}: answer not sent")),
+            Some(Some((_, false))) => Some(format!(
+                "dialog {request_id} no longer waits: answer not sent"
+            )),
+            Some(Some((method, true))) if !answer.fits(method) => Some(format!(
+                "a {method} dialog takes {}: answer not sent",
+                DialogAnswer::expected(method)
+            )),
+            Some(Some(_)) => None,
+        };
+        if let Some(text) = refused {
+            if let Some(open) = self.open.as_mut() {
+                open.transcript
+                    .push_notice(NoticeLevel::Warning, text.clone());
+            }
+            self.mark();
+            return self.done(reply, Err(text));
+        }
+        self.send(command::extension_ui_response(&request_id, &answer), reply)
+    }
+
+    /// The open session is about to be replaced: while a dialog in it waits
+    /// for the user, its row keeps `needs_attention` (see
+    /// [`Engine::waiting`](super::Engine)).
+    fn leave_open_session(&mut self) {
+        let Some(session) = self.attention().cloned() else {
+            return;
+        };
+        let until = self
+            .open
+            .as_ref()
+            .and_then(|o| o.transcript.pending_dialogs_expire_at());
+        self.waiting.insert(session, until);
+        self.track_waiting();
+    }
+
+    /// Drops the `waiting` sessions whose dialogs have all timed out, and
+    /// sets a timer for the next one.
+    pub(super) fn track_waiting(&mut self) {
+        let now = now_ms();
+        self.waiting
+            .retain(|_, until| until.is_none_or(|at| at > now));
+        let next = self.waiting.values().filter_map(|u| *u).min();
+        if self.waiting_timer.as_ref().map(|(at, _)| *at) == next {
+            return;
+        }
+        self.waiting_timer = next.map(|at| {
+            let wait = Duration::from_millis(at.saturating_sub(now));
+            let task = self.spawn_task(|weak| async move {
+                Timer::after(wait).await;
+                let Some(e) = weak.upgrade() else { return };
+                let mut e = e.borrow_mut();
+                e.waiting_timer = None;
+                e.track_waiting();
+                e.mark();
+            });
+            (at, task)
+        });
+    }
+
+    /// Keeps the open transcript's dialog timeouts: dialogs seen now get
+    /// their latest expiry, those past it are marked `timed out`, and a
+    /// timer marks the next one when it expires.
+    pub(super) fn track_dialogs(&mut self) {
+        let now = now_ms();
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        open.transcript.stamp_dialogs(now);
+        let next = open.transcript.expire_dialogs(now);
+        if open.expiry.as_ref().map(|(at, _)| *at) == next {
+            return;
+        }
+        let expiry = next.map(|at| {
+            let wait = Duration::from_millis(at.saturating_sub(now));
+            let task = self.spawn_task(|weak| async move {
+                Timer::after(wait).await;
+                let Some(e) = weak.upgrade() else { return };
+                let mut e = e.borrow_mut();
+                if let Some(open) = e.open.as_mut() {
+                    open.expiry = None;
+                }
+                e.track_dialogs();
+                e.mark();
+            });
+            (at, task)
+        });
+        if let Some(open) = self.open.as_mut() {
+            open.expiry = expiry;
         }
     }
 
@@ -820,11 +958,13 @@ impl Engine {
                 .map(|o| &mut o.transcript);
             let result = match r {
                 Ok(()) => {
-                    if let Some(t) = transcript
-                        && ty == "extension_ui_response"
+                    if ty == "extension_ui_response"
                         && let Some(id) = cmd.get("id").and_then(Value::as_str)
                     {
-                        t.extension_ui_responded(id, &cmd);
+                        if let Some(t) = transcript {
+                            t.extension_ui_responded(id, &cmd);
+                        }
+                        e.answered.insert(id.to_owned(), cmd.clone());
                     }
                     if let (Some(text), Some(s)) = (prompt, session) {
                         e.title_from_prompt(s, &text);

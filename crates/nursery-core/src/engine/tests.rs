@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::actions::PendingStop;
 use super::open::Body;
 use super::{Action, Engine, EngineHandle, Event, Method, SessionHeader, StateFile, View, patch};
-use crate::pi::reducer::NoticeLevel;
+use crate::pi::reducer::{NoticeLevel, OpenDialog};
 use crate::pi::rpc::Line;
 use crate::pi::sync::{ConnState, Update};
 use crate::screen::{Screen, parse_screenshot};
@@ -827,12 +827,13 @@ fn feeding_records_updates_the_data_model() {
     assert_eq!(items[1]["placeholder"], true);
 }
 
-/// Resolves an action of the built-in definition like the window does and
-/// runs it.
-fn run_builtin(
+/// Resolves an action of the built-in definition like the window does
+/// (with `$.input` values `input`) and runs it.
+fn run_builtin_with(
     deck: &Deck,
     spec: &ActionProp,
     data: &Value,
+    input: &Value,
     item: &Value,
 ) -> Result<Value, String> {
     let current = SessionRef::new(
@@ -844,63 +845,283 @@ fn run_builtin(
         ..SessionHeader::default()
     };
     let cx = ui_action::Context {
-        scope: Scope::new(data).with_item(item),
+        scope: Scope::new(data).with_input(input).with_item(item),
         header: &header,
         textarea: None,
     };
     let action = match ui_action::resolve(spec.spec().unwrap(), cx).unwrap() {
-        Resolved::Engine(a @ Action::SendRpc { .. }) => serde_json::to_value(a).unwrap(),
+        Resolved::Engine(a @ (Action::SendRpc { .. } | Action::AnswerDialog { .. })) => {
+            serde_json::to_value(a).unwrap()
+        }
         other => panic!("unexpected {other:?}"),
     };
     deck.act(action)
 }
 
+/// The dialog item `request_id` of `$.current.items`.
+fn dialog_item(d: &Value, request_id: &str) -> Value {
+    d["current"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "extension_ui" && i["request_id"] == request_id)
+        .cloned()
+        .unwrap_or_else(|| panic!("dialog {request_id}"))
+}
+
+/// A dialog request.
+fn dialog_request(id: &str, method: &str, extra: Value) -> Update {
+    let mut v = json!({"type": "extension_ui_request", "id": id, "method": method,
+        "title": format!("{method}?")});
+    for (k, x) in extra.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    line(v)
+}
+
+/// The action of the built-in button (or textarea `submit`) `id`.
+fn builtin_action(id: &str) -> ActionProp {
+    match builtin_node(id).kind {
+        NodeKind::Button(b) => b.action,
+        NodeKind::Textarea(t) => t.submit.unwrap(),
+        other => panic!("{id} is {other:?}"),
+    }
+}
+
+/// The built-in dialog template answers each method with the response
+/// pi's RPC documents, with the request's id (not an id of ours); the
+/// dialog then shows how it was answered, and its controls go.
 #[test]
-fn cancel_answers_an_extension_dialog() {
+fn the_default_dialog_answers_each_method() {
     let fake = Fake::new();
     let deck = Deck::new(&fake);
     deck.open("local", "s1");
     deck.inject(vec![
         Update::Reset { messages: vec![] },
-        line(
-            json!({"type": "extension_ui_request", "id": "req-7", "method": "confirm",
-            "title": "Clear session?", "message": "All messages will be lost.", "timeout": 60000}),
+        dialog_request(
+            "c1",
+            "confirm",
+            json!({"message": "Sure?", "timeout": 60000}),
         ),
+        dialog_request("c2", "confirm", json!({})),
+        dialog_request("s1", "select", json!({"options": ["Allow", "Block"]})),
+        dialog_request("i1", "input", json!({"placeholder": "name"})),
+        dialog_request("e1", "editor", json!({"prefill": "a\nb"})),
+        dialog_request("x1", "select", json!({"options": ["A"]})),
     ]);
-    let dialog = |d: &Value| {
-        d["current"]["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|i| i["kind"] == "extension_ui")
-            .cloned()
-            .expect("dialog item")
-    };
     let d = deck.data();
-    let item = dialog(&d);
+    assert_eq!(d["session"]["needs_attention"], true);
+    assert_eq!(row(&d, "local", "s1")["needs_attention"], true);
+    let item = dialog_item(&d, "s1");
     assert_eq!(item["pending"], true);
-    // The default template's Cancel button, run with its item.
-    let cancel = builtin_node("ext-cancel");
-    let NodeKind::Button(button) = &cancel.kind else {
-        panic!("ext-cancel is not a button")
+    assert_eq!(item["is_select"], true);
+    assert_eq!(
+        item["choices"],
+        json!([{"request_id": "s1", "value": "Allow", "index": 0},
+            {"request_id": "s1", "value": "Block", "index": 1}])
+    );
+    assert_eq!(dialog_item(&d, "e1")["is_text"], true);
+    assert_eq!(dialog_item(&d, "c1")["is_text"], false);
+    // Its controls show while it is pending in a connected session.
+    let pending = builtin_node("ext-pending").visible.unwrap();
+    let disabled = match builtin_node("ext-confirm").kind {
+        NodeKind::Button(b) => b.disabled.unwrap(),
+        _ => unreachable!(),
     };
-    let cond = button.disabled.clone().unwrap();
-    assert!(!path::condition(&cond, Scope::new(&d).with_item(&item)));
-    run_builtin(&deck, &button.action, &d, &item).unwrap();
-    // Exactly the documented response, with the request's id (not an id of
-    // ours).
-    deck.wait("the response", |f| {
-        !writes_of(f, "extension_ui_response").is_empty()
+    let scope = Scope::new(&d).with_item(&item);
+    assert!(path::condition(&pending, scope));
+    assert!(!path::condition(&disabled, scope));
+
+    let answer = |button: &str, id: &str, input: Value, item: Option<Value>| {
+        let d = deck.data();
+        let item = item.unwrap_or_else(|| dialog_item(&d, id));
+        run_builtin_with(&deck, &builtin_action(button), &d, &input, &item).unwrap();
+    };
+    answer("ext-confirm", "c1", json!({}), None);
+    answer("ext-deny", "c2", json!({}), None);
+    // A choice runs with the `for_each` element as its item.
+    answer(
+        "ext-choice-button",
+        "s1",
+        json!({}),
+        Some(item["choices"][1].clone()),
+    );
+    answer("ext-submit", "i1", json!({"ext-text": "Ada"}), None);
+    answer("ext-text", "e1", json!({"ext-text": "a\nb\nc"}), None);
+    answer("ext-cancel", "x1", json!({}), None);
+    deck.wait("the responses", |f| {
+        writes_of(f, "extension_ui_response").len() == 6
     });
+    let response = |rest: Value| {
+        let mut v = json!({"type": "extension_ui_response"});
+        for (k, x) in rest.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    };
     assert_eq!(
         writes_of(&fake, "extension_ui_response"),
-        [json!({"type": "extension_ui_response", "id": "req-7", "cancelled": true})]
+        [
+            response(json!({"id": "c1", "confirmed": true})),
+            response(json!({"id": "c2", "confirmed": false})),
+            response(json!({"id": "s1", "value": "Block"})),
+            response(json!({"id": "i1", "value": "Ada"})),
+            response(json!({"id": "e1", "value": "a\nb\nc"})),
+            response(json!({"id": "x1", "cancelled": true})),
+        ]
     );
     let d = deck.data();
-    let item = dialog(&d);
-    assert_eq!(item["response"], "cancelled");
-    assert_eq!(item["pending"], false);
-    assert!(path::condition(&cond, Scope::new(&d).with_item(&item)));
+    let shown: Vec<(Value, Value)> = ["c1", "c2", "s1", "i1", "e1", "x1"]
+        .iter()
+        .map(|id| {
+            let i = dialog_item(&d, id);
+            (i["pending"].clone(), i["response"].clone())
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (json!(false), json!("confirmed: true")),
+            (json!(false), json!("confirmed: false")),
+            (json!(false), json!("answered: Block")),
+            (json!(false), json!("answered: Ada")),
+            (json!(false), json!("answered: a\nb\nc")),
+            (json!(false), json!("cancelled")),
+        ]
+    );
+    assert!(!path::condition(
+        &pending,
+        Scope::new(&d).with_item(&dialog_item(&d, "s1"))
+    ));
+    assert_eq!(d["session"]["needs_attention"], false);
+    assert_eq!(row(&d, "local", "s1")["needs_attention"], false);
+
+    // Answering again, or with an answer the method does not take, is
+    // refused (a transcript notice) and writes nothing.
+    let act = |request_id: &str, answer: Value| {
+        deck.act(json!({"name": "answer_dialog", "host": "local", "id": "s1",
+            "request_id": request_id, "answer": answer}))
+    };
+    assert!(act("c1", json!({"confirmed": true})).is_err());
+    deck.inject(vec![dialog_request("c3", "confirm", json!({}))]);
+    let e = act("c3", json!({"value": "yes"})).unwrap_err();
+    assert!(e.contains("a confirm dialog takes `confirmed`"), "{e}");
+    assert!(act("nope", json!("cancelled")).is_err());
+    assert_eq!(writes_of(&fake, "extension_ui_response").len(), 6);
+    assert_eq!(dialog_item(&deck.data(), "c3")["pending"], true);
+}
+
+/// pi resolves a dialog on its own: when its run settles (pi settles a run
+/// only once nothing of it waits), when the session ends, or when its
+/// timeout passes (from when nursery saw it, or from the first message
+/// that followed it).
+#[test]
+fn dialogs_close_when_pi_no_longer_waits() {
+    let fake = Fake::new();
+    let deck = Deck::new(&fake);
+    deck.open("local", "s1");
+    deck.inject(vec![
+        Update::Reset { messages: vec![] },
+        line(json!({"type": "agent_start"})),
+        dialog_request("r1", "confirm", json!({})),
+        dialog_request("t1", "select", json!({"options": ["a"], "timeout": 300})),
+        line(json!({"type": "agent_settled", "aborted": false})),
+        dialog_request("t2", "input", json!({"timeout": 300})),
+    ]);
+    let d = deck.data();
+    assert_eq!(dialog_item(&d, "r1")["response"], "closed");
+    assert_eq!(dialog_item(&d, "t1")["response"], "closed");
+    let t2 = dialog_item(&d, "t2");
+    assert_eq!(t2["pending"], true);
+    assert_eq!(d["session"]["needs_attention"], true);
+    // The engine marks it when its timeout passes, and publishes that.
+    let d = deck.wait_data("the timeout", |d| {
+        dialog_item(d, "t2")["response"] == "timed out"
+    });
+    assert_eq!(d["session"]["needs_attention"], false);
+    // A message started long after a dialog bounds its timeout.
+    deck.inject(vec![
+        dialog_request("t3", "confirm", json!({"timeout": 60000})),
+        line(json!({"type": "message_start", "message": {"role": "user",
+            "content": "x", "timestamp": 1000}})),
+    ]);
+    let d = deck.data();
+    assert_eq!(dialog_item(&d, "t3")["response"], "timed out");
+    // The session ends: nothing waits.
+    deck.inject(vec![dialog_request("r2", "editor", json!({}))]);
+    assert_eq!(deck.data()["session"]["needs_attention"], true);
+    deck.inject(vec![Update::State(ConnState::Exited(SessionStatus {
+        state: SessionState::Stopped("exited".into()),
+        exit_code: Some(0),
+        output_bytes: 0,
+    }))]);
+    let d = deck.data();
+    assert_eq!(dialog_item(&d, "r2")["response"], "closed");
+    assert_eq!(d["session"]["needs_attention"], false);
+}
+
+/// Dialogs asked before the snapshot ([`Update::Dialogs`]) show as pending
+/// unless nursery answered them already; a session left while a dialog
+/// waits keeps `needs_attention` on its row until it is opened again.
+#[test]
+fn dialogs_from_before_the_snapshot_and_sessions_left_waiting() {
+    let fake = Fake::new();
+    for r in fake.rows.lock().unwrap().iter_mut() {
+        r.state = "running".into();
+    }
+    let deck = Deck::new(&fake);
+    let d = deck.data();
+    let rows = sessions(&d);
+    let (a, b) = (item_ref(&rows[0]), item_ref(&rows[1]));
+    let earlier = |id: &str| OpenDialog {
+        record: json!({"type": "extension_ui_request", "id": id, "method": "confirm",
+            "title": "Go?"}),
+        expires_at: None,
+    };
+    deck.open(&a.host, &a.id);
+    deck.inject(vec![
+        Update::Reset { messages: vec![] },
+        Update::Dialogs(vec![earlier("p1"), earlier("p2")]),
+    ]);
+    let d = deck.data();
+    assert_eq!(dialog_item(&d, "p1")["pending"], true);
+    deck.act(json!({"name": "answer_dialog", "host": a.host, "id": a.id,
+        "request_id": "p1", "answer": {"confirmed": true}}))
+        .unwrap();
+    let d = deck.wait_data("answered", |d| dialog_item(d, "p1")["pending"] == false);
+    assert_eq!(row(&d, &a.host, &a.id)["needs_attention"], true, "p2 waits");
+
+    // Left with p2 waiting: its row still needs attention.
+    deck.open(&b.host, &b.id);
+    let d = deck.data();
+    assert_eq!(d["session"]["needs_attention"], false);
+    assert_eq!(row(&d, &a.host, &a.id)["needs_attention"], true);
+    assert_eq!(row(&d, &b.host, &b.id)["needs_attention"], false);
+
+    // Opened again: the scan finds both, and p1 shows as answered here.
+    deck.open(&a.host, &a.id);
+    deck.inject(vec![
+        Update::Reset { messages: vec![] },
+        Update::Dialogs(vec![earlier("p1"), earlier("p2")]),
+        // A dialog shown already is not added twice.
+        Update::Dialogs(vec![earlier("p2")]),
+    ]);
+    let d = deck.data();
+    assert_eq!(dialog_item(&d, "p1")["response"], "confirmed: true");
+    assert_eq!(dialog_item(&d, "p2")["pending"], true);
+    let dialogs = d["current"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "extension_ui")
+        .count();
+    assert_eq!(dialogs, 2);
+    // Answered elsewhere (the run settled): nothing needs attention.
+    deck.inject(vec![line(
+        json!({"type": "agent_settled", "aborted": false}),
+    )]);
+    deck.open(&b.host, &b.id);
+    assert_eq!(row(&deck.data(), &a.host, &a.id)["needs_attention"], false);
 }
 
 impl Deck {

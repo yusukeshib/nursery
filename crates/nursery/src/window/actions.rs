@@ -137,7 +137,11 @@ impl WindowView {
             let reason = prop.invalid_reason().unwrap_or_default();
             return self.set_local_notice(reason, cx);
         };
-        let input = self.input_values(cx);
+        let mut input = self.input_values(cx);
+        if let Some(item) = item {
+            // The item's own text fields (textareas inside its template).
+            input = self.item_input_values(input, item, cx);
+        }
         let mut scope = Scope::new(&self.data).with_input(&input);
         if let Some(item) = item {
             scope = scope.with_item(item);

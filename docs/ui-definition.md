@@ -48,10 +48,60 @@ refused.
 ```
 
 - **Nodes**: containers (`row`, `column`, `scroll`, `pressable`,
-  `collapsible`, `sheet`, `toast`), content (`text`, `spans`, `markdown`, `icon`,
+  `collapsible`, `sheet`, `toast`), repetition (`for_each`), content (`text`, `spans`, `markdown`, `icon`,
   `tag`, `raw_json`, `images`, `virtual_list`) and controls (`textarea`, `select`, `button`,
   `menu_button`). Every node needs a stable `id`; any node can have
   `visible: "<condition>"`.
+- **Repetition**: a `for_each` (`{"type": "for_each", "items":
+  "item.choices", "children": [...]}`) puts its children once per element
+  of the list in its parent container, in its place (a `row` with a
+  `for_each` of buttons and a Cancel button after it is one row of
+  buttons); alone (a template's root) they go in a column. Inside, `item`
+  is the element, as in a menu entry's `for_each`, so `ui check` resolves
+  `item.` paths against the element's type; elements carry what their
+  actions need (a select dialog's `item.choices` each have the dialog's
+  `request_id`). Element ids get the element's index. No textarea,
+  select or list goes inside one.
+- **Text fields in templates**: a `textarea` inside a template is one
+  field per list item (created when the item appears, dropped when it
+  goes; its `value` is set from the item when created, e.g. `{{
+  item.prefill }}`). In that item's actions (its buttons, its `submit`)
+  `$.input.<id>` is the item's own text, so a dialog's Submit and the
+  field's Return send what was typed into that dialog. It keeps focus
+  while the user types into it (the composer takes it back after a click
+  outside text fields). It takes `placeholder`, `variant`, `submit`,
+  `max_rows`, `grow`, `disabled` and `value`; `ui check` reports
+  `autofocus`, `keys`, `change` and `shortcut` on it, and a textarea
+  inside a `for_each`.
+- **Extension dialogs**: an `extension_ui` item is a dialog pi waits for
+  (`select`, `confirm`, `input`, `editor`), with a flag per method
+  (`is_select`, `is_confirm`, `is_input`, `is_editor`, and `is_text` for
+  input or editor), `choices` (select: `{request_id, value, index}` per
+  option), `pending`, and `response`: how it ended (`cancelled`,
+  `confirmed: true`, `answered: <value>`, `closed` when the run settled or
+  the session ended so pi no longer waits, or `timed out`). `answer_dialog`
+  answers one: `{"name": "answer_dialog", "value": "{{ item.value }}"}`
+  (select, input, editor), `"confirmed": true` / `false` (confirm) or
+  `"cancelled": true` (any); its `request_id` defaults to the item's
+  (a dialog item or one of its `choices`). `ui check` reports an
+  `answer_dialog` without exactly one answer; the engine refuses an answer
+  the method does not take, and one to a dialog that no longer waits (a
+  transcript notice). Dialogs pi asked before nursery attached are found
+  in the output before it and shown too (see
+  [architecture.md](architecture.md)). The default template shows the
+  title and message, then, in a session nursery controls and while the
+  dialog is pending, one button per option (select), a text field with
+  Submit (input; editor, prefilled), Confirm and Deny (confirm) and
+  Cancel, disabled while the session is not `connected`; afterwards how
+  it was answered. A read-only session shows the request (its options or
+  prefilled text) and "The session's owner answers this request."
+- **Needs attention**: `$.session.needs_attention` is true while the open
+  session is connected and a dialog in it is pending; a session row's
+  `needs_attention` is that for the open session, and stays for a running
+  session left with a dialog pending until the dialog times out or the
+  session is opened again (the session list does not say whether a
+  session waits, so a dialog asked in a session nursery has not opened
+  since does not show). The default sidebar shows an orange dot.
 - **Resizable containers**: a `row` or `column` with a fixed `width` can
   have `"resizable": {"min": 200, "max": 480}`. The user then resizes it
   by dragging its right edge (a 6 px handle inside the edge with the
@@ -230,8 +280,8 @@ refused.
   `ui check` resolves every path (bindings, conditions, interpolations,
   action arguments, list sources and template `when`) against the data
   model in `x-data-model`. An `item` path resolves against the items of the
-  template's `match.kind` (any kind for `*`), or the entries of a menu
-  entry's `for_each` list. A path that does not resolve evaluates to `null`
+  template's `match.kind` (any kind for `*`), or the elements of a
+  `for_each` node's or a menu entry's `for_each` list. A path that does not resolve evaluates to `null`
   (an empty text, a false condition), so it is a warning naming the nearest
   key (`$.session.can_stopp`: did you mean `can_stop`?). So is a template
   whose `kind` no list has.
@@ -249,7 +299,7 @@ refused.
   template). Items without a template show as
   a collapsed raw-JSON row, so new pi record types stay visible.
 - **Actions** (a name, or an object with `name` and arguments):
-  `send_prompt`, `abort`, `dequeue`, `send_rpc`, `open_session`,
+  `send_prompt`, `abort`, `dequeue`, `send_rpc`, `answer_dialog`, `open_session`,
   `open_adjacent_session`, `new_session`,
   `stop_session`, `cancel_stop`, `rename_session`, `set_filter`, `toggle_filter`,
   `reset_filter`, `toggle_host`, `set_tag`, `set_view`, `load_earlier`, and
@@ -283,10 +333,10 @@ refused.
   [architecture.md](architecture.md)); an action that still does not
   parse runs nothing, and `$.view.notice` says why (an unknown action, or
   the arguments a known one rejects). `send_prompt`, `abort`, `dequeue`,
-  `send_rpc`, `set_view` and `load_earlier` act on the session the window
+  `send_rpc`, `answer_dialog`, `set_view` and `load_earlier` act on the session the window
   shows open (from the engine's session header): the window adds it, and
   the engine refuses the action when another session is open by then.
-  `send_prompt`, `abort` and `send_rpc` are refused (with a transcript
+  `send_prompt`, `abort`, `send_rpc` and `answer_dialog` are refused (with a transcript
   notice) unless the session is controlled and live
   (`$.session.connected`); the composer's text stays until the prompt is
   written. `abort` interrupts as pi's Esc does (`clear_queue`, then

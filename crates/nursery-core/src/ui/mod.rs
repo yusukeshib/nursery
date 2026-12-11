@@ -74,6 +74,7 @@ pub const PRIMITIVES: &[&str] = &[
     "select",
     "pressable",
     "collapsible",
+    "for_each",
 ];
 
 /// A checked definition (see [`check()`]).
@@ -123,6 +124,7 @@ pub enum NodeKind {
     Select(SelectProps),
     Pressable(PressableProps),
     Collapsible(CollapsibleProps),
+    ForEach(ForEachProps),
     /// Unknown primitive or action: renders as a placeholder.
     Unsupported {
         type_name: String,

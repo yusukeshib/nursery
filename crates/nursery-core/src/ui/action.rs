@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use super::path::{self, Scope};
 use crate::engine::{Action, SessionHeader, View};
 use crate::filter::{FilterField, parse_kind};
+use crate::pi::rpc::DialogAnswer;
 use crate::sessions::{Direction, SessionKind};
 use crate::tags::TagColor;
 use crate::transport::SessionRef;
@@ -276,6 +277,29 @@ pub enum ActionSpec {
         /// interpolated; a string that is exactly one `{{ path }}` takes the
         /// bound JSON value. The `id` is assigned by nursery.
         rpc: Value,
+    },
+    /// Answer an extension dialog of the open session with an
+    /// `extension_ui_response`: one of `value` (select, input, editor),
+    /// `confirmed` (confirm) or `cancelled` (any). Refused unless the
+    /// dialog is pending, takes that answer, and the session is connected;
+    /// once written the dialog shows how it was answered.
+    AnswerDialog {
+        /// The dialog's request id. Default: the template item's
+        /// `request_id` (a dialog item, or an entry of its `choices`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<Text>,
+        /// select, input, editor: the answer, e.g. `{{ item.value }}` (an
+        /// entry of `item.choices`) or `{{ $.input.<textarea id> }}` (sent
+        /// as is, not trimmed).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<Text>,
+        /// confirm: the answer (true or false).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmed: Option<bool>,
+        /// Dismiss the dialog (`true`); pi gets its default (no value,
+        /// or false for confirm).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cancelled: bool,
     },
     /// Set filter `field` (query, hosts, kinds, running_only, namespace) to
     /// `value`; lists are comma-separated, hosts `all` means every host.
@@ -766,6 +790,23 @@ impl ActionSpec {
             );
         }
         match self {
+            ActionSpec::AnswerDialog {
+                value,
+                confirmed,
+                cancelled,
+                ..
+            } if usize::from(value.is_some())
+                + usize::from(confirmed.is_some())
+                + usize::from(*cancelled)
+                != 1 =>
+            {
+                problem(
+                    None,
+                    "answer_dialog takes exactly one of `value`, `confirmed` or `cancelled: true`"
+                        .into(),
+                    r#""value": "{{ item.value }}", "confirmed": true, or "cancelled": true"#,
+                )
+            }
             ActionSpec::SendRpc { rpc } if !rpc.get("type").is_some_and(Value::is_string) => {
                 problem(
                     Some("rpc"),
@@ -955,6 +996,36 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
                 rpc,
             })
         }
+        ActionSpec::AnswerDialog {
+            request_id,
+            value,
+            confirmed,
+            cancelled,
+        } => {
+            let request_id = text(request_id)
+                .or_else(|| {
+                    let id = scope.item?.get("request_id")?.as_str()?;
+                    Some(id.to_owned())
+                })
+                .ok_or("answer_dialog: no `request_id` (needs one or a dialog item)")?;
+            let answer = match (value, confirmed, cancelled) {
+                (None, None, true) => DialogAnswer::Cancelled,
+                (Some(v), None, false) => DialogAnswer::Value(v.raw(scope)),
+                (None, Some(c), false) => DialogAnswer::Confirmed(*c),
+                _ => {
+                    return Err(
+                        "answer_dialog: give one of `value`, `confirmed` or `cancelled`".into(),
+                    );
+                }
+            };
+            let s = open()?;
+            Engine(Action::AnswerDialog {
+                host: s.host,
+                id: s.id,
+                request_id,
+                answer,
+            })
+        }
         ActionSpec::OpenSession { host, session } => {
             let s = target(host, session, scope)
                 .ok_or("open_session: no session (needs `session` or a session item)".to_owned())?;
@@ -1132,6 +1203,7 @@ mod tests {
                 "cancel_rename",
                 "rename_session",
                 "send_rpc",
+                "answer_dialog",
                 "set_filter",
                 "toggle_filter",
                 "reset_filter",
@@ -1166,6 +1238,15 @@ mod tests {
                     template: false
                 }
             )]
+        );
+        assert_eq!(
+            args("answer_dialog"),
+            [
+                ("cancelled".into(), false, ArgKind::Json),
+                ("confirmed".into(), false, ArgKind::Json),
+                ("request_id".into(), false, ArgKind::Text),
+                ("value".into(), false, ArgKind::Text),
+            ]
         );
         assert_eq!(
             args("begin_rename"),
@@ -1773,6 +1854,70 @@ mod tests {
                 rpc: json!({"type": "x", "s": "s"})
             }
         );
+    }
+
+    /// `answer_dialog` names the dialog of its item (a dialog, or a choice
+    /// of one) and carries exactly one answer; a value is sent untrimmed.
+    #[test]
+    fn answer_dialog_resolves_per_answer() {
+        let data = json!({"session": {"id": "s"}});
+        let input = json!({"ext-text": "  two\nlines "});
+        let dialog = json!({"kind": "extension_ui", "request_id": "r1"});
+        let choice = json!({"request_id": "r2", "value": "Allow", "index": 0});
+        let current = SessionRef::new("local", "s");
+        let answer = |a: Value, item: &Value| {
+            let scope = Scope::new(&data).with_input(&input).with_item(item);
+            resolve(&spec(a), cx(scope, Some(&current)))
+        };
+        let dialog_action = |request_id: &str, answer| Action::AnswerDialog {
+            host: "local".into(),
+            id: "s".into(),
+            request_id: request_id.into(),
+            answer,
+        };
+        assert_eq!(
+            engine(answer(
+                json!({"name": "answer_dialog", "value": "{{ item.value }}"}),
+                &choice
+            )),
+            dialog_action("r2", DialogAnswer::Value("Allow".into()))
+        );
+        assert_eq!(
+            engine(answer(
+                json!({"name": "answer_dialog", "value": "{{ $.input.ext-text }}"}),
+                &dialog
+            )),
+            dialog_action("r1", DialogAnswer::Value("  two\nlines ".into()))
+        );
+        assert_eq!(
+            engine(answer(
+                json!({"name": "answer_dialog", "confirmed": false}),
+                &dialog
+            )),
+            dialog_action("r1", DialogAnswer::Confirmed(false))
+        );
+        assert_eq!(
+            engine(answer(
+                json!({"name": "answer_dialog", "request_id": "r9", "cancelled": true}),
+                &dialog
+            )),
+            dialog_action("r9", DialogAnswer::Cancelled)
+        );
+        // No dialog to name, and not exactly one answer.
+        assert!(
+            answer(
+                json!({"name": "answer_dialog", "cancelled": true}),
+                &json!({})
+            )
+            .is_err()
+        );
+        for bad in [
+            json!({"name": "answer_dialog"}),
+            json!({"name": "answer_dialog", "value": "x", "confirmed": true}),
+        ] {
+            assert!(answer(bad.clone(), &dialog).is_err(), "{bad}");
+            assert_eq!(spec(bad).problems().len(), 1);
+        }
     }
 
     /// `load_earlier` goes to the engine only while the header says there

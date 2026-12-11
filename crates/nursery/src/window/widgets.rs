@@ -1,23 +1,196 @@
 //! Textarea and select states: created for the definition's nodes,
 //! their options and values kept in line with `$`, their values as
-//! `$.input`, and their `submit` and `change` actions.
+//! `$.input`, and their `submit` and `change` actions. A textarea inside a
+//! template has a state per list item ([`ItemInput`]).
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::*;
 use nursery_core::ui::path::{self, Scope};
+use nursery_core::ui::{TextareaProps, select_template};
 use serde_json::{Value, json};
 
 use super::WindowView;
 use super::layout::collect;
 use super::lists::ListEntry;
+use crate::interpret::item_key;
 
 /// State of a `select` node: its options are strings.
 pub type OptionSelect = SelectState<Vec<String>>;
 
+/// The text field of a textarea inside a template, for one list item; by
+/// its element id (`<list>-<item key>-<node id>`).
+pub(super) struct ItemInput {
+    pub(super) state: Entity<TextareaState>,
+    /// The key of its list item (`item_key`).
+    item_key: String,
+    /// The textarea's node id (its `$.input.<id>` in the item's actions).
+    node: String,
+    props: TextareaProps,
+    /// The list it is in.
+    list: String,
+    _subscription: Subscription,
+}
+
+/// A new textarea state for `props`, with `initial` text.
+fn textarea_state(
+    props: &TextareaProps,
+    initial: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<TextareaState> {
+    let max_rows = props.max_rows.unwrap_or(8).max(1) as usize;
+    let placeholder = props.placeholder.clone().unwrap_or_default();
+    cx.new(|cx| {
+        let s = TextareaState::new(window, cx)
+            .auto_grow(1, max_rows)
+            .placeholder(placeholder)
+            .submit_on_enter(true);
+        match initial {
+            Some(v) => s.default_value(v),
+            None => s,
+        }
+    })
+}
+
 impl WindowView {
+    /// Keeps a text field for every textarea of the template of every list
+    /// item: created (with its `value` from the item) when the item
+    /// appears, dropped when it goes.
+    pub(super) fn sync_item_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let definition = self.definition.clone();
+        let templates = &definition.templates;
+        // The textareas of each template that has some.
+        let fields: Vec<Vec<(String, TextareaProps)>> = templates
+            .iter()
+            .map(|t| {
+                let mut textareas = Vec::new();
+                collect(&t.layout, &mut textareas, &mut Vec::new(), &mut Vec::new());
+                textareas
+            })
+            .collect();
+        let kinds: Vec<&str> = templates
+            .iter()
+            .zip(&fields)
+            .filter(|(_, f)| !f.is_empty())
+            .map(|(t, _)| t.matcher.kind.as_str())
+            .collect();
+        let mut wanted = HashSet::new();
+        if !kinds.is_empty() {
+            let data = self.data.clone();
+            let lists: Vec<(String, Rc<Vec<Value>>)> = self
+                .lists
+                .iter()
+                .map(|(id, e)| (id.clone(), e.items.clone()))
+                .collect();
+            for (list, items) in lists {
+                for item in items.iter() {
+                    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+                    if !kinds.iter().any(|k| *k == "*" || *k == kind) {
+                        continue;
+                    }
+                    let Some(t) = select_template(templates, item, &data) else {
+                        continue;
+                    };
+                    let index = templates
+                        .iter()
+                        .position(|x| std::ptr::eq(x, t))
+                        .unwrap_or_default();
+                    let key = item_key(item);
+                    for (node, props) in &fields[index] {
+                        let id = format!("{list}-{key}-{node}");
+                        if !self.item_inputs.contains_key(&id) {
+                            let scope = Scope::new(&data).with_item(item);
+                            let initial =
+                                props.value.as_deref().map(|v| path::interpolate(v, scope));
+                            let state = textarea_state(props, initial, window, cx);
+                            let element = id.clone();
+                            let subscription = cx.subscribe_in(
+                                &state,
+                                window,
+                                move |view, _, event: &InputEvent, window, cx| {
+                                    if let InputEvent::PressEnter { shift: false, .. } = event {
+                                        view.submit_item(&element, window, cx)
+                                    }
+                                },
+                            );
+                            self.item_inputs.insert(
+                                id.clone(),
+                                ItemInput {
+                                    state,
+                                    item_key: key.clone(),
+                                    node: node.clone(),
+                                    props: props.clone(),
+                                    list: list.clone(),
+                                    _subscription: subscription,
+                                },
+                            );
+                        }
+                        wanted.insert(id);
+                    }
+                }
+            }
+        }
+        self.item_inputs.retain(|id, _| wanted.contains(id));
+    }
+
+    /// Return in the text field `element` of a list item: runs its
+    /// textarea's `submit` with the item (unless it is disabled).
+    pub(super) fn submit_item(
+        &mut self,
+        element: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.item_inputs.get(element) else {
+            return;
+        };
+        let Some(action) = input.props.submit.clone() else {
+            return;
+        };
+        let item = self.lists.get(&input.list).and_then(|e| {
+            e.items
+                .iter()
+                .find(|i| item_key(i) == input.item_key)
+                .cloned()
+        });
+        let Some(item) = item else { return };
+        let disabled = input
+            .props
+            .disabled
+            .as_ref()
+            .is_some_and(|d| path::condition(d, Scope::new(&self.data).with_item(&item)));
+        if !disabled {
+            self.run_action(&action, None, Some(&item), window, cx);
+        }
+    }
+
+    /// `$.input` for an action run from `item`: its own text fields' text
+    /// under their node ids, over the layout's.
+    pub(super) fn item_input_values(&self, mut input: Value, item: &Value, cx: &App) -> Value {
+        let key = item_key(item);
+        if let Value::Object(o) = &mut input {
+            for i in self.item_inputs.values().filter(|i| i.item_key == key) {
+                o.insert(i.node.clone(), json!(i.state.read(cx).value().to_string()));
+            }
+        }
+        input
+    }
+
+    /// The text fields of list items, by element id (for rendering).
+    pub(super) fn item_input_states(
+        &self,
+    ) -> Rc<std::collections::HashMap<String, Entity<TextareaState>>> {
+        Rc::new(
+            self.item_inputs
+                .iter()
+                .map(|(id, i)| (id.clone(), i.state.clone()))
+                .collect(),
+        )
+    }
     pub(super) fn submit(&mut self, input_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mut textareas = Vec::new();
         collect(
@@ -82,22 +255,11 @@ impl WindowView {
             if inputs.contains_key(&id) {
                 continue;
             }
-            let max_rows = props.max_rows.unwrap_or(8).max(1) as usize;
-            let placeholder = props.placeholder.clone().unwrap_or_default();
             let initial = props
                 .value
                 .as_deref()
                 .map(|v| path::interpolate(v, Scope::new(&self.data)));
-            let state = cx.new(|cx| {
-                let s = TextareaState::new(window, cx)
-                    .auto_grow(1, max_rows)
-                    .placeholder(placeholder)
-                    .submit_on_enter(true);
-                match initial {
-                    Some(v) => s.default_value(v),
-                    None => s,
-                }
-            });
+            let state = textarea_state(&props, initial, window, cx);
             let input_id = id.clone();
             self._subscriptions.push(cx.subscribe_in(
                 &state,

@@ -2114,3 +2114,113 @@ fn session_history_and_keys(cx: &mut TestAppContext) {
         v.data()["session"]["id"] == "s1"
     });
 }
+
+/// The built-in dialog template: a text field per dialog item (prefilled
+/// from the item), whose Return and Submit answer with that dialog's text,
+/// and a button per select option; the fields go with their items.
+#[gpui_kit::test]
+fn dialogs_answer_with_their_own_fields(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "local", "session": "s1"}),
+        None,
+    );
+    settle(cx, &view, "connecting", |_, _| {
+        fake.log(|l| l.writes.iter().any(|w| w["type"] == "get_messages"))
+    });
+    fake.sync();
+    for request in [
+        json!({"type": "extension_ui_request", "id": "i1", "method": "input", "title": "Name?"}),
+        json!({"type": "extension_ui_request", "id": "e1", "method": "editor", "title": "Notes",
+            "prefill": "draft"}),
+        json!({"type": "extension_ui_request", "id": "p1", "method": "select", "title": "Env?",
+            "options": ["staging", "production"]}),
+    ] {
+        fake.output(&request);
+    }
+    // One per dialog item, shown or not (the select's is hidden).
+    settle(cx, &view, "a text field per dialog", |v, _| {
+        v.item_inputs.len() == 3
+    });
+    let dialog = |cx: &mut VisualTestContext, id: &str| {
+        data(cx, &view)["current"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["request_id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    let field = |cx: &mut VisualTestContext, id: &str| {
+        let key = crate::interpret::item_key(&dialog(cx, id));
+        let element = format!("transcript-{key}-ext-text");
+        let state = view.read_with(cx, |v, _| v.item_inputs[&element].state.clone());
+        (element, state)
+    };
+    let (_, editor) = field(cx, "e1");
+    assert_eq!(
+        cx.update(|_, cx| editor.read(cx).value().to_string()),
+        "draft"
+    );
+    // Return in the input dialog's field sends its text.
+    let (element, input) = field(cx, "i1");
+    cx.update(|window, cx| input.update(cx, |s, cx| s.set_value("Ada", window, cx)));
+    cx.update(|window, cx| view.update(cx, |v, cx| v.submit_item(&element, window, cx)));
+    // Submit in the editor dialog sends its own text, not the other's.
+    cx.update(|window, cx| editor.update(cx, |s, cx| s.set_value("draft\nmore", window, cx)));
+    let e1 = dialog(cx, "e1");
+    action(
+        cx,
+        &view,
+        json!({"name": "answer_dialog", "value": "{{ $.input.ext-text }}"}),
+        Some(e1),
+    );
+    // A select option's button runs with its choice.
+    let choice = dialog(cx, "p1")["choices"][1].clone();
+    action(
+        cx,
+        &view,
+        json!({"name": "answer_dialog", "value": "{{ item.value }}"}),
+        Some(choice),
+    );
+    settle(cx, &view, "the answers", |_, _| {
+        fake.log(|l| {
+            l.writes
+                .iter()
+                .filter(|w| w["type"] == "extension_ui_response")
+                .count()
+                == 3
+        })
+    });
+    let answers: Vec<Value> = fake.log(|l| {
+        l.writes
+            .iter()
+            .filter(|w| w["type"] == "extension_ui_response")
+            .cloned()
+            .collect()
+    });
+    assert_eq!(
+        answers,
+        [
+            json!({"type": "extension_ui_response", "id": "i1", "value": "Ada"}),
+            json!({"type": "extension_ui_response", "id": "e1", "value": "draft\nmore"}),
+            json!({"type": "extension_ui_response", "id": "p1", "value": "production"}),
+        ]
+    );
+    settle(cx, &view, "answered", |v, _| {
+        v.data()["session"]["needs_attention"] == false
+    });
+    // Another session: its items, and their fields, go.
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "local", "session": "s2"}),
+        None,
+    );
+    settle(cx, &view, "no fields", |v, _| {
+        v.data()["session"]["id"] == "s2" && v.item_inputs.is_empty()
+    });
+}

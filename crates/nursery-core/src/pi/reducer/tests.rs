@@ -1262,3 +1262,113 @@ fn footer_line_orders_stats_statuses_and_one_line_widgets_like_pi() {
             .starts_with("↑3.3k ↓1.0M $1.500 75.8%/1.0M (auto) · first ")
     );
 }
+
+/// A pending dialog closes when its run settles or the session ends; one
+/// with a timeout expires at the latest that long after the first message
+/// that followed it, or after nursery saw it.
+#[test]
+fn dialogs_close_and_expire() {
+    let request = |id: &str, extra: Value| {
+        let mut v = json!({"type": "extension_ui_request", "id": id, "method": "confirm",
+            "title": "?"});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        line(v)
+    };
+    let message_at = |at: u64| {
+        line(
+            json!({"type": "message_start", "message": {"role": "user", "content": "x",
+            "timestamp": at}}),
+        )
+    };
+    let state = |t: &Transcript, id: &str| t.dialog(id).map(|(_, pending)| pending);
+    let mut t = replay(&[
+        request("a", json!({})),
+        request("b", json!({"timeout": 5000})),
+        line(json!({"type": "agent_settled", "aborted": false})),
+        request("c", json!({"timeout": 5000})),
+        message_at(1_000),
+        request("d", json!({"timeout": 5000})),
+        request("e", json!({})),
+    ]);
+    assert_eq!(state(&t, "a"), Some(false));
+    assert_eq!(state(&t, "b"), Some(false));
+    assert!(t.has_pending_dialog());
+    // c: bounded by the message after it; d: not yet seen.
+    assert_eq!(t.pending_dialogs_expire_at(), None, "e has no timeout");
+    assert_eq!(t.expire_dialogs(5_999), Some(6_000));
+    t.stamp_dialogs(10_000);
+    assert_eq!(t.expire_dialogs(6_000), Some(15_000));
+    assert_eq!(state(&t, "c"), Some(false));
+    let value = |t: &Transcript, id: &str| {
+        t.items
+            .iter()
+            .map(|i| i.data(DataUses::ALL))
+            .map(|d| serde_json::to_value(d).unwrap())
+            .find(|v| v["request_id"] == id)
+            .unwrap()
+    };
+    assert_eq!(value(&t, "c")["response"], "timed out");
+    assert_eq!(value(&t, "d")["pending"], true);
+    // Seen later again: the bound stays.
+    t.stamp_dialogs(20_000);
+    assert_eq!(t.expire_dialogs(14_999), Some(15_000));
+    assert_eq!(t.expire_dialogs(15_000), None, "only e is left");
+    assert_eq!(value(&t, "d")["response"], "timed out");
+    t.session_ended();
+    assert_eq!(value(&t, "e")["response"], "closed");
+    assert!(!t.has_pending_dialog());
+}
+
+/// [`open_dialogs`] applies the same rules to the output before a
+/// snapshot, and [`Transcript::add_open_dialogs`] adds each one once.
+#[test]
+fn open_dialogs_of_earlier_output() {
+    let request = |id: &str, method: &str| {
+        line(
+            json!({"type": "extension_ui_request", "id": id, "method": method,
+            "title": "?", "timeout": 5000}),
+        )
+    };
+    let lines = [
+        request("answered", "select"),
+        line(json!({"type": "agent_settled", "aborted": false})),
+        request("open", "input"),
+        line(
+            json!({"type": "extension_ui_request", "id": "s", "method": "setStatus",
+            "statusKey": "k", "statusText": "x"}),
+        ),
+        line(
+            json!({"type": "message_start", "message": {"role": "assistant",
+            "content": [{"type": "text", "text": "big"}], "timestamp": 7}}),
+        ),
+    ];
+    let open = open_dialogs(&lines);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].record["id"], "open");
+    assert_eq!(open[0].expires_at, Some(5_007));
+    // Marks keep only what decides it (no message content).
+    let mark = dialog_mark(&lines[4]).unwrap();
+    let Line::Json(r) = &mark else { panic!() };
+    assert_eq!(r.raw["message"]["timestamp"], 7);
+    assert!(r.raw["message"]["content"].as_str().is_some());
+    assert!(dialog_mark(&lines[3]).is_none());
+
+    let mut t = Transcript::new();
+    t.add_open_dialogs(&open);
+    t.add_open_dialogs(&open);
+    let shown: Vec<_> = t
+        .items
+        .iter()
+        .filter_map(|i| match &i.body {
+            ItemBody::ExtensionDialog {
+                request_id, method, ..
+            } => Some((request_id.clone(), method.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, [("open".to_owned(), "input".to_owned())]);
+    assert_eq!(t.expire_dialogs(5_007), None);
+    assert!(!t.has_pending_dialog());
+}
