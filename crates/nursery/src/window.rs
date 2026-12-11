@@ -1,7 +1,7 @@
 //! The window: a client of the engine. It holds view state only (the
 //! definition, input and select states, list states, expanded blocks,
 //! resized containers, focus, the new-session and rename sheets, the
-//! appearance), keeps a local copy of the engine's data model `$` and its
+//! appearance, the history of sessions shown), keeps a local copy of the engine's data model `$` and its
 //! [`SessionHeader`] from its events, and sends it resolved actions.
 //!
 //! The boundary: the window writes only `$.view` (and `$.input`, which is
@@ -28,12 +28,15 @@
 //! - [`focus`]: keeping keyboard focus on the composer;
 //! - [`editing`]: readline keys and dropped files in text fields;
 //! - [`update_offer`]: the app update offered in `$.view.update`;
+//! - [`history`]: the sessions shown, for Back and Forward
+//!   (`$.view.history`);
 //! - [`layout`]: queries over the definition's layout (its widgets, what is
 //!   shown, sheets).
 
 mod actions;
 mod editing;
 mod focus;
+mod history;
 mod keys;
 mod layout;
 mod lists;
@@ -53,12 +56,12 @@ use nursery_core::transport::SessionRef;
 use nursery_core::ui::{ActionProp, ActionSpec, Definition, Issue, Resizable};
 use serde_json::{Value, json};
 
-use crate::history::{History, Step};
 use crate::interpret::{Env, render_node};
 use crate::menu::{self, ContextMenuState};
 use crate::style::{self, Accent, Palette, TextSize, UI_FONT};
 use crate::{update, window_state};
 
+use history::{History, Step};
 use keys::{MenuConfirm, MenuDown, MenuUp, NewSessionSheet, bind_definition_keys};
 use lists::ListEntry;
 use overlays::Preview;

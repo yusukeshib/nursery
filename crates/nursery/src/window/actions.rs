@@ -12,7 +12,7 @@ use nursery_core::ui::path::Scope;
 use serde_json::Value;
 
 use super::WindowView;
-use crate::history::Step;
+use super::history::Step;
 
 /// What to do when the engine answers an action.
 pub(super) enum Then {

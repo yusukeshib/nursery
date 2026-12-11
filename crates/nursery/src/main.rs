@@ -4,7 +4,6 @@
 extern crate gpui_kit as gpui;
 
 mod definition;
-mod history;
 mod interpret;
 mod menu;
 mod style;

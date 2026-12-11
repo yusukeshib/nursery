@@ -111,9 +111,9 @@ check with `ui check` and `ui render`, which renders recorded data or, with
   their actions), `actions` (running definition actions and handling the
   answers), `overlays` (sheets, image preview, context menu), `keys`
   (key bindings and menus), `focus` (the composer's focus), `editing`
-  (readline keys, dropped files), `update_offer` (`$.view.update`) and
-  `layout` (queries over the definition's layout). `interpret.rs` turns
-  definition nodes into GPUI elements.
+  (readline keys, dropped files), `update_offer` (`$.view.update`),
+  `history` (the sessions shown, `$.view.history`; pure) and
+  `layout` (queries over the definition's layout). `interpret.rs` turns definition nodes into GPUI elements.
 
 No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
 `async-io`).
