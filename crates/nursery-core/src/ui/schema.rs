@@ -204,6 +204,7 @@ pub fn json_schema() -> Value {
         "cancel_new_session": "Close the new-session sheet.",
         "begin_rename": "Open the Rename sheet for a session (`session`/`host`, the template item, or the open one); `$.deck.rename` is set while it is open.",
         "cancel_rename": "Close the Rename sheet.",
+        "apply_update": "Install the verified update in `$.deck.update` (replaces nursery.app) and restart nursery. Only from a click: nursery never restarts on its own.",
         "rename_session": "Set a session's title (`session`/`host`, the template item, or the open one) to `value` with babysit title; an empty `value` removes it. Closes the Rename sheet.",
         "toggle_host": "Open or close the sidebar section of host `value` (default: the template item's `host`). Persisted.",
         "set_tag": "Set a session's color tag (`session`/`host`, the template item, or the open one) to `value` (red, orange, yellow, green, blue, purple, gray), replacing another; its current color clears it. One color per session. A menu's `tag` entry sets `value` to the dot clicked. Kept by nursery in state.json.",

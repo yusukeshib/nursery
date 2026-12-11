@@ -41,6 +41,7 @@ const ACTION_ARGS: &[(&str, &[&str])] = &[
     ("cancel_new_session", &[]),
     ("begin_rename", &["host", "session"]),
     ("cancel_rename", &[]),
+    ("apply_update", &[]),
     ("rename_session", &["host", "session", "value"]),
     ("toggle_host", &["value"]),
     ("set_tag", &["host", "session", "value"]),

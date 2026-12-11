@@ -9,7 +9,7 @@
 //! schema lacks, no value of another type, no item kind it does not know.
 //! And every key and item kind of the schema must show up somewhere, except
 //! the keys the window adds (`input`, `ui`, `deck.new_session`,
-//! `deck.rename`). So the schema cannot drift from the engine unnoticed.
+//! `deck.rename`, `deck.update`). So the schema cannot drift from the engine unnoticed.
 
 mod common;
 
@@ -20,7 +20,13 @@ use nursery_core::ui::data::{Shape, shape};
 use serde_json::{Value, json};
 
 /// The keys of `$` the window sets, not the engine.
-const CLIENT_KEYS: [&str; 4] = ["$.input", "$.ui", "$.deck.new_session", "$.deck.rename"];
+const CLIENT_KEYS: [&str; 5] = [
+    "$.input",
+    "$.ui",
+    "$.deck.new_session",
+    "$.deck.rename",
+    "$.deck.update",
+];
 
 /// Where a value or a schema key is: `$.a.b`, `[]` for list items,
 /// `<kind>` for an item kind.

@@ -19,6 +19,55 @@ Download `nursery-<version>-arm64.dmg` from the latest
 (Apple silicon, macOS 13 or later), open it and drag nursery to
 Applications. The app is signed with a Developer ID and notarized by Apple.
 
+## Updates
+
+Only the app bundle updates itself: when nursery runs as
+`<X>.app/Contents/MacOS/nursery` with a numeric `CFBundleVersion` (a
+release build). `cargo run`, a local `scripts/bundle.sh` build (its
+`CFBundleVersion` is the Cargo version) and a translocated copy never
+check.
+
+- **Check**: 15 s after launch and then every 6 hours, nursery asks the
+  GitHub API (unauthenticated) for the `releases/latest` of
+  `yusukeshib/nursery`. Drafts, prereleases and tags other than
+  `v0.1.<N>` are ignored; N is compared with the running bundle's
+  `CFBundleVersion`. When offline or rate limited it retries quietly after
+  15 minutes, doubling up to 6 hours.
+- **Download and verify**: a newer release's `nursery-0.1.<N>-arm64.dmg`
+  is downloaded in the background into `~/Library/Caches/nursery/updates`
+  (size and SHA-256 from the API checked), mounted read-only
+  (`hdiutil attach -nobrowse -readonly`), and `nursery.app` is copied out
+  and checked: `codesign --verify --deep --strict`, signing team
+  `4TZUUASNPN` and identifier `com.yusukeshib.nursery` (`codesign -dv`),
+  Gatekeeper accepts it as notarized (`spctl -a -t exec`), and its
+  `CFBundleVersion` is N. A build that fails any check is deleted and never
+  offered.
+- **Apply**: a verified update shows "Update available (0.1.N)" with
+  Restart to Update at the bottom of the sidebar. nursery never restarts on
+  its own. The click copies the update next to the running bundle, checks
+  its signature again, moves the old bundle aside, moves the new one into
+  place and removes the old one (the old bundle is put back when a step
+  fails, and the notice says why), then opens it with `open -n` (passing
+  on `HOME` and `NURSERY_BABYSIT`) and quits.
+
+The same updater runs from the command line:
+
+```sh
+nursery update --check   # installed and latest version; exit 0 up to date, 1 update available
+nursery update           # download, verify, replace the bundle; quit and reopen it if it runs
+nursery update --app ~/Applications/nursery.app --no-restart --json
+```
+
+The bundle is `--app`, else the one the `nursery` executable runs from,
+else `/Applications/nursery.app`, else `~/Applications/nursery.app`. The
+download, checks and swap are the app's. The bundle's directory must be
+writable by the user running it (no password prompt); otherwise it says so
+and changes nothing. When that bundle is running
+(a process whose executable is exactly its `Contents/MacOS/nursery`),
+`nursery update` sends it SIGTERM, waits up to 5 s and reopens it with
+`open`; `--no-restart` leaves it running (it uses the update from its next
+start). `--json` prints one JSON object. Errors exit with 2.
+
 ## Build and run
 
 Rust 1.100.0 is pinned in `rust-toolchain.toml` (gpui-macros 0.3.0 needs it).

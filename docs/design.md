@@ -70,7 +70,11 @@ Decide details from these.
   Orange, Yellow, Green, Blue, Purple, Gray). A session has at most one
   color: clicking a dot sets it, clicking the checked dot clears it.
   nursery keeps the colors in `state.json`; the filter also matches color
-  names (`red`). At the bottom, a Filter
+  names (`red`). When a verified update of the app is ready, a quiet
+  notice sits above the Filter field: "Update available (0.1.N)" in
+  secondary text and a bordered Restart to Update button. It stays until
+  clicked (nursery never restarts on its own); a failed install shows why
+  in red below the text. At the bottom, a Filter
   field and a menu that opens upward (kinds, Running Only, hosts, Reset).
 - **Header**: the session title with its color dot and one line of
   secondary text (host · kind · status; the id first when the session has

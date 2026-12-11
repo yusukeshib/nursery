@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use futures::StreamExt as _;
 use gpui_kit::component::input::{
     Delete, Enter, InputEvent, MoveToNextWord, MoveToPreviousWord, TextareaState,
@@ -29,7 +30,23 @@ use serde_json::{Value, json};
 use crate::interpret::{Env, render_node};
 use crate::menu::{self, ContextMenuState};
 use crate::style::{self, Accent, Palette, TextSize, UI_FONT};
-use crate::window_state;
+use crate::{update, window_state};
+
+/// A verified update the window offers.
+struct UpdateOffer {
+    /// The running bundle it replaces.
+    bundle: PathBuf,
+    staged: update::Staged,
+    state: UpdateState,
+}
+
+#[derive(Debug, PartialEq)]
+enum UpdateState {
+    Ready,
+    Installing,
+    /// The install failed (the old bundle stays); retrying is allowed.
+    Failed(String),
+}
 
 actions!(
     nursery,
@@ -162,6 +179,8 @@ pub struct DeckView {
     new_session_host: Option<String>,
     /// The session the rename sheet renames, while it is open.
     rename_target: Option<SessionRef>,
+    /// A verified update of the app bundle, offered in `$.deck.update`.
+    update: Option<UpdateOffer>,
     /// The pressable or `hover_group` container under the pointer.
     hovered: Option<SharedString>,
     /// Widths the user gave `resizable` containers, by node id (clamped to
@@ -248,6 +267,7 @@ impl DeckView {
             title: String::new(),
             new_session_host: None,
             rename_target: None,
+            update: None,
             hovered: None,
             widths: Rc::new(HashMap::new()),
             resizing: None,
@@ -477,8 +497,67 @@ impl DeckView {
         cx.notify();
     }
 
+    /// Offers a verified update of `bundle` (`$.deck.update`). Nothing is
+    /// installed until the user runs `apply_update`.
+    pub fn offer_update(
+        &mut self,
+        bundle: PathBuf,
+        staged: update::Staged,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .update
+            .as_ref()
+            .is_some_and(|u| u.state == UpdateState::Installing)
+        {
+            return;
+        }
+        self.update = Some(UpdateOffer {
+            bundle,
+            staged,
+            state: UpdateState::Ready,
+        });
+        self.compose();
+        cx.notify();
+    }
+
+    /// Installs the offered update and restarts: replaces the bundle on a
+    /// background thread, then opens the new one and quits. On failure the
+    /// old bundle stays and the notice says why.
+    fn apply_update(&mut self, cx: &mut Context<Self>) {
+        let Some(offer) = &mut self.update else {
+            return self.set_local_notice("apply_update: no update is ready", cx);
+        };
+        if offer.state == UpdateState::Installing {
+            return;
+        }
+        offer.state = UpdateState::Installing;
+        let (bundle, staged) = (offer.bundle.clone(), offer.staged.clone());
+        self.compose();
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            update::install(&bundle, &staged)?;
+            update::relaunch(&bundle).context("installed; quit and open nursery again")
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |v, cx| match result {
+                Ok(()) => cx.quit(),
+                Err(e) => {
+                    eprintln!("nursery: update: {e:#}");
+                    if let Some(u) = &mut v.update {
+                        u.state = UpdateState::Failed(format!("{e:#}"));
+                    }
+                    v.compose();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Puts the view's keys into the data: `ui`, `deck.new_session`,
-    /// `deck.rename` and the notice.
+    /// `deck.rename`, `deck.update` and the notice.
     fn compose(&mut self) {
         let ui_status = if self.ui_errors.is_empty() {
             "ok"
@@ -496,6 +575,18 @@ impl DeckView {
                 let title = session_title(d, s);
                 json!({"host": s.host, "id": s.id,
                     "label": title.clone().unwrap_or_else(|| s.id.clone()), "title": title})
+            }
+            None => Value::Null,
+        };
+        d["deck"]["update"] = match &self.update {
+            Some(u) => {
+                let (state, error) = match &u.state {
+                    UpdateState::Ready => ("ready", None),
+                    UpdateState::Installing => ("installing", None),
+                    UpdateState::Failed(e) => ("failed", Some(e)),
+                };
+                json!({"version": u.staged.version, "state": state,
+                    "installing": state == "installing", "error": error})
             }
             None => Value::Null,
         };
@@ -788,6 +879,7 @@ impl DeckView {
             Ok(UiAction::BeginRename(session)) => {
                 return self.begin_rename(session, window, cx);
             }
+            Ok(UiAction::ApplyUpdate) => return self.apply_update(cx),
             Ok(UiAction::CancelRename) => {
                 self.rename_target = None;
                 self.sheet_closed(window, cx);

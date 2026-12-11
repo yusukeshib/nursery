@@ -117,7 +117,9 @@ refused.
   `stop_session`, `rename_session`, `set_filter`, `toggle_filter`,
   `reset_filter`, `toggle_host`, `set_tag`, `set_view`, and the window-only
   `begin_new_session` / `cancel_new_session` (the New Session sheet) and
-  `begin_rename` / `cancel_rename` (the Rename sheet). The window resolves the
+  `begin_rename` / `cancel_rename` (the Rename sheet) and `apply_update`
+  (install the update in `$.deck.update` and restart; see the README's
+  Updates). The window resolves the
   bindings in their arguments and sends the result to the engine (see
   [architecture.md](architecture.md)). `send_prompt`, `abort`, `send_rpc`
   and `set_view` act on the session the window shows open: the window adds
@@ -137,9 +139,13 @@ refused.
   when earlier output is loaded, and `$.current.prepended` is how far the
   items moved), `$.log` and
   `$.screen` (process views), `$.filter`, `$.hosts`, `$.deck` (list errors,
-  busy, notices, pending Stop, and the open New Session and Rename sheets),
+  busy, notices, pending Stop, the open New Session and Rename sheets, and
+  `update`: a verified app update with `version`, `state` (`ready`,
+  `installing`, `failed`), `installing` and `error`, null while there is
+  none),
   `$.input.<id>` (controls) and `$.ui` (definition status). The window sets
-  `$.input`, `$.ui`, `$.deck.new_session` and `$.deck.rename`; the engine
+  `$.input`, `$.ui`, `$.deck.new_session`, `$.deck.rename` and
+  `$.deck.update`; the engine
   builds the rest. A test compares the schema with the `$` the engine builds
   from the recorded sessions (`crates/nursery-core/tests/data_model.rs`).
 - **Large raw fields only when read**: a tool item's `args`, `partial` and
