@@ -14,7 +14,7 @@ use nursery_core::ui::{TextareaProps, select_template};
 use serde_json::{Value, json};
 
 use super::WindowView;
-use super::layout::collect;
+use super::layout::{collect, shown_textareas};
 use super::lists::ListEntry;
 use crate::interpret::item_key;
 
@@ -174,6 +174,30 @@ impl WindowView {
         if !disabled {
             self.run_action(&action, None, Some(&item), window, cx);
         }
+    }
+
+    /// Whether `state` is the text field of a list item, and if so whether
+    /// it is shown: its item is still listed and its textarea is shown in
+    /// the item's template (e.g. not once the dialog it answers is over).
+    pub(super) fn item_input_shown(&self, state: &Entity<TextareaState>, cx: &App) -> Option<bool> {
+        let input = self.item_inputs.values().find(|i| &i.state == state)?;
+        let item = self.lists.get(&input.list).and_then(|e| {
+            e.items
+                .iter()
+                .find(|i| item_key(i) == input.item_key)
+                .cloned()
+        });
+        let Some(item) = item else {
+            return Some(false);
+        };
+        let Some(template) = select_template(&self.definition.templates, &item, &self.data) else {
+            return Some(false);
+        };
+        let values = self.item_input_values(self.input_values(cx), &item, cx);
+        let scope = Scope::new(&self.data).with_input(&values).with_item(&item);
+        let mut shown = Vec::new();
+        shown_textareas(&template.layout, scope, &mut shown);
+        Some(shown.iter().any(|(id, _)| *id == input.node))
     }
 
     /// `$.input` for an action run from `item`: its own text fields' text

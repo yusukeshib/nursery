@@ -137,13 +137,15 @@ Decide details from these.
   by; a dialog's answer controls write, so a read-only session shows what
   the dialog offers and who answers instead (below).
 - **Extension dialogs** sit in the transcript as pi's terminal interface
-  shows them, without a card: an orange warning symbol while pi waits,
-  the title and message, then the answer controls of pi's dialog: one
-  push button per option, stacked as pi lists them and as wide as the
-  widest (select), a text field with a default Submit
-  button (input; editor, prefilled with the extension's text; Return
-  submits, ⇧Return breaks the line), a default Confirm and a Deny button
-  (confirm), and a Cancel push button set apart below them.
+  shows them, without a card, in SF Pro (they are UI, not transcript
+  text): an orange warning symbol while pi waits, the title and message,
+  then the answer controls of pi's dialog: one push button per option,
+  side by side and wrapping onto further lines like words (select), a
+  text field with a default Submit button (input; editor, prefilled with
+  the extension's text; Return submits, ⇧Return breaks the line), a
+  default Confirm and a Deny button (confirm), and a Cancel push button
+  on its own line below them. A click in the text field keeps the focus
+  there (the composer does not take it back).
 - **Extension notifications**: warnings (orange) and errors (red) are
   transcript lines; an info notification is a quiet line there that the
   next info notification replaces while nothing came after it, as pi's

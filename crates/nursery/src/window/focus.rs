@@ -93,11 +93,15 @@ impl WindowView {
         }
     }
 
-    /// Whether focus is in a textarea that is not shown.
+    /// Whether focus is in a textarea that is not shown: one of the layout,
+    /// or the text field of a list item (a dialog's).
     fn focus_is_hidden(&self, window: &Window, cx: &App) -> bool {
         let Some(focused) = self.focused_input(window, cx) else {
             return false;
         };
+        if let Some(shown) = self.item_input_shown(&focused, cx) {
+            return !shown;
+        }
         let input = self.input_values(cx);
         let scope = Scope::new(&self.data).with_input(&input);
         let mut shown = Vec::new();

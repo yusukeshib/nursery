@@ -111,6 +111,13 @@ refused.
   session, opened again, shows its dialogs (the session list does not say whether a
   session waits, so a dialog asked in a session nursery has not opened
   since does not show). The default sidebar shows an orange dot.
+- **Wrapping rows**: a `row` with `"wrap": true` puts children that do
+  not fit on further lines, as inline blocks in text (`gap` spaces them
+  both ways). The default dialog template lays out a select's options so.
+- **Fonts**: a text's `style` decides its face: the `code` styles (and
+  `diff`) are SF Mono, the others SF Pro, also inside a `mono` container.
+  Buttons and text fields are always SF Pro. `mono` sets the face of
+  what has no style of its own (Markdown, raw JSON).
 - **Resizable containers**: a `row` or `column` with a fixed `width` can
   have `"resizable": {"min": 200, "max": 480}`. The user then resizes it
   by dragging its right edge (a 6 px handle inside the edge with the

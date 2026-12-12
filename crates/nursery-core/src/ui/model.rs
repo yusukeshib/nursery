@@ -173,6 +173,10 @@ pub struct ContainerProps {
     /// Take the remaining space of the parent along its main axis.
     #[serde(default)]
     pub grow: bool,
+    /// `row`: children that do not fit go on to the next line, as inline
+    /// blocks in text do (`gap` spaces both ways).
+    #[serde(default)]
+    pub wrap: bool,
     /// Cross-axis alignment of children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align: Option<Align>,

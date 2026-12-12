@@ -724,34 +724,28 @@
               {
                 "id": "ext-pending",
                 "type": "column",
-                "gap": 14,
+                "gap": 10,
                 "visible": "item.pending",
                 "children": [
                   {
-                    "id": "ext-choices-row",
+                    "id": "ext-choices",
                     "type": "row",
-                    "align": "start",
+                    "gap": 8,
+                    "wrap": true,
+                    "align": "center",
                     "visible": "item.is_select",
                     "children": [
                       {
-                        "id": "ext-choices",
-                        "type": "column",
-                        "gap": 6,
-                        "align": "stretch",
+                        "id": "ext-choice",
+                        "type": "for_each",
+                        "items": "item.choices",
                         "children": [
                           {
-                            "id": "ext-choice",
-                            "type": "for_each",
-                            "items": "item.choices",
-                            "children": [
-                              {
-                                "id": "ext-choice-button",
-                                "type": "button",
-                                "label": "{{ item.value }}",
-                                "action": { "name": "answer_dialog", "value": "{{ item.value }}" },
-                                "disabled": "!$.session.connected"
-                              }
-                            ]
+                            "id": "ext-choice-button",
+                            "type": "button",
+                            "label": "{{ item.value }}",
+                            "action": { "name": "answer_dialog", "value": "{{ item.value }}" },
+                            "disabled": "!$.session.connected"
                           }
                         ]
                       }
@@ -849,9 +843,9 @@
         "id": "notice",
         "type": "row",
         "children": [
-          { "id": "notice-error", "type": "text", "text": "{{ item.text }}", "style": "code_error", "visible": "item.is_error" },
-          { "id": "notice-warning", "type": "text", "text": "{{ item.text }}", "style": "code", "tint": "orange", "visible": "item.is_warning" },
-          { "id": "notice-info", "type": "text", "text": "{{ item.text }}", "style": "code_tertiary", "visible": "item.is_info" }
+          { "id": "notice-error", "type": "text", "text": "{{ item.text }}", "style": "code_error", "grow": true, "visible": "item.is_error" },
+          { "id": "notice-warning", "type": "text", "text": "{{ item.text }}", "style": "code", "tint": "orange", "grow": true, "visible": "item.is_warning" },
+          { "id": "notice-info", "type": "text", "text": "{{ item.text }}", "style": "code_tertiary", "grow": true, "visible": "item.is_info" }
         ]
       }
     },
