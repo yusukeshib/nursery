@@ -949,11 +949,11 @@
                   { "id": "tool-name", "type": "text", "text": "{{ item.tool_name }}", "style": "code", "tint": "blue" },
                   { "id": "tool-summary", "type": "text", "text": "{{ item.summary }}", "style": "code", "truncate": true, "grow": true, "visible": "item.summary_is_code" },
                   { "id": "tool-summary-prose", "type": "text", "text": "{{ item.summary }}", "style": "body", "truncate": true, "grow": true, "file": "{{ item.file }}", "visible": "!item.summary_is_code" },
-                  { "id": "tool-links", "type": "spans", "value": "item.links", "separator": " · ", "style": "code", "visible": "item.has_links" },
-                  { "id": "tool-status-running", "type": "text", "text": "{{ item.status_text }}", "style": "code", "tint": "accent", "visible": "item.running" },
-                  { "id": "tool-status", "type": "text", "text": "{{ item.status_text }}", "style": "code_tertiary", "visible": "item.succeeded" },
-                  { "id": "tool-status-interrupted", "type": "text", "text": "{{ item.status_text }}", "style": "code", "tint": "orange", "visible": "item.interrupted" },
-                  { "id": "tool-status-error", "type": "text", "text": "{{ item.status_text }}", "style": "code_error", "visible": "item.is_error" }
+                  { "id": "tool-links", "type": "spans", "value": "item.links", "separator": " · ", "style": "caption", "visible": "item.has_links" },
+                  { "id": "tool-status-running", "type": "text", "text": "{{ item.status_text }}", "style": "tertiary", "tint": "accent", "visible": "item.running" },
+                  { "id": "tool-status", "type": "text", "text": "{{ item.status_text }}", "style": "tertiary", "visible": "item.succeeded" },
+                  { "id": "tool-status-interrupted", "type": "text", "text": "{{ item.status_text }}", "style": "tertiary", "tint": "orange", "visible": "item.interrupted" },
+                  { "id": "tool-status-error", "type": "text", "text": "{{ item.status_text }}", "style": "error", "visible": "item.is_error" }
                 ]
               },
               {
