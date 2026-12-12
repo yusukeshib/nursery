@@ -228,7 +228,7 @@ impl Checker {
                 );
             }
             if let Some(f) = &e.for_each {
-                self.path(&format!("{ep}/for_each"), f, ctx, false);
+                self.list_path(&format!("{ep}/for_each"), f, ctx, false);
             }
             // In a `for_each` entry, `item` is an entry of its list.
             let entry = e.for_each.as_deref().and_then(|f| list_entry(f, ctx));
@@ -408,6 +408,52 @@ impl Checker {
                 Some("a path like `$.current.items` or `item.text`".into()),
             ),
         }
+    }
+
+    /// Checks the path of a list source (`for_each`, `virtual_list`, a
+    /// menu entry's `for_each`, `select` options, `spans`, `images`) like
+    /// any path, and warns when it resolves to a single value or an
+    /// object: such a list shows nothing, and the `item.` paths below it go
+    /// unchecked.
+    fn list_path(&mut self, ptr: &str, s: &str, ctx: Ctx<'_>, whole: bool) {
+        self.path(ptr, s, ctx, whole);
+        if let Ok(p) = Path::parse(s) {
+            self.list_shape(ptr, &p, ctx);
+        }
+    }
+
+    /// The warning of [`Checker::list_path`] for a parsed path.
+    fn list_shape(&mut self, ptr: &str, p: &Path, ctx: Ctx<'_>) {
+        let root = [data::shape()];
+        let shapes: &[&Shape] = match (&p.root, ctx) {
+            (Root::Data, _) => &root,
+            (Root::Item, Ctx::Template(item)) => item.shapes,
+            (Root::Item, Ctx::Layout) => return,
+        };
+        // Paths that do not resolve are reported already.
+        let found: Vec<&Shape> = shapes.iter().filter_map(|s| s.at(&p.segments)).collect();
+        fn is_list(s: &Shape) -> bool {
+            match s {
+                Shape::Any | Shape::Array(_) => true,
+                Shape::Union(variants) => variants.iter().any(is_list),
+                Shape::Leaf(_) | Shape::Object { .. } | Shape::Map(_) => false,
+            }
+        }
+        if found.is_empty() || found.iter().any(|s| is_list(s)) {
+            return;
+        }
+        let what = match found[0] {
+            Shape::Leaf(_) => "a single value",
+            _ => "an object",
+        };
+        self.warning(
+            ptr,
+            format!(
+                "`{}` is {what}, not a list: nothing shows",
+                path_text(&p.root, &p.segments)
+            ),
+            Some("a path to a list".into()),
+        );
     }
 
     fn condition(&mut self, ptr: &str, s: &str, ctx: Ctx<'_>) {
@@ -1001,7 +1047,7 @@ impl Checker {
             }
             "spans" => {
                 let t: SpansProps = self.props(p, &ty, &props)?;
-                self.path(&format!("{p}/value"), &t.value, ctx, false);
+                self.list_path(&format!("{p}/value"), &t.value, ctx, false);
                 NodeKind::Spans(t)
             }
             "menu_button" => {
@@ -1032,7 +1078,7 @@ impl Checker {
                 if ctx.in_template() || ctx.in_each() {
                     self.error(p, "virtual_list cannot be used inside a template", None);
                 }
-                self.path(&format!("{p}/items"), &t.items, ctx, false);
+                self.list_path(&format!("{p}/items"), &t.items, ctx, false);
                 match &t.on_reach_start {
                     Some(a)
                         if !self.action(&format!("{p}/on_reach_start"), a, ctx, RunBy::Node) =>
@@ -1061,6 +1107,7 @@ impl Checker {
                         self.check_path(&ptr, &path, ctx, true);
                         self.uses = uses;
                         self.uses.note_images(&path);
+                        self.list_shape(&ptr, &path, ctx);
                     }
                     Err(_) => self.path(&ptr, &t.value, ctx, true),
                 }
@@ -1163,7 +1210,7 @@ impl Checker {
             }
             "for_each" => {
                 let t: ForEachProps = self.props(p, &ty, &props)?;
-                self.path(&format!("{p}/items"), &t.items, ctx, false);
+                self.list_path(&format!("{p}/items"), &t.items, ctx, false);
                 if !obj
                     .get("children")
                     .is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty()))
@@ -1184,7 +1231,7 @@ impl Checker {
                 if let Some(ph) = &t.placeholder {
                     self.static_text(&format!("{p}/placeholder"), ph);
                 }
-                self.path(&format!("{p}/options"), &t.options, ctx, true);
+                self.list_path(&format!("{p}/options"), &t.options, ctx, true);
                 if let Some(d) = &t.default {
                     self.template_string(&format!("{p}/default"), d, ctx);
                 }
@@ -1957,6 +2004,37 @@ mod tests {
         assert_eq!(
             pointers(text),
             [(Severity::Error, "/layout/children/0/tooltip".to_owned())]
+        );
+    }
+
+    #[test]
+    fn list_sources_must_be_lists() {
+        let text = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "f", "type": "for_each", "items": "$.deck.busy", "children": [{"id": "ft", "type": "text", "text": "x"}]},
+            {"id": "l", "type": "virtual_list", "items": "$.deck"},
+            {"id": "s", "type": "select", "options": "$.filter"},
+            {"id": "sp", "type": "spans", "value": "$.deck.busy"},
+            {"id": "m", "type": "menu_button", "icon": "filter", "items": [{"for_each": "$.session", "label": "x"}]},
+            {"id": "ok", "type": "for_each", "items": "$.hosts", "children": [{"id": "okt", "type": "text", "text": "x"}]}
+        ]}, "templates": [
+            {"name": "tool", "match": {"kind": "tool"}, "layout": {"id": "i", "type": "images", "value": "item.summary"}}
+        ]}"#;
+        let warnings: Vec<String> = check(text)
+            .issues
+            .into_iter()
+            .filter(|i| i.message.contains("not a list"))
+            .map(|i| i.pointer)
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "/layout/children/0/items",
+                "/layout/children/1/items",
+                "/layout/children/2/options",
+                "/layout/children/3/value",
+                "/layout/children/4/items/0/for_each",
+                "/templates/0/layout/value",
+            ]
         );
     }
 

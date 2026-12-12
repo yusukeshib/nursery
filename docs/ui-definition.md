@@ -319,7 +319,10 @@ refused.
   `for_each` node's or a menu entry's `for_each` list. A path that does not resolve evaluates to `null`
   (an empty text, a false condition), so it is a warning naming the nearest
   key (`$.session.can_stopp`: did you mean `can_stop`?). So is a template
-  whose `kind` no list has.
+  whose `kind` no list has, and a list source (`virtual_list` and
+  `for_each` items, a menu entry's `for_each`, `select` options, `spans`
+  and `images` values) that resolves to a single value or an object: it
+  shows nothing.
 - **Reaching a list's start**: a `virtual_list` can have
   `"on_reach_start": <action>`, run when its first item is drawn (it
   scrolled into view); again while it stays in view, but not before the
