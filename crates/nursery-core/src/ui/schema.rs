@@ -245,15 +245,38 @@ pub fn json_schema() -> Value {
 mod tests {
     use super::*;
     use crate::ui::PRIMITIVES;
+    use crate::ui::check::CONTAINERS;
 
     #[test]
     fn schema_lists_primitives_and_data_model() {
-        let s = json_schema().to_string();
-        for p in PRIMITIVES {
-            assert!(s.contains(&format!("\"{p}\"")), "{p} missing from schema");
-        }
-        assert!(s.contains("x-data-model"));
-        assert!(s.contains("follow_tail"));
+        let s = json_schema();
+        // The node types of the schema are the primitives, and those with
+        // `children` the containers the checker knows.
+        let variants = s["$defs"]["NodeSchema"]["oneOf"]
+            .as_array()
+            .expect("NodeSchema is a tagged enum");
+        let ty = |v: &Value| {
+            v["properties"]["type"]["const"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a node type without a constant `type`: {v}"))
+                .to_owned()
+        };
+        let mut types: Vec<String> = variants.iter().map(ty).collect();
+        let mut primitives: Vec<String> = PRIMITIVES.iter().map(|p| p.to_string()).collect();
+        types.sort();
+        primitives.sort();
+        assert_eq!(types, primitives);
+        let mut containers: Vec<String> = variants
+            .iter()
+            .filter(|v| v["properties"].get("children").is_some())
+            .map(ty)
+            .collect();
+        let mut expected: Vec<String> = CONTAINERS.iter().map(|c| c.to_string()).collect();
+        containers.sort();
+        expected.sort();
+        assert_eq!(containers, expected);
+        assert!(s.get("x-data-model").is_some());
+        assert!(s.to_string().contains("follow_tail"));
     }
 
     /// Every action is in `x-actions` and in the schema of action props,

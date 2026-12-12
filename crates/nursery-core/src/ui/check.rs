@@ -21,8 +21,9 @@ use super::path::{self, Path, Root, Segment};
 use super::shortcut;
 use super::{DATA_ROOTS, DataUses, Definition, Node, NodeKind, PRIMITIVES, Template};
 
-/// Primitives that take `children`.
-const CONTAINERS: &[&str] = &[
+/// Primitives that take `children` (a test checks them against the
+/// schema's node types).
+pub(super) const CONTAINERS: &[&str] = &[
     "row",
     "column",
     "scroll",
