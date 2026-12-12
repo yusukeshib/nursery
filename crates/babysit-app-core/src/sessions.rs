@@ -514,6 +514,9 @@ pub struct ChildRow<'a> {
     key: String,
     host: &'a str,
     id: &'a str,
+    /// The id as pi-babysit names the session in its tool links: without
+    /// the `-xxxxxx` suffix it adds to a name (see [`short_id`]).
+    short_id: &'a str,
     /// The `babysit://open` link to the session (a link node opens it).
     url: String,
     /// deck, pi_rpc (a subagent) or process.
@@ -533,6 +536,24 @@ pub struct ChildRow<'a> {
     /// How long it has run: `45s`, `3m 05s`, `2h 07m` (empty without a
     /// start time).
     duration: String,
+}
+
+/// `id` as pi-babysit names the session: pi-babysit makes a session's
+/// babysit id from its name and a random suffix, `<name>-<6 hex digits>`,
+/// and its tool links show the name. Other ids are kept whole.
+pub fn short_id(id: &str) -> &str {
+    match id.rsplit_once('-') {
+        Some((name, suffix))
+            if !name.is_empty()
+                && suffix.len() == 6
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            name
+        }
+        _ => id,
+    }
 }
 
 /// `$.children_summary`: the running children of `open` in `list` by kind,
@@ -609,6 +630,7 @@ pub fn child_rows<'a>(
                 key: format!("{}/{}", s.host, s.id),
                 host: &s.host,
                 id: &s.id,
+                short_id: short_id(&s.id),
                 url: crate::link::open_url(&SessionRef::new(s.host.as_str(), s.id.as_str())),
                 session_kind: kind,
                 deck: kind == SessionKind::Deck,
@@ -1153,5 +1175,24 @@ mod tests {
         assert_eq!(s.command, ["pi", "--mode", "rpc"]);
         assert_eq!(new_session_spec("local", Some(" ")).cwd, None);
         assert_eq!(new_session_spec("local", None).cwd, None);
+    }
+}
+
+#[cfg(test)]
+mod short_id_tests {
+    use super::short_id;
+
+    #[test]
+    fn short_ids_drop_pi_babysits_suffix_only() {
+        assert_eq!(
+            short_id("merge-babysit-app-79-80-53bfaa"),
+            "merge-babysit-app-79-80"
+        );
+        assert_eq!(short_id("f33c-dc9b1d"), "f33c");
+        // babysit's own ids and other shapes stay whole.
+        assert_eq!(short_id("g7yx7wo5hymn"), "g7yx7wo5hymn");
+        assert_eq!(short_id("build-final"), "build-final");
+        assert_eq!(short_id("x-ABCDEF"), "x-ABCDEF");
+        assert_eq!(short_id("-abcdef"), "-abcdef");
     }
 }
