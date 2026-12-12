@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use super::cache::Cached;
 use super::{Engine, Reply};
 use crate::framing::Frame;
-use crate::pi::reducer::{NoticeLevel, Transcript, apply};
+use crate::pi::reducer::{NoticeLevel, OpenDialog, Transcript, apply};
 use crate::pi::rpc::{DialogAnswer, Kind, Line, Response, StreamingBehavior, command};
 use crate::pi::sync::{
     Command, ConnState, Start, SyncState, Update, client_prefix, gap_source, line_source,
@@ -33,7 +33,8 @@ use crate::sessions::{SessionKind, classify};
 use crate::tail::{LogBuffer, TRANSCRIPT_STEP_BYTES, TailMode, fetch_earlier, run_tail};
 use crate::transport::{SessionInfo, SessionRef, SessionStatus, Transport as _};
 
-/// Now, in milliseconds since the epoch (the clock of dialog timeouts).
+/// Now, in milliseconds since the epoch (the clock of dialog timeouts:
+/// nursery's own, never compared with pi's timestamps).
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -506,8 +507,10 @@ impl Engine {
             return;
         }
         self.leave_open_session();
-        // Opened again: it shows whether a dialog waits.
-        if self.waiting.remove(&session).is_some() {
+        // A deck driver reports the dialogs that wait, and those kept from
+        // earlier join them then (see `apply_updates`); until then the row
+        // keeps `needs_attention`. An ended session's no longer wait.
+        if ended.is_some() && self.waiting.remove(&session).is_some() {
             self.track_waiting();
         }
         // After `leave_open_session`, which reads the open transcript.
@@ -667,11 +670,13 @@ impl Engine {
             return;
         };
         let OpenSession {
+            session,
             conn,
             transcript,
             body,
             ..
         } = open;
+        let mut waiting_changed = false;
         for u in &updates {
             match (u, &mut *body) {
                 (
@@ -716,18 +721,66 @@ impl Engine {
                     _ => {}
                 }
             }
-            u.apply_to(transcript);
-            // Dialogs found before the snapshot that nursery answered
-            // already (e.g. before it opened another session).
-            if let Update::Dialogs(dialogs) = u {
-                for d in dialogs {
-                    let id = d.record.get("id").and_then(Value::as_str);
-                    if let Some((id, response)) = id.and_then(|id| self.answered.get_key_value(id))
-                    {
-                        transcript.extension_ui_responded(id, response);
+            match u {
+                Update::Reset { .. } if conn.control => {
+                    // The snapshot has no dialogs: those pending are kept
+                    // and restored with the ones the scan reports.
+                    let pending = transcript.pending_dialogs();
+                    if !pending.is_empty() {
+                        let kept = self.waiting.entry(session.clone()).or_default();
+                        for d in pending {
+                            if !kept.iter().any(|k| k.id() == d.id()) {
+                                kept.push(d);
+                            }
+                        }
+                        waiting_changed = true;
                     }
+                    u.apply_to(transcript);
                 }
+                Update::Resumed if conn.control => {
+                    // A kept transcript continues: its dialogs are in it,
+                    // and the lines since its offset follow. Those kept
+                    // apart (left before they were reported) join them.
+                    if let Some(kept) = self.waiting.remove(&*session) {
+                        transcript.add_open_dialogs(&kept);
+                        mark_answered(transcript, &kept, &self.answered);
+                        waiting_changed = true;
+                    }
+                    u.apply_to(transcript);
+                }
+                Update::Dialogs(scan) => {
+                    // The dialogs this session left pending in an earlier
+                    // visit join those found before the snapshot, unless
+                    // what was read since closes them.
+                    let mut scan = scan.clone();
+                    if conn.control {
+                        scan.restore(self.waiting.remove(&*session).unwrap_or_default());
+                        waiting_changed = true;
+                    }
+                    transcript.add_open_dialogs(&scan.open);
+                    // Those nursery answered already (e.g. before it
+                    // opened another session).
+                    mark_answered(transcript, &scan.open, &self.answered);
+                }
+                Update::State(ConnState::Exited(_)) => {
+                    // Nothing waits in an ended session.
+                    waiting_changed |= self.waiting.remove(&*session).is_some();
+                    u.apply_to(transcript);
+                }
+                Update::Line(Line::Json(r)) if matches!(r.kind, Kind::AgentSettled { .. }) => {
+                    // Before the kept dialogs are restored: a run settling
+                    // now settles theirs.
+                    if let Some(kept) = self.waiting.get_mut(&*session) {
+                        kept.retain(|d| !d.in_run);
+                        waiting_changed = true;
+                    }
+                    u.apply_to(transcript);
+                }
+                _ => u.apply_to(transcript),
             }
+        }
+        if waiting_changed {
+            self.track_waiting();
         }
         self.track_dialogs();
         let Some(OpenSession {
@@ -877,13 +930,16 @@ impl Engine {
 
     /// Answers the open session's pending dialog `request_id` (see
     /// [`super::Action::AnswerDialog`]). A dialog that is not shown, no
-    /// longer pending or of a method that does not take `answer` is refused
-    /// (a transcript notice), as any command is when the session is not
-    /// connected.
+    /// longer pending, already being answered (its answer not written yet)
+    /// or of a method that does not take `answer` is refused (a transcript
+    /// notice), as any command is when the session is not connected.
     pub(super) fn answer_dialog(&mut self, request_id: String, answer: DialogAnswer, reply: Reply) {
         let refused = match self.open.as_ref().map(|o| o.transcript.dialog(&request_id)) {
-            None => None, // `send` says why
+            None => None, // `submit` says why
             Some(None) => Some(format!("no dialog {request_id}: answer not sent")),
+            Some(Some(_)) if self.answering.contains(&request_id) => Some(format!(
+                "dialog {request_id} is being answered already: answer not sent"
+            )),
             Some(Some((_, false))) => Some(format!(
                 "dialog {request_id} no longer waits: answer not sent"
             )),
@@ -901,31 +957,59 @@ impl Engine {
             self.mark();
             return self.done(reply, Err(text));
         }
-        self.send(command::extension_ui_response(&request_id, &answer), reply)
+        let cmd = command::extension_ui_response(&request_id, &answer);
+        match self.submit(&cmd) {
+            Ok(written) => {
+                // Until it is written (or fails), another answer is
+                // refused: pi takes only the first.
+                self.answering.insert(request_id);
+                self.sending(cmd, "extension_ui_response".into(), written, reply)
+            }
+            Err(text) => self.done(reply, Err(text)),
+        }
     }
 
-    /// The open session is about to be replaced: while a dialog in it waits
-    /// for the user, its row keeps `needs_attention` (see
+    /// The open session is about to be replaced: the dialogs pending in it
+    /// (a deck session's) are kept, to show again when it is opened again,
+    /// and its row keeps `needs_attention` meanwhile (see
     /// [`Engine::waiting`](super::Engine)).
     fn leave_open_session(&mut self) {
-        let Some(session) = self.attention().cloned() else {
+        let Some(open) = self.open.as_ref().filter(|o| o.conn.control) else {
             return;
         };
-        let until = self
-            .open
-            .as_ref()
-            .and_then(|o| o.transcript.pending_dialogs_expire_at());
-        self.waiting.insert(session, until);
+        let session = open.session.clone();
+        // Kept ones not restored yet (left before the dialogs were
+        // reported) stay kept.
+        let mut pending: Vec<OpenDialog> = self
+            .waiting
+            .remove(&session)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| open.transcript.dialog(d.id()).is_none())
+            .collect();
+        pending.extend(open.transcript.pending_dialogs());
+        if pending.is_empty() {
+            self.waiting.remove(&session);
+        } else {
+            self.waiting.insert(session, pending);
+        }
         self.track_waiting();
     }
 
-    /// Drops the `waiting` sessions whose dialogs have all timed out, and
-    /// sets a timer for the next one.
+    /// Drops the kept dialogs that have timed out (and the `waiting`
+    /// sessions left without any), and sets a timer for the next one.
     pub(super) fn track_waiting(&mut self) {
         let now = now_ms();
-        self.waiting
-            .retain(|_, until| until.is_none_or(|at| at > now));
-        let next = self.waiting.values().filter_map(|u| *u).min();
+        self.waiting.retain(|_, dialogs| {
+            dialogs.retain(|d| d.expires_at.is_none_or(|at| at > now));
+            !dialogs.is_empty()
+        });
+        let next = self
+            .waiting
+            .values()
+            .flatten()
+            .filter_map(|d| d.expires_at)
+            .min();
         if self.waiting_timer.as_ref().map(|(at, _)| *at) == next {
             return;
         }
@@ -1099,6 +1183,11 @@ impl Engine {
                 .unwrap_or_else(|_| Err("not connected: not sent".into()));
             let Some(e) = weak.upgrade() else { return };
             let mut e = e.borrow_mut();
+            if ty == "extension_ui_response"
+                && let Some(id) = cmd.get("id").and_then(Value::as_str)
+            {
+                e.answering.remove(id);
+            }
             // Another session was opened meanwhile: its transcript is not
             // this one's.
             let still_open = e.current_ref() == session;
@@ -1360,4 +1449,14 @@ fn history_lines(history: &[u8]) -> impl Iterator<Item = &[u8]> {
     history
         .split_inclusive(|b| *b == b'\n')
         .map(|l| &l[..l.len() - 1])
+}
+
+/// Shows the dialogs of `dialogs` that nursery answered (`answered`, by
+/// request id) as answered.
+fn mark_answered(t: &mut Transcript, dialogs: &[OpenDialog], answered: &HashMap<String, Value>) {
+    for d in dialogs {
+        if let Some((id, response)) = answered.get_key_value(d.id()) {
+            t.extension_ui_responded(id, response);
+        }
+    }
 }

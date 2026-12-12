@@ -72,34 +72,43 @@ refused.
   outside text fields). It takes `placeholder`, `variant`, `submit`,
   `max_rows`, `grow`, `disabled` and `value`; `ui check` reports
   `autofocus`, `keys`, `change` and `shortcut` on it, and a textarea
-  inside a `for_each`.
+  inside a `for_each`. Fields are told apart by the item's `key`, so `ui
+  check` also rejects one in a template matching items without a `key`
+  (every list item in `$` has one today); the window gives such an item
+  no field. A reloaded definition's `submit` and `disabled` apply to the
+  fields there already; their text stays.
 - **Extension dialogs**: an `extension_ui` item is a dialog pi waits for
   (`select`, `confirm`, `input`, `editor`), with a flag per method
   (`is_select`, `is_confirm`, `is_input`, `is_editor`, and `is_text` for
   input or editor), `choices` (select: `{request_id, value, index}` per
   option), `pending`, and `response`: how it ended (`cancelled`,
-  `confirmed: true`, `answered: <value>`, `closed` when the run settled or
-  the session ended so pi no longer waits, or `timed out`). `answer_dialog`
+  `confirmed: true`, `answered: <value>`, `closed` when the run it was
+  asked in settled or the session ended so pi no longer waits, or `timed
+  out`; an extension command's dialog, asked outside a run, is not closed
+  by runs settling). `answer_dialog`
   answers one: `{"name": "answer_dialog", "value": "{{ item.value }}"}`
   (select, input, editor), `"confirmed": true` / `false` (confirm) or
   `"cancelled": true` (any); its `request_id` defaults to the item's
   (a dialog item or one of its `choices`). `ui check` reports an
   `answer_dialog` without exactly one answer; the engine refuses an answer
-  the method does not take, and one to a dialog that no longer waits (a
-  transcript notice). Dialogs pi asked before nursery attached are found
-  in the output before it and shown too (see
-  [architecture.md](architecture.md)). The default template shows the
+  the method does not take, one to a dialog that no longer waits, and a
+  second one while the first is being written (a transcript notice).
+  Dialogs pi asked before nursery attached are found in the output before
+  it, and those a session was left with pending are kept, and shown too
+  (see [architecture.md](architecture.md)). The default template shows the
   title and message, then, in a session nursery controls and while the
   dialog is pending, one button per option (select), a text field with
   Submit (input; editor, prefilled), Confirm and Deny (confirm) and
   Cancel, disabled while the session is not `connected`; afterwards how
-  it was answered. A read-only session shows the request (its options or
-  prefilled text) and "The session's owner answers this request."
+  it was answered. A session nursery cannot answer in (read-only, or
+  ended) shows the request (its options or prefilled text) and how it
+  ended; a read-only one adds "The session's owner answers this
+  request."
 - **Needs attention**: `$.session.needs_attention` is true while the open
   session is connected and a dialog in it is pending; a session row's
   `needs_attention` is that for the open session, and stays for a running
   session left with a dialog pending until the dialog times out or the
-  session is opened again (the session list does not say whether a
+  session, opened again, shows its dialogs (the session list does not say whether a
   session waits, so a dialog asked in a session nursery has not opened
   since does not show). The default sidebar shows an orange dot.
 - **Resizable containers**: a `row` or `column` with a fixed `width` can

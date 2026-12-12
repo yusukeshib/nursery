@@ -173,24 +173,39 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
 - **Extension dialogs** (`select`, `confirm`, `input`, `editor`): pi waits
   for an `extension_ui_response` with the request's id; `answer_dialog`
   sends the one the method takes (`value`, `confirmed` or `cancelled`)
-  and is refused for a dialog that no longer waits. The snapshot has no
-  dialogs, so while the deck driver attaches it also reads the last
-  64 KiB before O (`babysit log`, read-only); the dialogs those lines and
-  the lines dropped before the snapshot leave open follow the snapshot
-  (`Update::Dialogs`). pi says nothing when a dialog is answered or
-  resolved, so the transcript decides by rules: a dialog closes when a
-  later `agent_settled` comes (pi settles a run only once nothing of it
-  waits) or the session ends, and one with a `timeout` is `timed out` at
-  the latest that long after the first moment known to follow it (the
-  first later `message_start`'s timestamp, or when nursery saw it; a
-  timer marks it). The engine remembers the dialogs it answered, so a
-  session opened again shows them answered. A dialog outside a run that
-  another client answered shows as pending until it times out or is
-  answered here (pi ignores an answer to a dialog it no longer waits
-  for). `needs_attention` (`$.session` and the sidebar rows) marks the
-  open session while it is connected and a dialog waits, and a running
-  session left with one waiting until it times out or is opened again:
-  the session list does not say whether other sessions wait.
+  and is refused for a dialog that no longer waits, or while an answer to
+  it is being written (a double click: pi takes only the first). The
+  snapshot has no dialogs, so while the deck driver attaches it also
+  reads the output before O (`babysit log`, read-only) backwards in
+  growing chunks until it holds 128 KiB of lines other than command
+  responses (at most 16 MiB in all): every client's open adds a
+  `get_messages` response, one line holding the whole conversation
+  (megabytes), after any dialog asked before. What those lines, the lines
+  dropped before the snapshot and the lines after it until then say about
+  dialogs follows the snapshot (`Update::Dialogs`). pi says nothing when a
+  dialog is answered or resolved, so the transcript decides by rules: a
+  dialog asked inside a run (after its `agent_start`) closes when that run
+  settles (pi settles a run only once nothing of it waits); one asked
+  outside a run (an extension command's, which never settles a run) does
+  not; any closes when the session ends; one with a `timeout` is `timed
+  out` once pi's own message timestamps show that much time passing after
+  it, or that long (less what they showed) after nursery saw it, by
+  nursery's clock (a timer marks it; pi's timestamps are never compared
+  with nursery's clock, so clock skew cannot expire a dialog early). The
+  engine remembers the dialogs it answered, so a session opened again
+  shows them answered, and keeps the dialogs a session was left with
+  pending: opened again, they join the reported ones unless what was read
+  since decides them (the scan read their request, or a run settled after
+  one asked in a run), so they survive a scan that misses them; they are
+  dropped when they time out or the session ends. A fresh engine (an app
+  restart) has only the scan. A dialog outside a run that another client
+  answered shows as pending until it times out or is answered here (pi
+  ignores an answer to a dialog it no longer waits for).
+  `needs_attention` (`$.session` and the sidebar rows) marks the open
+  session while it is connected and a dialog waits, and a running session
+  left with one waiting until it times out, the session ends or, opened
+  again, its dialogs are reported: the session list does not say whether
+  other sessions wait.
 - **Switching back to a deck session**: the synced transcript of a deck
   session switched away from is kept with its offset and command ids, for
   the last 8 sessions (least recently used dropped). Reopened while its
@@ -200,7 +215,9 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   alongside checks the offset: when the output is shorter (restarted) or
   more than 8 MB longer, the driver loads a snapshot at the end instead,
   as on a first open. Its dialogs are in the kept transcript, so no
-  output before the offset is read.
+  output before the offset is read (those kept apart from it, see above,
+  join them). Whenever a snapshot replaces a transcript, its pending
+  dialogs are kept apart first and restored with the reported ones.
 - **Opening a read-only session** (`pi_rpc`, and deck sessions that no
   longer run, which are replayed the same way): `babysit log --raw` from
   the last 256 KiB (`--follow` while it runs), so even multi-megabyte

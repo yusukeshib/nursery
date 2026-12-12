@@ -306,7 +306,8 @@ pub struct SessionRow<'a> {
     /// An extension dialog in it waits for the user's answer: in the open
     /// session while it is connected (`$.session.needs_attention`), or in
     /// a running session that was left with one waiting, until it times
-    /// out or the session is opened again. The session list does not say
+    /// out or, opened again, the session shows its dialogs. The session
+    /// list does not say
     /// whether a session waits, so a dialog asked in a session nursery has
     /// not opened since, or answered by another client, does not show.
     needs_attention: bool,

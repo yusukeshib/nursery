@@ -59,7 +59,9 @@ fn textarea_state(
 impl WindowView {
     /// Keeps a text field for every textarea of the template of every list
     /// item: created (with its `value` from the item) when the item
-    /// appears, dropped when it goes.
+    /// appears, dropped when it goes; its props follow the definition (a
+    /// hot reload). Items without a key (`item_key`) have no text field:
+    /// they would share one (`ui check` rejects such textareas).
     pub(super) fn sync_item_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let definition = self.definition.clone();
         let templates = &definition.templates;
@@ -89,7 +91,8 @@ impl WindowView {
             for (list, items) in lists {
                 for item in items.iter() {
                     let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
-                    if !kinds.iter().any(|k| *k == "*" || *k == kind) {
+                    // Without a key, items would share one field.
+                    if item.get("key").is_none() || !kinds.iter().any(|k| *k == "*" || *k == kind) {
                         continue;
                     }
                     let Some(t) = select_template(templates, item, &data) else {
@@ -102,7 +105,12 @@ impl WindowView {
                     let key = item_key(item);
                     for (node, props) in &fields[index] {
                         let id = format!("{list}-{key}-{node}");
-                        if !self.item_inputs.contains_key(&id) {
+                        // A reloaded definition's `submit` and `disabled`
+                        // apply to the fields there already (their text
+                        // stays), as a layout textarea's do.
+                        if let Some(existing) = self.item_inputs.get_mut(&id) {
+                            existing.props = props.clone();
+                        } else {
                             let scope = Scope::new(&data).with_item(item);
                             let initial =
                                 props.value.as_deref().map(|v| path::interpolate(v, scope));
@@ -172,7 +180,9 @@ impl WindowView {
     /// under their node ids, over the layout's.
     pub(super) fn item_input_values(&self, mut input: Value, item: &Value, cx: &App) -> Value {
         let key = item_key(item);
-        if let Value::Object(o) = &mut input {
+        if let Value::Object(o) = &mut input
+            && item.get("key").is_some()
+        {
             for i in self.item_inputs.values().filter(|i| i.item_key == key) {
                 o.insert(i.node.clone(), json!(i.state.read(cx).value().to_string()));
             }

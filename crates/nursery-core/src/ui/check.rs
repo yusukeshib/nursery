@@ -142,6 +142,20 @@ fn item_kinds(kind: &str) -> Vec<&'static Shape> {
         .collect()
 }
 
+/// The kinds of the list item `shapes` without a `key` (whose items the
+/// window cannot tell apart: a textarea in their template would be one
+/// field for all of them).
+fn keyless_kinds<'a>(shapes: &[&'a Shape]) -> Vec<&'a str> {
+    shapes
+        .iter()
+        .filter(|s| s.at(&[Segment::Key("key".into())]).is_none())
+        .map(|s| match s {
+            Shape::Object { kind: Some(k), .. } => k.as_str(),
+            _ => "?",
+        })
+        .collect()
+}
+
 /// Every kind of list item.
 fn known_kinds() -> Vec<&'static str> {
     let mut kinds: Vec<&str> = item_kinds("*")
@@ -1027,9 +1041,26 @@ impl Checker {
                         "textarea cannot be used inside a `for_each` (one field per element)",
                         Some("a textarea in `layout` or in a template".into()),
                     );
-                } else if ctx.in_template() {
-                    // One field per list item: what acts on one field of
-                    // the window does not apply.
+                } else if let Ctx::Template(item) = ctx {
+                    // One field per list item, found by the item's `key`:
+                    // items without one would share it.
+                    let keyless = keyless_kinds(item.shapes);
+                    if !keyless.is_empty() {
+                        self.error(
+                            p,
+                            format!(
+                                "a textarea inside a template needs list items with a `key` \
+                                 (one field per item); items of kind {} have none",
+                                keyless
+                                    .iter()
+                                    .map(|k| format!("`{k}`"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            Some("a template matching keyed items only".into()),
+                        );
+                    }
+                    // What acts on one field of the window does not apply.
                     let window_only = [
                         ("autofocus", t.autofocus),
                         ("keys", !t.keys.is_empty()),
@@ -2734,5 +2765,22 @@ mod tests {
             p.contains(&(Severity::Error, "/layout/children/2/text".to_owned())),
             "{p:?}"
         );
+    }
+
+    /// A template's textarea is one field per list item, found by the
+    /// item's `key`: `ui check` rejects it for items without one. Every
+    /// list item in `$` has a key today.
+    #[test]
+    fn template_textareas_need_keyed_items() {
+        assert!(keyless_kinds(&item_kinds("*")).is_empty());
+        let keyed = Shape::Object {
+            kind: Some("a".into()),
+            fields: [("key".to_owned(), Shape::Any)].into_iter().collect(),
+        };
+        let keyless = Shape::Object {
+            kind: Some("b".into()),
+            fields: Default::default(),
+        };
+        assert_eq!(keyless_kinds(&[&keyed, &keyless]), ["b"]);
     }
 }

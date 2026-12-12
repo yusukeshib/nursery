@@ -10,6 +10,9 @@ method (select, confirm, input, editor) with ids "ask-<method>-<n>", as an
 extension would: an `extension_ui_response` for one of them gets no response
 (as with pi) but a `fake_answer` record with the response as received; once
 all are answered the run settles.
+
+The prompt "/big <n>" adds a user message of n bytes to the conversation
+without a run (so every `get_messages` response, one line, is that large).
 """
 import json
 import sys
@@ -69,6 +72,11 @@ while True:
                 streaming = False
                 out({"type": "agent_end", "messages": [], "willRetry": False})
                 out({"type": "agent_settled", "aborted": False})
+    elif t == "prompt" and cmd.get("message", "").startswith("/big "):
+        respond(cmd, {"disposition": "handled"})
+        size = int(cmd["message"].split()[1])
+        messages.append({"role": "user", "content": [{"type": "text", "text": "b" * size}],
+                         "timestamp": 0})
     elif t == "prompt" and cmd.get("message", "").startswith("/ask "):
         respond(cmd, {"disposition": "started"})
         streaming = True

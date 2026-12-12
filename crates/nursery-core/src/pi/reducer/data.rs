@@ -251,8 +251,8 @@ pub struct ExtensionUiItem<'a> {
     choices: Vec<DialogChoice<'a>>,
     /// How it ended, null while pending: how nursery answered
     /// (`cancelled`, `confirmed: true`, `answered: <value>`), `closed` (the
-    /// run settled or the session ended: pi no longer waits) or `timed
-    /// out`.
+    /// run it was asked in settled or the session ended: pi no longer
+    /// waits) or `timed out`.
     response: Option<&'a str>,
     /// pi waits for the answer. A dialog with a timeout is `timed out`
     /// once pi has resolved it on its own.

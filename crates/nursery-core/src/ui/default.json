@@ -710,11 +710,11 @@
             "id": "ext-request",
             "type": "column",
             "gap": 6,
-            "visible": "$.session.read_only",
+            "visible": "!$.session.writable",
             "children": [
               { "id": "ext-options", "type": "text", "text": "Options: {{ item.options_text }}", "style": "secondary", "visible": "item.options_text" },
               { "id": "ext-prefill", "type": "text", "text": "{{ item.prefill }}", "style": "code_secondary", "visible": "item.prefill" },
-              { "id": "ext-read-only", "type": "text", "text": "The session's owner answers this request.", "style": "tertiary" }
+              { "id": "ext-read-only", "type": "text", "text": "The session's owner answers this request.", "style": "tertiary", "visible": "$.session.read_only" }
             ]
           },
           {
@@ -805,10 +805,10 @@
                     ]
                   }
                 ]
-              },
-              { "id": "ext-response", "type": "text", "text": "{{ item.response }}", "style": "tertiary", "visible": "item.response" }
+              }
             ]
-          }
+          },
+          { "id": "ext-response", "type": "text", "text": "{{ item.response }}", "style": "tertiary", "visible": "item.response" }
         ]
       }
     },

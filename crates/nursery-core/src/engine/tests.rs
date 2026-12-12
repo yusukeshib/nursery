@@ -1,5 +1,6 @@
 //! Engine tests against a fake transport (no processes, no GPUI).
 
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,14 +10,17 @@ use std::time::{Duration, Instant};
 use std::rc::Rc;
 
 use anyhow::Result;
+use futures::channel::oneshot;
 use futures::io::{AsyncRead, AsyncWrite};
 use serde_json::{Value, json};
 
 use super::actions::PendingStop;
 use super::open::Body;
-use super::{Action, Engine, EngineHandle, Event, Method, SessionHeader, StateFile, View, patch};
-use crate::pi::reducer::{NoticeLevel, OpenDialog};
-use crate::pi::rpc::Line;
+use super::{
+    Action, Engine, EngineHandle, Event, Method, Reply, SessionHeader, StateFile, View, patch,
+};
+use crate::pi::reducer::{DialogScan, NoticeLevel, OpenDialog};
+use crate::pi::rpc::{DialogAnswer, Line};
 use crate::pi::sync::{ConnState, Update};
 use crate::screen::{Screen, parse_screenshot};
 use crate::transport::{
@@ -1019,10 +1023,11 @@ fn the_default_dialog_answers_each_method() {
     assert_eq!(dialog_item(&deck.data(), "c3")["pending"], true);
 }
 
-/// pi resolves a dialog on its own: when its run settles (pi settles a run
-/// only once nothing of it waits), when the session ends, or when its
-/// timeout passes (from when nursery saw it, or from the first message
-/// that followed it).
+/// pi resolves a dialog on its own: one asked in a run when that run
+/// settles (pi settles a run only once nothing of it waits), any when the
+/// session ends, or when its timeout passes (from when nursery saw it, or
+/// once pi's messages show that much time passing). An extension
+/// command's dialog (outside any run) outlives runs.
 #[test]
 fn dialogs_close_when_pi_no_longer_waits() {
     let fake = Fake::new();
@@ -1035,26 +1040,34 @@ fn dialogs_close_when_pi_no_longer_waits() {
         dialog_request("t1", "select", json!({"options": ["a"], "timeout": 300})),
         line(json!({"type": "agent_settled", "aborted": false})),
         dialog_request("t2", "input", json!({"timeout": 300})),
+        dialog_request("c1", "confirm", json!({})),
+        line(json!({"type": "agent_start"})),
+        line(json!({"type": "agent_settled", "aborted": false})),
     ]);
     let d = deck.data();
     assert_eq!(dialog_item(&d, "r1")["response"], "closed");
     assert_eq!(dialog_item(&d, "t1")["response"], "closed");
     let t2 = dialog_item(&d, "t2");
     assert_eq!(t2["pending"], true);
+    assert_eq!(dialog_item(&d, "c1")["pending"], true, "not the run's");
     assert_eq!(d["session"]["needs_attention"], true);
     // The engine marks it when its timeout passes, and publishes that.
     let d = deck.wait_data("the timeout", |d| {
         dialog_item(d, "t2")["response"] == "timed out"
     });
-    assert_eq!(d["session"]["needs_attention"], false);
-    // A message started long after a dialog bounds its timeout.
+    assert_eq!(d["session"]["needs_attention"], true, "c1 waits");
+    // pi's messages show the timeout passing after a dialog.
+    let message_at = |at: u64| {
+        line(json!({"type": "message_start", "message": {"role": "user",
+            "content": "x", "timestamp": at}}))
+    };
     deck.inject(vec![
         dialog_request("t3", "confirm", json!({"timeout": 60000})),
-        line(json!({"type": "message_start", "message": {"role": "user",
-            "content": "x", "timestamp": 1000}})),
+        message_at(1000),
     ]);
-    let d = deck.data();
-    assert_eq!(dialog_item(&d, "t3")["response"], "timed out");
+    assert_eq!(dialog_item(&deck.data(), "t3")["pending"], true);
+    deck.inject(vec![message_at(61_000)]);
+    assert_eq!(dialog_item(&deck.data(), "t3")["response"], "timed out");
     // The session ends: nothing waits.
     deck.inject(vec![dialog_request("r2", "editor", json!({}))]);
     assert_eq!(deck.data()["session"]["needs_attention"], true);
@@ -1065,7 +1078,32 @@ fn dialogs_close_when_pi_no_longer_waits() {
     }))]);
     let d = deck.data();
     assert_eq!(dialog_item(&d, "r2")["response"], "closed");
+    assert_eq!(dialog_item(&d, "c1")["response"], "closed");
     assert_eq!(d["session"]["needs_attention"], false);
+}
+
+/// A dialog request found before a snapshot (or kept): `in_run` says
+/// whether it was asked inside a run.
+fn earlier_dialog(id: &str, in_run: bool) -> OpenDialog {
+    OpenDialog {
+        record: json!({"type": "extension_ui_request", "id": id, "method": "confirm",
+            "title": "Go?"}),
+        in_run,
+        elapsed: 0,
+        expires_at: None,
+    }
+}
+
+/// What the scan of the output before a snapshot found: `open` dialogs,
+/// `asked` (and those open), a run `settled`.
+fn scanned(open: Vec<OpenDialog>, asked: &[&str], settled: bool) -> Update {
+    let mut all: HashSet<String> = asked.iter().map(|s| s.to_string()).collect();
+    all.extend(open.iter().map(|d| d.id().to_owned()));
+    Update::Dialogs(DialogScan {
+        open,
+        asked: all,
+        settled,
+    })
 }
 
 /// Dialogs asked before the snapshot ([`Update::Dialogs`]) show as pending
@@ -1081,15 +1119,11 @@ fn dialogs_from_before_the_snapshot_and_sessions_left_waiting() {
     let d = deck.data();
     let rows = sessions(&d);
     let (a, b) = (item_ref(&rows[0]), item_ref(&rows[1]));
-    let earlier = |id: &str| OpenDialog {
-        record: json!({"type": "extension_ui_request", "id": id, "method": "confirm",
-            "title": "Go?"}),
-        expires_at: None,
-    };
+    let earlier = |id: &str| earlier_dialog(id, true);
     deck.open(&a.host, &a.id);
     deck.inject(vec![
         Update::Reset { messages: vec![] },
-        Update::Dialogs(vec![earlier("p1"), earlier("p2")]),
+        scanned(vec![earlier("p1"), earlier("p2")], &[], false),
     ]);
     let d = deck.data();
     assert_eq!(dialog_item(&d, "p1")["pending"], true);
@@ -1106,13 +1140,15 @@ fn dialogs_from_before_the_snapshot_and_sessions_left_waiting() {
     assert_eq!(row(&d, &a.host, &a.id)["needs_attention"], true);
     assert_eq!(row(&d, &b.host, &b.id)["needs_attention"], false);
 
-    // Opened again: the scan finds both, and p1 shows as answered here.
+    // Opened again: until its dialogs are reported, the row still needs
+    // attention. The scan finds both, and p1 shows as answered here.
     deck.open(&a.host, &a.id);
+    assert_eq!(row(&deck.data(), &a.host, &a.id)["needs_attention"], true);
     deck.inject(vec![
         Update::Reset { messages: vec![] },
-        Update::Dialogs(vec![earlier("p1"), earlier("p2")]),
+        scanned(vec![earlier("p1"), earlier("p2")], &[], false),
         // A dialog shown already is not added twice.
-        Update::Dialogs(vec![earlier("p2")]),
+        scanned(vec![earlier("p2")], &[], false),
     ]);
     let d = deck.data();
     assert_eq!(dialog_item(&d, "p1")["response"], "confirmed: true");
@@ -1124,12 +1160,265 @@ fn dialogs_from_before_the_snapshot_and_sessions_left_waiting() {
         .filter(|i| i["kind"] == "extension_ui")
         .count();
     assert_eq!(dialogs, 2);
-    // Answered elsewhere (the run settled): nothing needs attention.
+    // Answered elsewhere (its run settled): nothing needs attention.
     deck.inject(vec![line(
         json!({"type": "agent_settled", "aborted": false}),
     )]);
     deck.open(&b.host, &b.id);
     assert_eq!(row(&deck.data(), &a.host, &a.id)["needs_attention"], false);
+}
+
+/// The dialogs a session left pending come back when it is opened again,
+/// also when the scan of the output before the snapshot misses them (one
+/// `get_messages` answer per open can push them out of it), unless what
+/// was read since closes them: a run settling closes those asked in a run.
+/// The row needs attention meanwhile. An ended session's are dropped.
+#[test]
+fn dialogs_left_pending_come_back() {
+    let fake = Fake::new();
+    let deck = Deck::new(&fake);
+    let kinds = |d: &Value| -> Vec<(String, Value)> {
+        d["current"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "extension_ui")
+            .map(|i| {
+                (
+                    i["request_id"].as_str().unwrap().to_owned(),
+                    i["pending"].clone(),
+                )
+            })
+            .collect()
+    };
+    deck.open("local", "s1");
+    deck.inject(vec![
+        Update::Reset { messages: vec![] },
+        scanned(vec![earlier_dialog("cmd", false)], &[], false),
+        line(json!({"type": "agent_start"})),
+        dialog_request("run", "confirm", json!({})),
+    ]);
+    assert_eq!(deck.data()["session"]["needs_attention"], true);
+    let s1 = SessionRef::new("local", "s1");
+    let uncache = |deck: &Deck| {
+        let s = s1.clone();
+        deck.h.with(move |e| {
+            e.cache.take(&s);
+        });
+    };
+
+    // Twice away and back without the kept transcript (dropped from the
+    // cache), the scans finding nothing: both come back.
+    for _ in 0..2 {
+        deck.open("local", "s2");
+        assert_eq!(row(&deck.data(), "local", "s1")["needs_attention"], true);
+        uncache(&deck);
+        deck.open("local", "s1");
+        let d = deck.data();
+        assert_eq!(d["session"]["needs_attention"], false, "not reported yet");
+        assert_eq!(row(&d, "local", "s1")["needs_attention"], true);
+        deck.inject(vec![
+            Update::Reset { messages: vec![] },
+            scanned(vec![], &[], false),
+        ]);
+        let d = deck.data();
+        assert_eq!(
+            kinds(&d),
+            [
+                ("cmd".to_owned(), json!(true)),
+                ("run".to_owned(), json!(true))
+            ]
+        );
+        assert_eq!(d["session"]["needs_attention"], true);
+    }
+
+    // With the kept transcript: shown at once, resumed.
+    deck.open("local", "s2");
+    deck.open("local", "s1");
+    let d = deck.wait_data("the resumed transcript", |d| {
+        d["session"]["needs_attention"] == true
+    });
+    assert_eq!(
+        kinds(&d),
+        [
+            ("cmd".to_owned(), json!(true)),
+            ("run".to_owned(), json!(true))
+        ]
+    );
+    assert!(
+        !deck
+            .h
+            .with(|e| e.waiting.contains_key(&SessionRef::new("local", "s1")))
+    );
+
+    // Left before its dialogs were reported: they stay kept.
+    deck.open("local", "s2");
+    uncache(&deck);
+    deck.open("local", "s1");
+    deck.open("local", "s2");
+    assert_eq!(row(&deck.data(), "local", "s1")["needs_attention"], true);
+
+    // A run settled since: the run's dialog is closed, the command's
+    // stays. Whether the settling is in the scan or arrives live before
+    // the report. (A snapshot replacing a kept transcript keeps its
+    // pending dialogs apart first, so the same holds with it.)
+    deck.open("local", "s1");
+    deck.inject(vec![
+        Update::Reset { messages: vec![] },
+        scanned(vec![], &[], true),
+    ]);
+    assert_eq!(kinds(&deck.data()), [("cmd".to_owned(), json!(true))]);
+    deck.inject(vec![
+        line(json!({"type": "agent_start"})),
+        dialog_request("run2", "confirm", json!({})),
+    ]);
+    deck.open("local", "s2");
+    deck.open("local", "s1");
+    deck.inject(vec![
+        Update::Reset { messages: vec![] },
+        line(json!({"type": "agent_settled", "aborted": false})),
+        scanned(vec![], &[], false),
+    ]);
+    assert_eq!(kinds(&deck.data()), [("cmd".to_owned(), json!(true))]);
+
+    // The scan decides a dialog it read: answered meanwhile (its run
+    // settled), it does not come back.
+    deck.open("local", "s2");
+    deck.open("local", "s1");
+    deck.inject(vec![
+        Update::Reset { messages: vec![] },
+        scanned(vec![], &["cmd"], false),
+    ]);
+    assert!(kinds(&deck.data()).is_empty());
+    assert_eq!(deck.data()["session"]["needs_attention"], false);
+
+    // The session ended while away: its kept dialogs are dropped.
+    deck.inject(vec![dialog_request("late", "confirm", json!({}))]);
+    deck.open("local", "s2");
+    assert_eq!(row(&deck.data(), "local", "s1")["needs_attention"], true);
+    fake.put_row(row_json("s1", "pi-rpc", PI, "exited", "exited"));
+    let s1 = SessionRef::new("local", "s1");
+    let ended = s1.clone();
+    wait_for("the ended row", || {
+        let s = ended.clone();
+        deck.h
+            .with(move |e| e.list.row(&s).and_then(SessionInfo::ended_status).is_some())
+    });
+    deck.act(json!({"name": "open_session", "host": "local", "id": "s1"}))
+        .unwrap();
+    assert!(!deck.h.with(move |e| e.waiting.contains_key(&s1)));
+
+    // A fresh engine (the app restarted) has nothing kept: it shows what
+    // the scan finds.
+    let deck = Deck::new(&fake);
+    deck.open("local", "s2");
+    deck.inject(vec![
+        Update::Reset { messages: vec![] },
+        scanned(vec![earlier_dialog("found", false)], &[], false),
+    ]);
+    assert_eq!(kinds(&deck.data()), [("found".to_owned(), json!(true))]);
+}
+
+/// Two answers to one dialog before the first is written (a double click
+/// on two options): only the first is sent; pi takes only the first, and
+/// nursery shows that one.
+#[test]
+fn a_dialog_takes_one_answer_at_a_time() {
+    let fake = Fake::new();
+    let deck = Deck::new(&fake);
+    deck.open("local", "s1");
+    deck.inject(vec![
+        Update::Reset { messages: vec![] },
+        dialog_request("q", "select", json!({"options": ["a", "b"]})),
+    ]);
+    let (first, second) = deck.h.with(|e| {
+        let mut replies = Vec::new();
+        for value in ["a", "b"] {
+            let (tx, rx) = oneshot::channel();
+            e.answer_dialog(
+                "q".into(),
+                DialogAnswer::Value(value.into()),
+                Reply { id: 0, tx },
+            );
+            replies.push(rx);
+        }
+        let second = replies.pop().unwrap();
+        (replies.pop().unwrap(), second)
+    });
+    let first = futures::executor::block_on(first).unwrap().result;
+    let second = futures::executor::block_on(second).unwrap().result;
+    assert!(first.is_ok(), "{first:?}");
+    let e = second.unwrap_err();
+    assert!(e.contains("is being answered already"), "{e}");
+    let writes = writes_of(&fake, "extension_ui_response");
+    assert_eq!(
+        writes,
+        [json!({"type": "extension_ui_response", "id": "q", "value": "a"})]
+    );
+    assert_eq!(dialog_item(&deck.data(), "q")["response"], "answered: a");
+    assert!(deck.h.with(|e| e.answering.is_empty()));
+
+    // A failed write clears the mark too.
+    deck.inject(vec![dialog_request("r", "confirm", json!({}))]);
+    fake.fail_writes.store(true, Ordering::SeqCst);
+    let e = deck
+        .act(json!({"name": "answer_dialog", "host": "local", "id": "s1",
+            "request_id": "r", "answer": {"confirmed": true}}))
+        .unwrap_err();
+    assert!(e.contains("not sent"), "{e}");
+    assert!(deck.h.with(|e| e.answering.is_empty()));
+    assert_eq!(dialog_item(&deck.data(), "r")["pending"], true);
+}
+
+/// The output before a session's offset is read backwards for dialogs:
+/// `get_messages` answers (one per open, holding the whole conversation)
+/// do not count towards how much is read, so a dialog before several large
+/// ones is found; other output does, so reading is bounded.
+#[test]
+fn the_scan_before_the_offset_reads_past_large_responses() {
+    use crate::pi::sync::{DIALOG_SCAN_BYTES, scan_before};
+    let fake = Fake::new();
+    let s = SessionRef::new("local", "s1");
+    let record = |v: Value| {
+        let mut b = v.to_string().into_bytes();
+        b.push(b'\n');
+        b
+    };
+    let big = "x".repeat(900 * 1024);
+    let mut out = Vec::new();
+    out.extend(record(json!({"type": "agent_start"})));
+    out.extend(record(json!({"type": "extension_ui_request", "id": "q",
+        "method": "confirm", "title": "?"})));
+    for i in 0..3 {
+        out.extend(record(json!({"type": "response", "id": format!("c-{i}"),
+            "command": "get_messages", "success": true,
+            "data": {"messages": [{"role": "user", "content": big}]}})));
+        out.extend(record(json!({"type": "response", "id": format!("d-{i}"),
+            "command": "get_session_stats", "success": true, "data": {}})));
+    }
+    fake.set_output(&s, out.clone());
+    let marks = futures::executor::block_on(scan_before(&fake, &s, out.len() as u64)).unwrap();
+    let kinds: Vec<String> = marks
+        .iter()
+        .map(|m| match m {
+            Line::Json(r) => r.raw["type"].as_str().unwrap().to_owned(),
+            Line::Text(t) => t.clone(),
+        })
+        .collect();
+    assert_eq!(kinds, ["agent_start", "extension_ui_request"]);
+    // Read from the start of the line at the offset, one chunk at a time.
+    let reads = fake.log(|l| l.logs.len());
+    assert!(reads > 2, "{reads}");
+
+    // Other output counts: past enough of it, reading stops.
+    let mut more = out.clone();
+    let filler = record(json!({"type": "message_update", "text": "y".repeat(1000)}));
+    while (more.len() - out.len()) as u64 <= DIALOG_SCAN_BYTES + 64 * 1024 {
+        more.extend(&filler);
+    }
+    fake.set_output(&s, more.clone());
+    let marks = futures::executor::block_on(scan_before(&fake, &s, more.len() as u64)).unwrap();
+    assert!(marks.is_empty(), "{marks:?}");
 }
 
 impl Deck {

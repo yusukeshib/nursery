@@ -141,8 +141,9 @@ Decide details from these.
   text; Return submits, ⇧Return breaks the line), a default Confirm and
   a Deny button (confirm), and a borderless Cancel. Once answered (or
   closed, or timed out) the controls go and a quiet line says how it
-  ended. A read-only session shows the options or prefilled text and
-  "The session's owner answers this request." instead. A session row
+  ended. A session that cannot be answered here (read-only, or ended)
+  shows the options or prefilled text instead, and how it ended; a
+  read-only one adds "The session's owner answers this request." A session row
   whose session waits on a dialog has an orange dot at its end.
 - **Composer**: a text field that grows with its text up to 8 lines, then
   scrolls. During a run, messages sent steer it; pi queues them, and the

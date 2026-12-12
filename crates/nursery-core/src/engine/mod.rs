@@ -70,7 +70,7 @@ use futures::channel::oneshot;
 use serde_json::{Value, json};
 
 use crate::filter::Filter;
-use crate::pi::reducer::NoticeLevel;
+use crate::pi::reducer::{NoticeLevel, OpenDialog};
 use crate::transport::{SessionRef, SharedTransport};
 use crate::ui::DataUses;
 use actions::{Notice, PendingStop};
@@ -174,11 +174,17 @@ pub struct Engine {
     /// the response. A session opened again shows them answered, although
     /// its output does not say so.
     answered: HashMap<String, Value>,
-    /// Sessions left (another one was opened) while a dialog in them
-    /// waited for the user, with when all those dialogs time out at the
-    /// latest (`None`: never). Their rows `needs_attention` until then,
-    /// until they end, or until they are opened again.
-    waiting: HashMap<SessionRef, Option<u64>>,
+    /// The dialogs whose answer is being written, by request id: another
+    /// answer to one is refused (pi takes only the first).
+    answering: HashSet<String>,
+    /// Deck sessions left (another one was opened) while dialogs in them
+    /// waited for the user: those dialogs. Opened again, the session shows
+    /// them once its driver reports the dialogs that wait (unless what it
+    /// read since closes them, see
+    /// [`DialogScan::restore`](crate::pi::reducer::DialogScan::restore)).
+    /// Their rows `needs_attention` until then, until each times out, or
+    /// until the session ends.
+    waiting: HashMap<SessionRef, Vec<OpenDialog>>,
     /// The timer that drops the next `waiting` entry when it times out.
     waiting_timer: Option<(u64, Task<()>)>,
     /// What was published, and to whom.
@@ -211,6 +217,7 @@ impl Engine {
                 pending_stop: None,
                 titled: HashSet::new(),
                 answered: HashMap::new(),
+                answering: HashSet::new(),
                 waiting: HashMap::new(),
                 waiting_timer: None,
                 publishing: Publishing::new(),

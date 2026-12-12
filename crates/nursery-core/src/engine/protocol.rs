@@ -148,8 +148,9 @@ pub enum Action {
     /// Answer the open (deck) session's pending extension dialog
     /// `request_id` with an `extension_ui_response`: `{"value": text}`
     /// (select, input, editor), `{"confirmed": bool}` (confirm) or
-    /// `"cancelled"` (any). Refused for a dialog that is not pending or
-    /// does not take the answer. The reply comes once it is written; the
+    /// `"cancelled"` (any). Refused for a dialog that is not pending, that
+    /// an answer is being written to already, or that does not take the
+    /// answer. The reply comes once it is written; the
     /// dialog then shows how it was answered.
     AnswerDialog {
         host: String,
