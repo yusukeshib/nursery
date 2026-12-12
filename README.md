@@ -69,7 +69,11 @@ check.
   `4TZUUASNPN` and identifier `com.yusukeshib.nursery` (`codesign -dv`),
   Gatekeeper accepts it as notarized (`spctl -a -t exec`), and its
   `CFBundleVersion` is N. A build that fails any check is deleted and never
-  offered.
+  offered (Check for Updates… then says why). A download that fails or is
+  cut short, or a copy that fails, is retried at the next check. Several
+  nursery processes (the app, `nursery update`) share the directory: each
+  downloads into a file of its own, and staging, removing other versions
+  and installing take turns under a lock on its `.lock` file.
 - **Check now**: nursery > Check for Updates… checks at once instead of
   waiting for the next check. A newer release is downloaded, verified and
   offered as below; otherwise a toast says "nursery 0.1.N is up to date",
@@ -85,13 +89,17 @@ check.
   again, while the menu item stays. While it installs the toast says so
   and the menu item reads Installing Update…, disabled; a failed install
   shows its error in the toast (shown again if it was closed), and the
-  toast's button or the menu item retries. nursery never restarts on its
-  own. The click copies the update next to
-  the running bundle, checks its signature again, moves the old bundle
-  aside, moves the new one into place and removes the old one (the old
-  bundle is put back when a step fails, and the notice says why), then
-  opens it with `open -n` (passing
-  on `HOME` and `NURSERY_BABYSIT`) and quits.
+  toast's button or the menu item retries. A newer version that became
+  ready during the install is offered instead of the error. When the
+  staged update is gone (the cache was cleared, or another nursery
+  replaced it), nursery stages it again and offers it anew. nursery never
+  restarts on its own. The click copies the update next to the running
+  bundle, checks its signature again and swaps the two bundles in one
+  step (on APFS; elsewhere it moves the old bundle aside, moves the new
+  one into place and puts the old one back when that fails) and removes
+  the old one; the notice says why a step failed. Then it opens the new
+  bundle with `open -n` (passing on `HOME`, `NURSERY_BABYSIT` and the
+  `--ui` it was started with) and quits.
 
 The same updater runs from the command line:
 
@@ -107,9 +115,11 @@ download, checks and swap are the app's. The bundle's directory must be
 writable by the user running it (no password prompt); otherwise it says so
 and changes nothing. When that bundle is running
 (a process whose executable is exactly its `Contents/MacOS/nursery`),
-`nursery update` sends it SIGTERM, waits up to 5 s and reopens it with
-`open`; `--no-restart` leaves it running (it uses the update from its next
-start). `--json` prints one JSON object. Errors exit with 2.
+`nursery update` sends it SIGTERM, which the app takes as Quit (it stops
+its attach processes), waits up to 5 s and reopens it with `open`
+(without the arguments it was started with); `--no-restart` leaves it
+running (it uses the update from its next start). `--json` prints one
+JSON object. Errors exit with 2.
 
 ## Build and run
 
