@@ -186,6 +186,7 @@ pub struct ToolItemData<'a> {
     duration: Option<String>,
     /// shell (pi's `bash`), file (pi's `read`, `edit`, `write`, `grep`,
     /// `find`, `ls`) or other (any other tool), with one flag per kind.
+    /// The default definition shows every tool name alike.
     tool_kind: &'static str,
     kind_shell: bool,
     kind_file: bool,

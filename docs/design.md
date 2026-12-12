@@ -226,8 +226,7 @@ Decide details from these.
 | Selection, running, links, the user's messages | Accent |
 | Error, failed tool, session that ended with an error, context over 90 % | Red |
 | Needs attention (pending dialog), warning, interrupted, context over 70 % | Orange |
-| pi's tool that runs commands (bash) | Green |
-| pi's tools that read or change files (read, edit, write, grep, find, ls) | Blue |
+| Tool names | Blue |
 | A session's color tag (the user's choice) | That system color (red, orange, yellow, green, blue, purple, gray) |
 | Edit diff | Removed lines red, added lines green |
 | Everything else | Label colors (primary, secondary, tertiary) |
