@@ -724,27 +724,34 @@
               {
                 "id": "ext-pending",
                 "type": "column",
-                "gap": 8,
+                "gap": 14,
                 "visible": "item.pending",
                 "children": [
                   {
-                    "id": "ext-choices",
-                    "type": "column",
-                    "gap": 6,
+                    "id": "ext-choices-row",
+                    "type": "row",
                     "align": "start",
                     "visible": "item.is_select",
                     "children": [
                       {
-                        "id": "ext-choice",
-                        "type": "for_each",
-                        "items": "item.choices",
+                        "id": "ext-choices",
+                        "type": "column",
+                        "gap": 6,
+                        "align": "stretch",
                         "children": [
                           {
-                            "id": "ext-choice-button",
-                            "type": "button",
-                            "label": "{{ item.value }}",
-                            "action": { "name": "answer_dialog", "value": "{{ item.value }}" },
-                            "disabled": "!$.session.connected"
+                            "id": "ext-choice",
+                            "type": "for_each",
+                            "items": "item.choices",
+                            "children": [
+                              {
+                                "id": "ext-choice-button",
+                                "type": "button",
+                                "label": "{{ item.value }}",
+                                "action": { "name": "answer_dialog", "value": "{{ item.value }}" },
+                                "disabled": "!$.session.connected"
+                              }
+                            ]
                           }
                         ]
                       }
