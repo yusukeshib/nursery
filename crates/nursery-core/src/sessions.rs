@@ -60,7 +60,7 @@ impl SessionKind {
 ///   such as `sh -c '…exec "$0" "$@"' pi --mode rpc …`), or
 /// - a shell's `-c` script (the shell itself possibly started through
 ///   `env`, `nohup`, `timeout`, `nice` or `exec`) with a simple command
-///   that runs `pi` with `--mode rpc` (see [`program_index`] for what may
+///   that runs `pi` with `--mode rpc` (see `program_index` for what may
 ///   come before it, e.g. `sh -c 'cd x && exec pi --mode rpc'` or `if …;
 ///   then pi --mode rpc; fi`).
 ///

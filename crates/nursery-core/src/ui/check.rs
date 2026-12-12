@@ -90,9 +90,10 @@ struct Checker {
     /// The keys bound so far (canonical form, pointer), to find a key
     /// bound twice.
     shortcuts: Vec<(String, String)>,
-    /// Every valid action checked since the last [`Checker::take_actions`],
-    /// with its pointer: their `input` and `$.input.<id>` references are
-    /// checked once the inputs of the layout (and template) are known.
+    /// Every valid action checked in the layout or template being
+    /// checked, with its pointer ([`check()`] takes them after each): their
+    /// `input` and `$.input.<id>` references are checked once the inputs
+    /// of the layout (and template) are known.
     /// Every action prop passes through [`Checker::action`], so none is
     /// missed, wherever it sits (a menu entry, a shortcut, a node).
     actions: Vec<(String, ActionSpec)>,
