@@ -690,9 +690,7 @@
       "layout": {
         "id": "ext",
         "type": "column",
-        "surface": "card",
         "gap": 6,
-        "padding": 12,
         "children": [
           {
             "id": "ext-head",
@@ -701,7 +699,7 @@
             "align": "center",
             "children": [
               { "id": "ext-attention", "type": "icon", "symbol": "warning", "tint": "orange", "visible": "item.pending" },
-              { "id": "ext-title", "type": "text", "text": "{{ item.title }}", "style": "title" }
+              { "id": "ext-title", "type": "text", "text": "{{ item.title }}", "style": "title", "grow": true }
             ]
           },
           { "id": "ext-message", "type": "text", "text": "{{ item.message }}", "style": "body", "visible": "item.message" },
@@ -798,7 +796,6 @@
                         "id": "ext-cancel",
                         "type": "button",
                         "label": "Cancel",
-                        "variant": "borderless",
                         "action": { "name": "answer_dialog", "cancelled": true },
                         "disabled": "!$.session.connected"
                       }
@@ -847,7 +844,7 @@
         "children": [
           { "id": "notice-error", "type": "text", "text": "{{ item.text }}", "style": "code_error", "visible": "item.is_error" },
           { "id": "notice-warning", "type": "text", "text": "{{ item.text }}", "style": "code", "tint": "orange", "visible": "item.is_warning" },
-          { "id": "notice-info", "type": "text", "text": "{{ item.text }}", "style": "code_tertiary", "truncate": true, "grow": true, "visible": "item.is_info" }
+          { "id": "notice-info", "type": "text", "text": "{{ item.text }}", "style": "code_tertiary", "visible": "item.is_info" }
         ]
       }
     },

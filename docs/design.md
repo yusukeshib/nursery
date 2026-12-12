@@ -136,12 +136,18 @@ Decide details from these.
   the view shows `loading history… N%` instead of a transcript scrolling
   by; a dialog's answer controls write, so a read-only session shows what
   the dialog offers and who answers instead (below).
-- **Extension dialogs** are cards in the transcript: an orange warning
-  symbol while pi waits, the title and message, then the answer controls
-  of pi's dialog: one push button per option (select), a text field with
-  a default Submit button (input; editor, prefilled with the extension's
-  text; Return submits, ⇧Return breaks the line), a default Confirm and
-  a Deny button (confirm), and a borderless Cancel. Once answered (or
+- **Extension dialogs** sit in the transcript as pi's terminal interface
+  shows them, without a card: an orange warning symbol while pi waits,
+  the title and message, then the answer controls of pi's dialog: one
+  push button per option (select), a text field with a default Submit
+  button (input; editor, prefilled with the extension's text; Return
+  submits, ⇧Return breaks the line), a default Confirm and a Deny button
+  (confirm), and a Cancel push button.
+- **Extension notifications**: warnings (orange) and errors (red) are
+  transcript lines; an info notification is a quiet line there that the
+  next info notification replaces while nothing came after it, as pi's
+  terminal interface shows its status messages (e.g. `/mcp`'s server
+  list, or the sign-in URL of `/mcp login`). Once answered (or
   closed, or timed out) the controls go and a quiet line says how it
   ended. A session that cannot be answered here (read-only, or ended)
   shows the options or prefilled text instead, and how it ended; a

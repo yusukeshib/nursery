@@ -326,8 +326,6 @@ pub struct ExtensionData<'a> {
     widgets_below_text: String,
     /// Last setTitle.
     title: Option<&'a str>,
-    /// Last info notify (pi shows it as a transient toast).
-    toast: Option<&'a str>,
     /// There is a status or an above-editor widget to show.
     visible: bool,
 }
@@ -476,7 +474,6 @@ impl Transcript {
             widgets_above_text: above,
             widgets_below_text: below,
             title: ext.title.as_deref(),
-            toast: ext.toast.as_deref(),
         }
     }
 
@@ -722,7 +719,7 @@ impl Item {
                 kind: TextKind,
                 text,
             }),
-            ItemBody::Notice { level, text } => ItemData::Notice(NoticeItem {
+            ItemBody::Notice { level, text, .. } => ItemData::Notice(NoticeItem {
                 key,
                 kind: NoticeKind,
                 level: *level,
