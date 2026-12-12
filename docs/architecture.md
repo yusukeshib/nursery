@@ -375,3 +375,28 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   from the view, so the window holds only view state.
 - `babysit events` instead of polling: polling all hosts moved about 5 MB
   every 5 s.
+
+## babysit:// links
+
+The bundle registers the app as the handler of the `babysit` URL scheme.
+`babysit://open?host=<host>&session=<id>` (both values percent-encoded; `host`
+is `local`, an SSH destination or `ts://<name>` and defaults to `local`) opens
+that session in the window, as a click on its row does, and brings the app to
+the front. It works whether the app is running or the link starts it. The
+babysit pi extension's widget rows link to these URLs, so clicking a running
+session in pi opens it in the app. Such a link clicked inside the app (in the
+status line or a tool block's header) opens its session in that window
+directly.
+
+`local` names the machine that made the link. A link clicked in the view of
+a session on another host (a pi session on `ts://yusuke-t4` names the
+sessions it starts there `local`) opens the session on that host; a link
+from outside the app keeps `local` as this Mac. A link naming this Mac's own
+tailnet host (`ts://<name>`, as `babysit tailnet status --json` reports its
+node `babysit-<name>`) opens the local session. A link opens its session
+whether or not the filter or a closed host section hides its row; when the
+host lists no such session, a notice says it was not found.
+
+Links with another action or without a
+`session` are ignored with a warning on stderr. Try one with
+`open 'babysit://open?host=local&session=<id>'`.

@@ -26,7 +26,7 @@ libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 # GPUI Kit on official gpui =0.3.0, upstream main pinned by rev. Its macros
-# crate is replaced via [patch] in the workspace Cargo.toml (see README). `test-support` provides the headless renderer
+# crate is replaced via [patch] in the workspace Cargo.toml (see docs/development.md). `test-support` provides the headless renderer
 # used by `babysit-app ui render`.
 gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "38686fcff7d9c1224bfe327c2cf4c4c9d9bd337f", default-features = false, features = ["gpui-pre", "component", "assets", "x11", "test-support"] }
 
