@@ -1,0 +1,859 @@
+//! The window: a client of the engine. It holds view state only (the
+//! definition, input and select states, list states, expanded blocks,
+//! resized containers, focus, the new-session and rename sheets, the
+//! appearance, the history of sessions shown), keeps a local copy of the engine's data model `$` and its
+//! [`SessionHeader`] from its events, and sends it resolved actions.
+//!
+//! The boundary: the window writes only `$.view` (and `$.input`, which is
+//! never stored in `$`), keys the engine never builds; it reads the engine
+//! only through the definition's bindings and the typed header, never by
+//! fixed paths into `$`.
+//!
+//! [`WindowView`] is defined here with what ties it together: following
+//! the engine's events, composing `$.view`, the window's geometry (resized
+//! containers, hover, text size) and rendering. By concern:
+//!
+//! - [`lists`]: virtual list states kept in line with `$` (snapshots and
+//!   patch splices, earlier output prepended), collapsibles and
+//!   `on_reach_start`;
+//! - [`widgets`]: textarea and select states for the definition's nodes,
+//!   their values (`$.input`) and their `submit` / `change` actions;
+//! - [`actions`]: running the definition's actions (resolving them, sending
+//!   engine actions, carrying out window-only ones) and handling the
+//!   answers;
+//! - [`overlays`]: the new-session and rename sheets, the image preview and
+//!   the context menu;
+//! - [`keys`]: the app's key bindings and menus, and the keys a definition
+//!   binds;
+//! - [`focus`]: keeping keyboard focus on the composer;
+//! - [`editing`]: readline keys and dropped files in text fields;
+//! - [`update_offer`]: the app update offered in `$.view.update`;
+//! - [`history`]: the sessions shown, for Back and Forward
+//!   (`$.view.history`);
+//! - [`layout`]: queries over the definition's layout (its widgets, what is
+//!   shown, sheets).
+
+mod actions;
+mod editing;
+mod focus;
+mod history;
+mod keys;
+mod layout;
+mod lists;
+mod overlays;
+mod update_offer;
+mod widgets;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use babysit_app_core::engine::{EngineHandle, Event, Op, SessionHeader, patch};
+use babysit_app_core::transport::SessionRef;
+use babysit_app_core::ui::data::{
+    HistoryData, NewSessionData, RenameData, UiData, UpdateCheckData, UpdateCheckStage, UpdateData,
+    UpdateStage, ViewData, ViewNotice,
+};
+use babysit_app_core::ui::{ActionProp, ActionSpec, Definition, Issue, Resizable};
+use futures::StreamExt as _;
+use gpui_kit::component::input::{Enter, TextareaState};
+use gpui_kit::*;
+use serde_json::{Value, json};
+
+use crate::interpret::{Env, render_node};
+use crate::menu::{self, ContextMenuState};
+use crate::style::{self, Accent, Palette, TextSize, UI_FONT};
+use crate::{update, window_state};
+
+use gpui_kit::prelude::FluentBuilder as _;
+use history::{History, Step};
+use keys::{MenuConfirm, MenuDown, MenuUp, NewSessionSheet, RestartToUpdate, bind_definition_keys};
+use lists::ListEntry;
+use overlays::Preview;
+use update_offer::{UpdateCheck, UpdateOffer, UpdateState};
+
+pub use keys::{CheckForUpdates, Quit, bind_keys, set_menus};
+use widgets::ItemInput;
+pub use widgets::OptionSelect;
+
+/// The view that fills the window: renders the definition against `$`.
+pub struct WindowView {
+    definition: Rc<Definition>,
+    ui_errors: Vec<Issue>,
+    /// `None` in `ui render`: data is set directly.
+    engine: Option<EngineHandle>,
+    window_handle: AnyWindowHandle,
+    /// The engine's data model plus the window's `$.view` (which the
+    /// engine never builds).
+    data: Rc<Value>,
+    /// The engine's header of the revision `data` shows.
+    header: SessionHeader,
+    /// The engine revision `data` shows.
+    rev: u64,
+    /// Reapply widget values once this revision is shown.
+    reapply_at: Option<u64>,
+    /// An action the view could not resolve: shown as `$.view.notice` until
+    /// the next action or engine notice.
+    local_notice: Option<String>,
+    /// The engine's event stream ended: shown as the notice from then on.
+    engine_stopped: bool,
+    /// Counts subscriptions to the engine's events (see `follow_events`).
+    events_generation: u64,
+    inputs: Rc<HashMap<String, Entity<TextareaState>>>,
+    /// The text fields of textareas inside templates, one per list item,
+    /// by element id.
+    item_inputs: HashMap<String, ItemInput>,
+    selects: Rc<HashMap<String, Entity<OptionSelect>>>,
+    select_options: HashMap<String, Vec<String>>,
+    /// The subscriptions to the events of `inputs` and `selects`, by node
+    /// id: dropped with their state.
+    widget_subscriptions: HashMap<String, Subscription>,
+    lists: HashMap<String, ListEntry>,
+    /// Collapsibles the user toggled (element id → open), for the open
+    /// session.
+    expanded: Rc<HashMap<SharedString, bool>>,
+    focus_pending: bool,
+    title: String,
+    /// The host the new-session sheet starts a session on, while it is open.
+    new_session_host: Option<String>,
+    /// The session the rename sheet renames, and its title, while it is
+    /// open.
+    rename_target: Option<(SessionRef, Option<String>)>,
+    /// On a touch screen (the iOS app): `$.view.touch`.
+    touch: bool,
+    /// Touch and narrower than [`COMPACT_WIDTH`]: one page at a time
+    /// (`$.view.compact`), measured at each frame.
+    compact: bool,
+    /// In a compact window, the session list is shown instead of the
+    /// session (`show_list`; opening a session shows it again).
+    list_page: bool,
+    /// The Hosts sheet is open.
+    hosts_sheet: bool,
+    /// The sheets shown at the last check (see `focus_shown_sheets`).
+    shown_sheets: Vec<String>,
+    /// A verified update of the app bundle, offered in `$.view.update`.
+    update: Option<UpdateOffer>,
+    /// A check the user asked for (Check for Updates…) and its result,
+    /// in `$.view.update_check` until its toast is closed.
+    update_check: Option<UpdateCheck>,
+    /// Told when the window becomes active, to check for updates after a
+    /// long gap (release app bundles only).
+    update_checker: Option<update::Checker>,
+    /// The pressable under the pointer.
+    hovered: Option<SharedString>,
+    /// Widths the user gave `resizable` containers, by node id (clamped to
+    /// each node's limits when rendered).
+    widths: Rc<HashMap<String, f32>>,
+    /// The edge drag in progress.
+    resizing: Option<Resize>,
+    /// The image shown in the preview sheet, while it is open.
+    preview: Option<Preview>,
+    /// A row's context menu, while it is open.
+    context_menu: Option<ContextMenuState>,
+    /// The text ⌃K, ⌃U and ⌃W cut last, for ⌃Y.
+    kill_buffer: String,
+    /// Textareas whose prompt (`send_prompt`) the engine has not answered
+    /// yet: they send nothing more until it has.
+    prompts_in_flight: HashSet<String>,
+    /// The sessions shown, for `go_back` and `go_forward`
+    /// (`$.view.history`).
+    history: History,
+    /// `window.json`, where the bounds and `widths` are saved (`None` in
+    /// `ui render` and tests).
+    window_state: Option<PathBuf>,
+    /// Bounds a move or resize gave that are not saved yet, and the timer
+    /// that saves them (see [`Self::window_bounds_changed`]).
+    unsaved_bounds: Option<WindowBounds>,
+    bounds_save: Option<Task<()>>,
+    accent: Accent,
+    /// Reads the system's accent color ([`Accent::from_system`]; tests
+    /// give their own).
+    read_accent: fn() -> Accent,
+    /// The accent color being read again, while it is.
+    accent_read: Option<Task<()>>,
+    focus_handle: FocusHandle,
+    _events: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// A touch window narrower than this shows the list and the session one
+/// at a time (an iPhone, an iPad in a narrow split view).
+const COMPACT_WIDTH: f32 = 700.;
+
+/// How long the window's bounds stay unchanged before they are saved.
+const SAVE_BOUNDS_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A drag on the right edge of a `resizable` container.
+struct Resize {
+    /// Its node id.
+    id: String,
+    /// Where the pointer went down, in window coordinates.
+    down_x: Pixels,
+    /// Its width then.
+    start: f32,
+    /// The width changed: save it when the drag ends.
+    changed: bool,
+}
+
+impl WindowView {
+    /// A window on `engine`.
+    pub fn new(
+        definition: Definition,
+        engine: Option<EngineHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Read here, once, so the first frame has the right accent; later
+        // reads are off the UI thread (see `refresh_accent`).
+        let accent = Accent::from_system();
+        style::load_fonts(cx);
+        style::apply_appearance(accent, window, cx);
+        let appearance = cx.observe_window_appearance(window, |v: &mut Self, window, cx| {
+            style::apply_appearance(v.accent, window, cx);
+            v.refresh_accent(window, cx);
+            cx.notify();
+        });
+        let activation = cx.observe_window_activation(window, |v: &mut Self, window, cx| {
+            if window.is_window_active() {
+                if let Some(checker) = &v.update_checker {
+                    checker.activated();
+                }
+                v.refresh_accent(window, cx);
+            }
+            cx.notify();
+        });
+        let mut view = Self {
+            definition: Rc::new(definition),
+            ui_errors: Vec::new(),
+            engine: engine.clone(),
+            window_handle: window.window_handle(),
+            data: Rc::new(json!({})),
+            header: SessionHeader::default(),
+            rev: 0,
+            reapply_at: None,
+            local_notice: None,
+            engine_stopped: false,
+            events_generation: 0,
+            inputs: Rc::new(HashMap::new()),
+            item_inputs: HashMap::new(),
+            selects: Rc::new(HashMap::new()),
+            select_options: HashMap::new(),
+            widget_subscriptions: HashMap::new(),
+            lists: HashMap::new(),
+            expanded: Rc::new(HashMap::new()),
+            focus_pending: true,
+            title: String::new(),
+            new_session_host: None,
+            rename_target: None,
+            touch: cfg!(target_os = "ios"),
+            compact: false,
+            list_page: false,
+            hosts_sheet: false,
+            shown_sheets: Vec::new(),
+            update: None,
+            update_check: None,
+            update_checker: None,
+            hovered: None,
+            widths: Rc::new(HashMap::new()),
+            resizing: None,
+            preview: None,
+            context_menu: None,
+            kill_buffer: String::new(),
+            prompts_in_flight: HashSet::new(),
+            history: History::default(),
+            window_state: None,
+            unsaved_bounds: None,
+            bounds_save: None,
+            accent,
+            read_accent: Accent::from_system,
+            accent_read: None,
+            focus_handle: cx.focus_handle(),
+            _events: None,
+            _subscriptions: vec![appearance, activation],
+        };
+        // Bounds a move left unsaved are written when the app quits or the
+        // window closes (which drops the view).
+        cx.on_app_quit(|v: &mut Self, cx| {
+            v.flush_window_state(cx);
+            async {}
+        })
+        .detach();
+        cx.on_release(|v: &mut Self, cx| v.flush_window_state(cx))
+            .detach();
+        bind_definition_keys(&view.definition, cx);
+        if let Some(engine) = engine {
+            // Before subscribing: the snapshot has only the fields in use.
+            engine.set_uses(view.definition.uses);
+            let mut rx = engine.subscribe();
+            // The snapshot comes at once. Data first: textareas take their
+            // initial `value` from it.
+            match futures::executor::block_on(rx.next()) {
+                Some(Event::Snapshot { rev, data, header }) => {
+                    view.set_engine_data(rev, data, header)
+                }
+                _ => view.engine_stopped = true,
+            }
+            view.follow_events(rx, window, cx);
+        }
+        view.compose();
+        view.sync_widgets(window, cx);
+        view.sync_all_lists();
+        view.sync_item_inputs(window, cx);
+        view
+    }
+
+    #[cfg(test)]
+    pub fn data(&self) -> &Value {
+        &self.data
+    }
+
+    #[cfg(test)]
+    pub fn list_item_count(&self, id: &str) -> usize {
+        self.lists[id].state.item_count()
+    }
+
+    /// Applies the events of `rx` as they come. When the stream ends (the
+    /// engine stopped), says so.
+    fn follow_events(
+        &mut self,
+        mut rx: futures::channel::mpsc::UnboundedReceiver<Event>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A later subscription replaces this one: its task stops applying
+        // events even before it is dropped.
+        self.events_generation += 1;
+        let generation = self.events_generation;
+        self._events = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Some(e) = rx.next().await {
+                // Apply everything available as one batch.
+                let mut batch = vec![e];
+                while let Ok(e) = rx.try_recv() {
+                    batch.push(e);
+                }
+                let current = this.update_in(cx, |v, window, cx| {
+                    let current = v.events_generation == generation;
+                    if current {
+                        v.apply_events(batch, window, cx);
+                    }
+                    current
+                });
+                if !matches!(current, Ok(true)) {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |v, cx| {
+                if v.events_generation == generation {
+                    v.set_engine_stopped(cx);
+                }
+            });
+        }));
+    }
+
+    /// Subscribes again: the engine sends a fresh snapshot (after a patch
+    /// that did not apply, the local copy of `$` differs from the
+    /// engine's).
+    fn resubscribe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(engine) = &self.engine else { return };
+        let rx = engine.subscribe();
+        // Replaces (and so ends) the task that follows the old stream.
+        self.follow_events(rx, window, cx);
+    }
+
+    fn set_engine_stopped(&mut self, cx: &mut Context<Self>) {
+        self.engine_stopped = true;
+        self.compose();
+        cx.notify();
+    }
+
+    /// Shows a data model without an engine (`ui render`).
+    pub fn show_data(&mut self, data: Value, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_engine_data(0, data, SessionHeader::default());
+        self.compose();
+        self.sync_all_lists();
+        self.sync_item_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// Replaces the definition (hot reload). Widget state is kept by node id.
+    pub fn set_definition(
+        &mut self,
+        definition: Definition,
+        errors: Vec<Issue>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(engine) = &self.engine
+            && definition.uses != self.definition.uses
+        {
+            engine.set_uses(definition.uses);
+        }
+        set_menus(&definition, cx);
+        self.definition = Rc::new(definition);
+        self.ui_errors = errors;
+        self.compose();
+        self.sync_widgets(window, cx);
+        self.sync_all_lists();
+        self.sync_item_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// Keeps the last good definition and shows the errors.
+    pub fn set_ui_errors(&mut self, errors: Vec<Issue>, cx: &mut Context<Self>) {
+        self.ui_errors = errors;
+        self.compose();
+        cx.notify();
+    }
+
+    fn set_engine_data(&mut self, rev: u64, data: Value, header: SessionHeader) {
+        self.rev = rev;
+        self.header = header;
+        self.data = Rc::new(data);
+    }
+
+    /// The open session (from the engine's header).
+    fn current_session(&self) -> Option<SessionRef> {
+        self.header.session.clone()
+    }
+
+    /// Applies engine events to the data and the list states.
+    fn apply_events(&mut self, events: Vec<Event>, window: &mut Window, cx: &mut Context<Self>) {
+        let session_before = self.current_session();
+        let prepended_before = self.header.prepended;
+        let notice_before = self.header.notice.clone();
+        let mut full = false;
+        let mut diverged = false;
+        let mut ops: Vec<Op> = Vec::new();
+        for e in events {
+            match e {
+                Event::Snapshot { rev, data, header } => {
+                    self.set_engine_data(rev, data, header);
+                    full = true;
+                    ops.clear();
+                }
+                Event::Patch {
+                    rev,
+                    ops: patch_ops,
+                    header,
+                } => {
+                    self.header = header;
+                    let data = Rc::make_mut(&mut self.data);
+                    for op in &patch_ops {
+                        if let Err(e) = patch::apply(data, op) {
+                            eprintln!("babysit-app: bad patch: {e}; subscribing again");
+                            full = true;
+                            diverged = true;
+                        }
+                    }
+                    self.rev = rev;
+                    ops.extend(patch_ops);
+                }
+            }
+        }
+        // A new engine notice replaces the window's.
+        if self.header.notice != notice_before {
+            self.local_notice = None;
+        }
+        // Another session: its own collapsibles and focus, and a visit.
+        let session = self.current_session();
+        if session != session_before {
+            self.expanded = Rc::new(HashMap::new());
+            self.focus_pending = true;
+            if let Some(s) = &session {
+                self.history.shown(s);
+            }
+        }
+        // Earlier output prepended: keep showing what was shown.
+        let added = if session == session_before {
+            self.header.prepended - prepended_before
+        } else {
+            0
+        };
+        self.compose();
+        self.sync_lists(&ops, full, added, session != session_before);
+        self.sync_item_inputs(window, cx);
+        if diverged {
+            self.resubscribe(window, cx);
+        }
+        if self.reapply_at.is_some_and(|r| self.rev >= r) {
+            self.reapply_at = None;
+            self.reapply_widget_values(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Puts the window's keys into the data: `$.view` (its sheets, notice,
+    /// update, definition status and history). Nothing else of `$` is
+    /// written.
+    fn compose(&mut self) {
+        let notice = if self.engine_stopped {
+            Some(ViewNotice::error(
+                "The engine stopped: nothing here updates any more. Restart babysit.",
+            ))
+        } else {
+            self.local_notice.as_deref().map(ViewNotice::error)
+        };
+        let update = self.update.as_ref().map(|u| {
+            let stage = match &u.state {
+                UpdateState::Ready => UpdateStage::Ready,
+                UpdateState::Installing => UpdateStage::Installing,
+                UpdateState::Failed(e) => UpdateStage::Failed(e.clone()),
+            };
+            // The check's toast shows instead while it has a result.
+            let toast = !u.dismissed && self.update_check.is_none();
+            UpdateData::new(u.staged.version.clone(), stage, toast)
+        });
+        let update_check = self.update_check.as_ref().map(|c| {
+            UpdateCheckData::new(match c {
+                UpdateCheck::Checking => UpdateCheckStage::Checking,
+                UpdateCheck::UpToDate(v) => UpdateCheckStage::UpToDate(v.clone()),
+                UpdateCheck::Failed(e) => UpdateCheckStage::Failed(e.clone()),
+            })
+        });
+        let listed = |s: &SessionRef| self.header.listed.contains(s);
+        // In a compact window, the list until a session is shown.
+        let list_page = self.list_page || self.current_session().is_none();
+        let view = ViewData {
+            notice,
+            new_session: self.new_session_host.as_deref().map(NewSessionData::new),
+            rename: self
+                .rename_target
+                .as_ref()
+                .map(|(s, title)| RenameData::new(s, title.clone())),
+            update,
+            update_check,
+            ui: UiData::new(self.ui_errors.clone()),
+            history: HistoryData {
+                can_go_back: self.history.can_go(Step::Back, listed),
+                can_go_forward: self.history.can_go(Step::Forward, listed),
+            },
+            touch: self.touch,
+            compact: self.compact,
+            hide_list: self.compact && !list_page,
+            hide_session: self.compact && list_page,
+            hosts_sheet: self.hosts_sheet,
+        };
+        Rc::make_mut(&mut self.data)["view"] =
+            serde_json::to_value(view).expect("`$.view` serializes");
+    }
+
+    /// Shows the session one step back or forward in the history, past
+    /// sessions no longer listed (see [`History::go`]).
+    fn go(&mut self, step: Step, cx: &mut Context<Self>) {
+        let listed = self.header.listed.clone();
+        let shown = self.current_session();
+        if let Some(s) = self
+            .history
+            .go(step, shown.as_ref(), |s| listed.contains(s))
+        {
+            self.open_session(s, cx);
+        }
+        self.compose();
+        cx.notify();
+    }
+
+    /// Reads the accent color again and applies it when it changed: the
+    /// user can change it in System Settings while the app runs. The read
+    /// runs a process (`defaults`), so it is off the UI thread; a newer read
+    /// replaces one still running.
+    fn refresh_accent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let read = self.read_accent;
+        let accent = cx.background_spawn(async move { read() });
+        self.accent_read = Some(cx.spawn_in(window, async move |this, cx| {
+            let accent = accent.await;
+            let _ = this.update_in(cx, |v, window, cx| {
+                if accent != v.accent {
+                    v.accent = accent;
+                    style::apply_appearance(accent, window, cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Restores the widths of `resizable` containers and saves them (with
+    /// the window bounds) to `path` from now on.
+    pub fn keep_window_state(&mut self, path: PathBuf, widths: HashMap<String, f32>) {
+        self.widths = Rc::new(widths);
+        self.window_state = Some(path);
+    }
+
+    /// Saves the window bounds, container widths and text size now.
+    pub fn save_window_state(&mut self, window: &Window, cx: &App) {
+        self.bounds_save = None;
+        self.unsaved_bounds = None;
+        self.write_window_state(window.window_bounds(), cx);
+    }
+
+    /// The window moved or was resized: its bounds are saved once they
+    /// have stayed for [`SAVE_BOUNDS_AFTER`] (a live move or resize reports
+    /// every step, and each save writes the file), or when the app quits
+    /// or the window closes.
+    pub fn window_bounds_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.window_state.is_none() {
+            return;
+        }
+        self.unsaved_bounds = Some(window.window_bounds());
+        // Replacing the timer cancels the one before.
+        self.bounds_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_BOUNDS_AFTER).await;
+            let _ = this.update(cx, |v, cx| v.flush_window_state(cx));
+        }));
+    }
+
+    /// Writes the bounds a move or resize left unsaved, if any.
+    fn flush_window_state(&mut self, cx: &App) {
+        self.bounds_save = None;
+        if let Some(bounds) = self.unsaved_bounds.take() {
+            self.write_window_state(bounds, cx);
+        }
+    }
+
+    fn write_window_state(&self, bounds: WindowBounds, cx: &App) {
+        if let Some(path) = &self.window_state {
+            let size = TextSize::global(cx);
+            let size = (!size.is_default()).then_some(size.0);
+            window_state::save(path, bounds, &self.widths, size);
+        }
+    }
+
+    /// The pointer went down at `x` on the right edge of the resizable
+    /// container `id`, which is `width` wide.
+    pub fn press_resize_edge(&mut self, id: String, x: Pixels, width: f32) {
+        self.resizing = Some(Resize {
+            id,
+            down_x: x,
+            start: width,
+            changed: false,
+        });
+    }
+
+    /// The pointer dragging the edge of `id` moved to `x`: its width
+    /// follows, within `limits`.
+    pub fn drag_resize_edge(
+        &mut self,
+        id: &str,
+        x: Pixels,
+        limits: Resizable,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(r) = self.resizing.as_mut().filter(|r| r.id == id) else {
+            return;
+        };
+        let width = limits.clamp(r.start + f32::from(x - r.down_x));
+        if self.widths.get(id) != Some(&width) {
+            r.changed = true;
+            Rc::make_mut(&mut self.widths).insert(id.to_owned(), width);
+            cx.notify();
+        }
+    }
+
+    /// The pointer went up: an edge drag ends and its width is saved.
+    pub fn release_resize_edge(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(r) = self.resizing.take() else {
+            return;
+        };
+        if r.changed {
+            self.save_window_state(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Records that the pointer entered or left the container `id`, so its
+    /// `hover_only` buttons show or hide on the next render.
+    pub fn set_hovered(&mut self, id: SharedString, hovered: bool, cx: &mut Context<Self>) {
+        let next = if hovered {
+            Some(id)
+        } else if self.hovered.as_ref() == Some(&id) {
+            None
+        } else {
+            return;
+        };
+        if self.hovered != next {
+            self.hovered = next;
+            cx.notify();
+        }
+    }
+
+    /// Sets the text size of the window, remeasures the lists and saves it.
+    pub fn set_text_size(&mut self, size: TextSize, window: &mut Window, cx: &mut Context<Self>) {
+        if size == TextSize::global(cx) {
+            return;
+        }
+        style::set_text_size(size, cx);
+        for entry in self.lists.values() {
+            let n = entry.state.item_count();
+            if n > 0 {
+                entry.state.remeasure_items(0..n);
+            }
+        }
+        self.save_window_state(window, cx);
+        window.refresh();
+        cx.notify();
+    }
+
+    fn env(&self, cx: &App) -> Env {
+        Env {
+            data: self.data.clone(),
+            input: Rc::new(self.input_values(cx)),
+            item: None,
+            prefix: SharedString::default(),
+            view: None,
+            inputs: self.inputs.clone(),
+            item_inputs: self.item_input_states(),
+            selects: self.selects.clone(),
+            templates: Rc::new(self.definition.templates.clone()),
+            lists: Rc::new(
+                self.lists
+                    .iter()
+                    .map(|(k, v)| (k.clone(), (v.state.clone(), v.items.clone())))
+                    .collect(),
+            ),
+            expanded: self.expanded.clone(),
+            list_item: None,
+            on_accent: false,
+            dimmed: false,
+            window_active: true,
+            hovered: self.hovered.clone(),
+            in_hover: false,
+            widths: self.widths.clone(),
+            scale: TextSize::global(cx).scale(),
+            touch: self.touch,
+            selectable: true,
+        }
+    }
+}
+
+impl Render for WindowView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_selects(window, cx);
+        self.focus_shown_sheets(window, cx);
+        self.keep_composer_focus(window, cx);
+        let title = match self.current_session() {
+            Some(s) => format!("babysit — {} on {}", s.id, s.host),
+            None => "babysit".to_owned(),
+        };
+        if title != self.title {
+            window.set_window_title(&title);
+            self.title = title;
+        }
+        let compact = self.touch && window.viewport_size().width < px(COMPACT_WIDTH);
+        if compact != self.compact {
+            self.compact = compact;
+            self.compose();
+        }
+        let mut env = self.env(cx);
+        env.view = Some(cx.entity().downgrade());
+        env.window_active = window.is_window_active();
+        let p = Palette::global(cx);
+        // Clear of the status bar, the notch, the home indicator and the
+        // keyboard (none on the Mac).
+        let insets = window.insets();
+        let bottom = insets.safe_area.bottom.max(insets.ime.bottom);
+        let weak = cx.entity().downgrade();
+        // On a touch screen the padding above and below takes the color of
+        // the page shown (the Mac keeps its translucent window).
+        let band = self.touch.then(|| {
+            if self.data["view"]["hide_list"] == true {
+                p.content
+            } else {
+                p.sidebar
+            }
+        });
+        div()
+            .size_full()
+            .when_some(band, |d, c| d.bg(c))
+            .pt(insets.safe_area.top)
+            .pl(insets.safe_area.left)
+            .pr(insets.safe_area.right)
+            .pb(bottom)
+            // The edge swipe back to the list, as the Back button does.
+            .on_back_gesture(move |e, window, cx| {
+                if e.phase == BackGesturePhase::Committed {
+                    let _ = weak.update(cx, |v, cx| {
+                        v.run_local(
+                            babysit_app_core::ui::action::LocalAction::ShowList,
+                            window,
+                            cx,
+                        )
+                    });
+                }
+            })
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus_handle)
+            .key_context(if self.context_menu.is_some() {
+                "BabysitAppWindow ContextMenuOpen"
+            } else {
+                "BabysitAppWindow"
+            })
+            .on_action(cx.listener(Self::on_dismiss))
+            .on_action(cx.listener(Self::on_definition_key))
+            .on_action(cx.listener(|v, _: &NewSessionSheet, window, cx| {
+                // As a definition's key: nothing while a sheet is shown.
+                if v.modal_shown(cx) {
+                    return;
+                }
+                let action = ActionProp::Valid(ActionSpec::BeginNewSession { host: None });
+                v.run_action(&action, None, None, window, cx);
+            }))
+            // The app menu's update items are enabled only while these
+            // are handled (macOS asks GPUI whether an action is available).
+            .when(self.can_apply_update(), |d| {
+                d.on_action(cx.listener(|v, _: &RestartToUpdate, _, cx| v.apply_update(cx)))
+            })
+            .when(self.can_check_for_updates(), |d| {
+                d.on_action(cx.listener(|v, _: &CheckForUpdates, _, cx| v.check_for_updates(cx)))
+            })
+            .on_action(cx.listener(Self::on_text_bigger))
+            .on_action(cx.listener(Self::on_text_smaller))
+            .on_action(cx.listener(Self::on_text_normal))
+            .on_action(cx.listener(Self::on_kill_to_end))
+            .on_action(cx.listener(Self::on_kill_to_start))
+            .on_action(cx.listener(Self::on_kill_word))
+            .on_action(cx.listener(Self::on_yank))
+            .on_action(cx.listener(|v, _: &MenuDown, w, cx| {
+                v.menu_key("down", w, cx);
+            }))
+            .on_action(cx.listener(|v, _: &MenuUp, w, cx| {
+                v.menu_key("up", w, cx);
+            }))
+            .on_action(cx.listener(|v, _: &MenuConfirm, w, cx| {
+                v.menu_key("enter", w, cx);
+            }))
+            .on_key_down(cx.listener(Self::on_key_down))
+            // After a click or a drag, see where focus went (a click outside
+            // text fields gives it back to the composer).
+            .capture_any_mouse_up(cx.listener(|_, _: &MouseUpEvent, _, cx| cx.notify()))
+            // A text field passes on the Return that submits it (it reports
+            // the press as `PressEnter`); taken here, so the key is not
+            // inserted as text as well.
+            .on_action(|_: &Enter, _, _| {})
+            .font_family(UI_FONT)
+            .text_size(px(style::base_text_size(env.scale)))
+            .text_color(p.label)
+            .child(render_node(&self.definition.layout, &env, cx))
+            .children(
+                self.preview
+                    .as_ref()
+                    .map(|preview| self.render_preview(preview, window, cx)),
+            )
+            .children(
+                self.context_menu
+                    .as_ref()
+                    .map(|m| menu::render(m, &env, cx)),
+            )
+            // The resize cursor stays while an edge is dragged, wherever the
+            // pointer is.
+            .children(self.resizing.is_some().then(|| {
+                canvas(
+                    |_, _, _| (),
+                    |_, _, window, _| window.set_window_cursor_style(CursorStyle::ResizeColumn),
+                )
+                .absolute()
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests;

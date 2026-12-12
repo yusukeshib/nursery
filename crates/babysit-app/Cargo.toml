@@ -1,0 +1,49 @@
+[package]
+name = "babysit-app"
+description = "Native client for pi RPC sessions running under babysit"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "babysit-app"
+path = "src/main.rs"
+
+[features]
+# GPUI Kit's in-process driver for scripted checks of the real window (debug
+# builds only, started with GPUI_KIT_DRIVER=stdin|socket:<path>).
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+babysit-app-core.workspace = true
+anyhow.workspace = true
+base64 = "0.22"
+imagesize = "0.15"
+futures.workspace = true
+# The SIGTERM handler, the pid check and the atomic bundle swap of updates.
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+# GPUI Kit on official gpui =0.3.0, upstream main pinned by rev. Its macros
+# crate is replaced via [patch] in the workspace Cargo.toml (see README). `test-support` provides the headless renderer
+# used by `babysit-app ui render`.
+gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "38686fcff7d9c1224bfe327c2cf4c4c9d9bd337f", default-features = false, features = ["gpui-pre", "component", "assets", "x11", "test-support"] }
+
+# The command line (the iOS app has none).
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+clap = { version = "4", features = ["derive"] }
+
+# The iOS app provides GPUI's platform itself (GPUI Kit leaves it to mobile
+# apps); the same version GPUI Kit's desktop platform uses. Its shaders are
+# compiled at run time, so building needs no Metal toolchain.
+[target.'cfg(target_os = "ios")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }
+# GPUI Kit's icons are rust-embed files, read from its source folder at run
+# time in debug builds unless embedded; an iOS device cannot reach that
+# folder, so they are embedded in every iOS build (feature unification).
+rust-embed = { version = "8", features = ["debug-embed"] }
+# The status bar's style (light or dark content).
+gpui_platform_ios = "=0.3.0"
+# Dynamic Type text sizes (`UIFont.preferredFont(forTextStyle:)`).
+objc2-ui-kit = { version = "0.3.2", features = ["UIFont", "UIFontDescriptor"] }

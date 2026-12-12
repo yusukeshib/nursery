@@ -83,7 +83,7 @@ jobs:
 
       - name: Tests
         env:
-          NURSERY_REQUIRE_BABYSIT: "1"
+          BABYSIT_APP_REQUIRE_BABYSIT: "1"
         run: |
           babysit --version
           cargo test --workspace

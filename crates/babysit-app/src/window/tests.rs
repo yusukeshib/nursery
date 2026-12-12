@@ -1,0 +1,3155 @@
+//! Window tests: the view side of the engine (list states, resolving
+//! actions, the composer, the sheet, collapsibles, filter controls). The
+//! engine's behavior is tested in `babysit_app_core::engine`.
+
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use babysit_app_core::engine::Engine;
+use babysit_app_core::screen::Screen;
+use babysit_app_core::transport::{
+    Attachment, LogStream, RunSpec, SessionInfo, SessionRef, SessionState, SessionStatus,
+    SharedTransport, Transport, parse_list,
+};
+use babysit_app_core::ui::ActionProp;
+use futures::Stream;
+use futures::channel::mpsc;
+use futures::io::{AsyncRead, AsyncWrite};
+use gpui_kit::{App, Entity, TestAppContext, VisualTestContext};
+use serde_json::{Value, json};
+
+use super::WindowView;
+
+const ALL_KINDS: &[u8] =
+    include_bytes!("../../../babysit-app-core/tests/fixtures/babysit-list-all-kinds.json");
+
+#[derive(Default)]
+struct Log {
+    runs: Vec<RunSpec>,
+    kills: Vec<SessionRef>,
+    titles: Vec<(SessionRef, Option<String>)>,
+    writes: Vec<Value>,
+}
+
+/// A transport without processes. A deck session's attachment answers
+/// `get_messages` when told to ([`Fake::sync`]); the open session (deck or
+/// read-only) prints what [`Fake::output`] gives it. Each host's `babysit
+/// events` stream sends `hello` and a snapshot, and a new snapshot whenever
+/// its rows change.
+#[derive(Clone)]
+struct Fake {
+    log: Arc<Mutex<Log>>,
+    rows: Arc<Mutex<Vec<SessionInfo>>>,
+    output: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
+    events: Arc<Mutex<Vec<HostStream>>>,
+}
+
+/// A host and one of its `babysit events` streams.
+type HostStream = (String, mpsc::UnboundedSender<Vec<u8>>);
+
+impl Fake {
+    fn new() -> Self {
+        let mut rows = parse_list(ALL_KINDS).unwrap();
+        for id in ["s1", "s2"] {
+            rows.push(
+                SessionInfo::from_value(json!({"id": id, "host": "local", "namespace": "pi-rpc",
+                    "state": "running", "started_at": "2020-01-01T00:00:00Z",
+                    "cmd": ["pi", "--mode", "rpc"]}))
+                .unwrap(),
+            );
+        }
+        Self {
+            log: Arc::default(),
+            rows: Arc::new(Mutex::new(rows)),
+            output: Arc::default(),
+            events: Arc::default(),
+        }
+    }
+    /// A `snapshot` event line of `host`'s rows.
+    fn snapshot(&self, host: &str) -> Vec<u8> {
+        let rows: Vec<Value> = self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.host == host)
+            .map(|r| r.raw.clone())
+            .collect();
+        let mut line = serde_json::to_vec(&json!({"type": "snapshot", "sessions": rows})).unwrap();
+        line.push(b'\n');
+        line
+    }
+    /// Sends `host`'s rows on its event streams again.
+    fn changed(&self, host: &str) {
+        let line = self.snapshot(host);
+        for (h, tx) in self.events.lock().unwrap().iter() {
+            if h == host {
+                let _ = tx.unbounded_send(line.clone());
+            }
+        }
+    }
+    fn log<R>(&self, f: impl FnOnce(&Log) -> R) -> R {
+        f(&self.log.lock().unwrap())
+    }
+    /// The open attachment answers its `get_messages`: the session is live.
+    fn sync(&self) {
+        let id = self.log(|l| {
+            l.writes
+                .iter()
+                .rev()
+                .find(|w| w["type"] == "get_messages")
+                .map(|w| w["id"].clone())
+                .unwrap()
+        });
+        self.output(
+            &json!({"type": "response", "command": "get_messages", "id": id,
+            "success": true, "data": {"messages": []}}),
+        );
+    }
+    /// The open attachment prints `line`.
+    fn output(&self, line: &Value) {
+        let mut bytes = serde_json::to_vec(line).unwrap();
+        bytes.push(b'\n');
+        let tx = self.output.lock().unwrap();
+        tx.as_ref().unwrap().unbounded_send(bytes).unwrap();
+    }
+}
+
+struct Reader {
+    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    pending: Vec<u8>,
+}
+
+impl AsyncRead for Reader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.pending.is_empty() {
+            match Pin::new(&mut self.rx).poll_next(cx) {
+                Poll::Ready(Some(b)) => self.pending = b,
+                Poll::Ready(None) | Poll::Pending => return Poll::Pending,
+            }
+        }
+        let n = buf.len().min(self.pending.len());
+        buf[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.drain(..n);
+        Poll::Ready(Ok(n))
+    }
+}
+
+struct Recorder {
+    log: Arc<Mutex<Log>>,
+    buf: Vec<u8>,
+}
+
+impl AsyncWrite for Recorder {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut TaskContext<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.buf.extend_from_slice(data);
+        while let Some(p) = self.buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=p).collect();
+            let v: Value = serde_json::from_slice(&line).unwrap();
+            self.log.lock().unwrap().writes.push(v);
+        }
+        Poll::Ready(Ok(data.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_close(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Transport for Fake {
+    async fn status(&self, _: &SessionRef) -> Result<SessionStatus> {
+        Ok(SessionStatus {
+            state: SessionState::Running,
+            output_bytes: 0,
+            exit_code: None,
+        })
+    }
+    fn attach(&self, _: &SessionRef, _since: u64) -> Result<Attachment> {
+        let (tx, rx) = mpsc::unbounded();
+        *self.output.lock().unwrap() = Some(tx);
+        Ok(Attachment {
+            reader: Box::pin(Reader {
+                rx,
+                pending: Vec::new(),
+            }),
+            writer: Box::pin(Recorder {
+                log: self.log.clone(),
+                buf: Vec::new(),
+            }),
+            guard: Box::new(()),
+        })
+    }
+    /// A read-only session's output: what [`Fake::output`] prints, like an
+    /// attachment's. Without following, nothing more (the end of what was
+    /// printed).
+    fn log(&self, _: &SessionRef, _since: u64, follow: bool) -> Result<LogStream> {
+        if !follow {
+            return Ok(LogStream {
+                reader: Box::pin(futures::io::empty()),
+                guard: Box::new(()),
+            });
+        }
+        let (tx, rx) = mpsc::unbounded();
+        *self.output.lock().unwrap() = Some(tx);
+        Ok(LogStream {
+            reader: Box::pin(Reader {
+                rx,
+                pending: Vec::new(),
+            }),
+            guard: Box::new(()),
+        })
+    }
+    async fn screenshot(&self, _: &SessionRef) -> Result<Screen> {
+        anyhow::bail!("no screen")
+    }
+    fn events(&self, host: &str) -> Result<LogStream> {
+        let (tx, rx) = mpsc::unbounded();
+        tx.unbounded_send(b"{\"type\":\"hello\",\"protocol\":1}\n".to_vec())
+            .unwrap();
+        tx.unbounded_send(self.snapshot(host)).unwrap();
+        self.events.lock().unwrap().push((host.to_owned(), tx));
+        Ok(LogStream {
+            reader: Box::pin(Reader {
+                rx,
+                pending: Vec::new(),
+            }),
+            guard: Box::new(()),
+        })
+    }
+    async fn list(&self, _: &str) -> Result<Vec<SessionInfo>> {
+        anyhow::bail!("events instead")
+    }
+    /// `ts://h1` and the remote hosts of the rows.
+    async fn hosts(&self, _known: &[String]) -> Result<Vec<String>> {
+        let mut hosts = vec!["ts://h1".to_owned()];
+        for r in self.rows.lock().unwrap().iter() {
+            if r.host != "local" && !hosts.contains(&r.host) {
+                hosts.push(r.host.clone());
+            }
+        }
+        Ok(hosts)
+    }
+    async fn run(&self, spec: &RunSpec) -> Result<SessionRef> {
+        self.log.lock().unwrap().runs.push(spec.clone());
+        Ok(SessionRef::new(spec.host.clone(), "new1"))
+    }
+    async fn kill(&self, session: &SessionRef) -> Result<()> {
+        self.log.lock().unwrap().kills.push(session.clone());
+        Ok(())
+    }
+    async fn set_title(&self, session: &SessionRef, title: Option<&str>) -> Result<()> {
+        self.log
+            .lock()
+            .unwrap()
+            .titles
+            .push((session.clone(), title.map(str::to_owned)));
+        for r in self.rows.lock().unwrap().iter_mut() {
+            if r.host == session.host && r.id == session.id {
+                r.title = title.map(str::to_owned);
+                match title {
+                    Some(t) => r.raw["title"] = json!(t),
+                    None => {
+                        r.raw.as_object_mut().unwrap().remove("title");
+                    }
+                }
+            }
+        }
+        self.changed(&session.host);
+        Ok(())
+    }
+}
+
+fn open_window<'a>(
+    cx: &'a mut TestAppContext,
+    fake: &Fake,
+    state: Option<std::path::PathBuf>,
+) -> (Entity<WindowView>, &'a mut VisualTestContext) {
+    // The engine runs on its own thread and wakes the window's tasks.
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+    let engine = Engine::spawn(
+        SharedTransport::new(fake.clone()),
+        state.map(babysit_app_core::engine::StateFile::read_write),
+    );
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        WindowView::new(crate::definition::builtin(), Some(engine), window, cx)
+    });
+    settle(cx, &view, "the first list", |v, _| {
+        v.data()["deck"]["list_loaded"] == true
+    });
+    (view, cx)
+}
+
+/// Runs the window until `f` holds (the engine answers on its own thread).
+fn settle(
+    cx: &mut VisualTestContext,
+    view: &Entity<WindowView>,
+    what: &str,
+    f: impl Fn(&WindowView, &App) -> bool,
+) {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if view.read_with(cx, |v, cx| f(v, cx)) {
+            return;
+        }
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn action(cx: &mut VisualTestContext, view: &Entity<WindowView>, spec: Value, item: Option<Value>) {
+    let spec: ActionProp = serde_json::from_value(spec).unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.run_action(&spec, None, item.as_ref(), window, cx)
+        })
+    });
+    cx.run_until_parked();
+}
+
+fn data(cx: &mut VisualTestContext, view: &Entity<WindowView>) -> Value {
+    view.read_with(cx, |v, _| v.data().clone())
+}
+
+fn input_text(cx: &mut VisualTestContext, view: &Entity<WindowView>, id: &str) -> String {
+    view.read_with(cx, |v, cx| v.inputs[id].read(cx).value().to_string())
+}
+
+fn set_input(cx: &mut VisualTestContext, view: &Entity<WindowView>, id: &str, text: &str) {
+    let state = view.read_with(cx, |v, _| v.inputs[id].clone());
+    cx.update(|window, cx| state.update(cx, |s, cx| s.set_value(text, window, cx)));
+}
+
+fn items_len(d: &Value, key: &str) -> usize {
+    d.pointer(key).and_then(Value::as_array).map_or(0, Vec::len)
+}
+
+#[gpui_kit::test]
+fn lists_follow_the_engine(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    let d = data(cx, &view);
+    assert!(items_len(&d, "/sessions") > 0);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.list_item_count("sessions"), items_len(&d, "/sessions"))
+    });
+    // Open a row (item scope): the transcript list tracks its items.
+    let row = d["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "s1")
+        .cloned()
+        .unwrap();
+    action(cx, &view, json!("open_session"), Some(row));
+    settle(cx, &view, "s1 open", |v, _| {
+        v.data()["session"]["id"] == "s1"
+            && fake.log(|l| l.writes.iter().any(|w| w["type"] == "get_messages"))
+    });
+    fake.sync();
+    fake.output(&json!({"type": "message_end", "message": {"role": "user",
+        "content": [{"type": "text", "text": "hello"}]}}));
+    settle(cx, &view, "an item", |v, _| {
+        items_len(v.data(), "/current/items") > 0
+    });
+    settle(cx, &view, "the transcript list", |v, _| {
+        v.list_item_count("transcript") == items_len(v.data(), "/current/items")
+    });
+    // The row is selected in the list's items too.
+    view.read_with(cx, |v, _| {
+        let items = &v.lists["sessions"].items;
+        assert!(
+            items
+                .iter()
+                .any(|i| i["id"] == "s1" && i["selected"] == true)
+        );
+        assert_eq!(**items, *v.data()["sessions"].as_array().unwrap());
+    });
+}
+
+#[gpui_kit::test]
+fn composer_clears_only_what_was_sent(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "local", "session": "s1"}),
+        None,
+    );
+    settle(cx, &view, "connecting", |_, _| {
+        fake.log(|l| l.writes.iter().any(|w| w["type"] == "get_messages"))
+    });
+    // Not connected: Enter does nothing and the text stays.
+    set_input(cx, &view, "input", "hello");
+    cx.update(|window, cx| view.update(cx, |v, cx| v.submit("input", window, cx)));
+    // The button's action runs even so: refused, the text stays.
+    action(
+        cx,
+        &view,
+        json!({"name": "send_prompt", "input": "input"}),
+        None,
+    );
+    // The refusal is shown (an ordered answer, not a pause).
+    settle(cx, &view, "the refusal", |v, _| {
+        v.data()["current"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["text"] == "not connected (connecting…): prompt not sent")
+    });
+    assert_eq!(input_text(cx, &view, "input"), "hello");
+    assert!(fake.log(|l| !l.writes.iter().any(|w| w["type"] == "prompt")));
+
+    // Live: Enter sends and clears.
+    fake.sync();
+    settle(cx, &view, "live", |v, _| {
+        v.data()["session"]["connected"] == true
+    });
+    cx.update(|window, cx| view.update(cx, |v, cx| v.submit("input", window, cx)));
+    settle(cx, &view, "the cleared input", |v, cx| {
+        v.inputs["input"].read(cx).value().is_empty()
+    });
+    let prompts: Vec<Value> = fake.log(|l| {
+        l.writes
+            .iter()
+            .filter(|w| w["type"] == "prompt")
+            .cloned()
+            .collect()
+    });
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["message"], "hello");
+}
+
+#[gpui_kit::test]
+fn sheet_stop_and_unresolved_actions(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+
+    // No session open and no item: nothing to stop, a notice says why.
+    action(cx, &view, json!("stop_session"), None);
+    let d = data(cx, &view);
+    assert_eq!(d["view"]["notice"]["level"], "error");
+    // The window's notice is its own: the engine's stays as it was.
+    assert_eq!(d["deck"]["notice"], Value::Null);
+    assert!(fake.log(|l| l.kills.is_empty()));
+
+    // The sheet: opened for a host, cwd from its textarea (empty: the
+    // host's default directory); starting closes it.
+    action(
+        cx,
+        &view,
+        json!({"name": "begin_new_session", "host": "local"}),
+        None,
+    );
+    let d = data(cx, &view);
+    assert_eq!(d["view"]["new_session"]["host"], "local");
+    // The engine's data model has no sheet; a patch keeps it.
+    action(
+        cx,
+        &view,
+        json!({"name": "toggle_host", "value": "ts://h1"}),
+        None,
+    );
+    settle(cx, &view, "the patch", |v, _| {
+        v.data()["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["key"] == "host:ts://h1" && i["collapsed"] == true)
+    });
+    assert_eq!(data(cx, &view)["view"]["new_session"]["host"], "local");
+    let form = json!({"name": "new_session", "host": "{{ $.view.new_session.host }}", "cwd": "{{ $.input.new-cwd }}"});
+    action(cx, &view, form, None);
+    assert_eq!(data(cx, &view)["view"]["new_session"], Value::Null);
+    settle(cx, &view, "the new session", |v, _| {
+        v.data()["session"]["id"] == "new1"
+    });
+    let runs = fake.log(|l| l.runs.clone());
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].host, "local");
+    assert_eq!(runs[0].cwd, None);
+
+    // A read-only row's Stop asks first (item scope).
+    let d = data(cx, &view);
+    action(
+        cx,
+        &view,
+        json!({"name": "set_filter", "field": "kinds", "value": "deck,pi_rpc,process"}),
+        None,
+    );
+    settle(cx, &view, "every kind", |v, _| {
+        v.data()["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["session_kind"] == "process")
+    });
+    let _ = d;
+    let d = data(cx, &view);
+    let proc_row = d["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["session_kind"] == "process")
+        .cloned()
+        .unwrap();
+    action(cx, &view, json!("stop_session"), Some(proc_row.clone()));
+    settle(cx, &view, "the confirmation", |v, _| {
+        v.data()["deck"]["confirm_stop"]["id"] == proc_row["id"]
+    });
+    assert!(fake.log(|l| l.kills.is_empty()));
+    // A double-click's second click is not the confirmation.
+    std::thread::sleep(babysit_app_core::engine::CONFIRM_DELAY);
+    action(cx, &view, json!("stop_session"), Some(proc_row.clone()));
+    settle(cx, &view, "the kill", |_, _| {
+        fake.log(|l| l.kills.len()) == 1
+    });
+}
+
+#[gpui_kit::test]
+fn collapsible_state_is_per_session(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "local", "session": "s1"}),
+        None,
+    );
+    settle(cx, &view, "s1", |v, _| v.data()["session"]["id"] == "s1");
+    view.update(cx, |v, cx| {
+        v.set_expanded(
+            "transcript-3-tool".into(),
+            true,
+            Some(("transcript".into(), 99)),
+            cx,
+        )
+    });
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.expanded.get("transcript-3-tool"), Some(&true))
+    });
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "local", "session": "s2"}),
+        None,
+    );
+    settle(cx, &view, "s2", |v, _| v.data()["session"]["id"] == "s2");
+    view.read_with(cx, |v, _| assert!(v.expanded.is_empty()));
+}
+
+/// An edit block starts open with its diff (as pi shows it); a click on its
+/// header collapses it to the header alone, new output keeps it collapsed,
+/// and another click opens it again.
+#[gpui_kit::test]
+fn an_edit_block_starts_open_and_collapses_to_its_header(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    // Runs tool `name` to completion (`args`, a one-line result).
+    let tool = |id: &str, name: &str, args: Value| {
+        fake.output(&json!({"type": "tool_execution_start", "toolCallId": id,
+            "toolName": name, "args": args}));
+        fake.output(&json!({"type": "tool_execution_end", "toolCallId": id,
+            "toolName": name, "isError": false, "result": {"content":
+            [{"type": "text", "text": "Successfully replaced 1 block(s)."}]}}));
+    };
+    let edit = |n: u32| {
+        json!({"path": format!("src/{n}.rs"),
+        "edits": [{"oldText": format!("old {n}\nold {n}"), "newText": format!("new {n}")}]})
+    };
+    // Waits for `n` finished tools; their header element ids.
+    let tools = |cx: &mut VisualTestContext, n: usize| {
+        settle(cx, &view, "the tools", |v, _| {
+            v.data()["current"]["items"]
+                .as_array()
+                .is_some_and(|i| i.iter().filter(|i| i["status"] == "done").count() == n)
+        });
+        redraw(cx, &view);
+        data(cx, &view)["current"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "tool")
+            .map(|i| format!("transcript-{}-tool-block-toggle", i["key"]))
+            .collect::<Vec<_>>()
+    };
+    let header = |cx: &mut VisualTestContext, id: &str| {
+        cx.update(|window, _| {
+            find(window, &[], &id.to_owned().into())
+                .unwrap_or_else(|| panic!("{id} is drawn"))
+                .bounds()
+        })
+    };
+    // How far the header of tool `i + 1` is below that of tool `i`: the
+    // height of tool `i` (and the gap).
+    let height = |cx: &mut VisualTestContext, ids: &[String], i: usize| {
+        f32::from(header(cx, &ids[i + 1]).top() - header(cx, &ids[i]).top())
+    };
+    let click = |cx: &mut VisualTestContext, id: &str| {
+        let center = header(cx, id).center();
+        cx.simulate_click(center, gpui_kit::Modifiers::none());
+        redraw(cx, &view);
+    };
+    // An edit, then a bash block (collapsed, nothing to preview).
+    tool("c1", "edit", edit(1));
+    tool("c2", "bash", json!({"command": "true"}));
+    let ids = tools(cx, 2);
+    let open = height(cx, &ids, 0);
+    // Header, a three-line diff and the result.
+    assert!(open > 80., "the edit starts open: {open}");
+
+    click(cx, &ids[0]);
+    let collapsed = height(cx, &ids, 0);
+    assert!(collapsed < 32., "collapsed: the header alone: {collapsed}");
+
+    // New output (another edit, which starts open) keeps the toggle.
+    tool("c3", "edit", edit(3));
+    tool("c4", "bash", json!({"command": "true"}));
+    let ids = tools(cx, 4);
+    assert_eq!(height(cx, &ids, 0), collapsed, "the first stays collapsed");
+    assert_eq!(height(cx, &ids, 2), open, "the new edit starts open");
+
+    click(cx, &ids[0]);
+    assert_eq!(height(cx, &ids, 0), open, "open again");
+}
+
+/// A tool result's links are drawn in the block's header, collapsed and
+/// open. A click on one opens it (a `babysit://open` link its session in
+/// the window) and does not toggle the block; a click elsewhere on the
+/// header does.
+#[gpui_kit::test]
+fn tool_links_in_the_header_open_without_toggling(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    fake.output(&json!({"type": "tool_execution_start", "toolCallId": "c1",
+        "toolName": "job", "args": {"command": "run it"}}));
+    fake.output(&json!({"type": "tool_execution_end", "toolCallId": "c1",
+        "toolName": "job", "isError": false, "result": {"content":
+        [{"type": "text", "text": "started"}], "details": {"links": [
+            {"text": "docs", "url": "https://example.com/docs"},
+            {"text": "s2", "url": "babysit://open?host=local&session=s2"}]}}}));
+    settle(cx, &view, "the tool", |v, _| {
+        v.data()["current"]["items"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["has_links"] == true))
+    });
+    redraw(cx, &view);
+    let key = data(cx, &view)["current"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "tool")
+        .unwrap()["key"]
+        .clone();
+    let block = format!("transcript-{key}-tool-block");
+    let toggle = format!("{block}-toggle");
+    let link = |i: usize| format!("transcript-{key}-tool-links-run-{i}");
+    let bounds = |cx: &mut VisualTestContext, id: &str| {
+        cx.update(|window, _| {
+            find(window, &[], &id.to_owned().into())
+                .unwrap_or_else(|| panic!("{id} is drawn"))
+                .bounds()
+        })
+    };
+    let expanded = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| v.expanded.get(block.as_str()).copied())
+    };
+    // Both links are in the header, the second after the first.
+    let head = bounds(cx, &toggle);
+    let (docs, s2) = (bounds(cx, &link(0)), bounds(cx, &link(1)));
+    for l in [docs, s2] {
+        assert!(
+            head.contains(&l.center()),
+            "a link is in the header: {l:?} in {head:?}"
+        );
+    }
+    assert!(s2.left() > docs.right(), "in order, apart: {docs:?} {s2:?}");
+    // With two links the summary is plain text, not a link.
+    let summary = format!("transcript-{key}-tool-summary-text");
+    cx.update(|window, _| {
+        assert!(
+            find(window, &[], &summary.clone().into()).is_none(),
+            "the summary is not a link"
+        )
+    });
+
+    // A web link opens with the system; the block stays collapsed.
+    cx.simulate_click(docs.center(), gpui_kit::Modifiers::none());
+    redraw(cx, &view);
+    assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/docs"));
+    assert_eq!(expanded(cx), None, "a link click does not toggle");
+
+    // A click on the header elsewhere (its chevron) opens the block; the
+    // links stay in the header.
+    let chevron = gpui_kit::point(head.left() + gpui_kit::px(5.), head.center().y);
+    cx.simulate_click(chevron, gpui_kit::Modifiers::none());
+    redraw(cx, &view);
+    assert_eq!(expanded(cx), Some(true), "the header toggles");
+    let head = bounds(cx, &toggle);
+    let s2 = bounds(cx, &link(1));
+    assert!(head.contains(&s2.center()), "open, the links stay");
+
+    // A `babysit://open` link opens its session in this window.
+    cx.simulate_click(s2.center(), gpui_kit::Modifiers::none());
+    settle(cx, &view, "s2", |v, _| v.data()["session"]["id"] == "s2");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://example.com/docs"),
+        "not handed to the system"
+    );
+}
+
+/// A `babysit://open` link with `host=local` in the transcript of a
+/// session on another host opens the session on that host: the pi session
+/// there named its own sessions `local`.
+#[gpui_kit::test]
+fn a_local_link_in_a_remote_transcript_opens_on_that_host(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    let fake = Fake::new();
+    for id in ["r1", "r2"] {
+        fake.rows.lock().unwrap().push(
+            SessionInfo::from_value(json!({"id": id, "host": "ts://h2", "namespace": "pi-rpc",
+                "state": "running", "started_at": "2020-01-01T00:00:00Z",
+                "cmd": ["pi", "--mode", "rpc"]}))
+            .unwrap(),
+        );
+    }
+    let (view, cx) = open_window(cx, &fake, None);
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "ts://h2", "session": "r1"}),
+        None,
+    );
+    settle(cx, &view, "connecting", |_, _| {
+        fake.log(|l| l.writes.iter().any(|w| w["type"] == "get_messages"))
+    });
+    fake.sync();
+    settle(cx, &view, "live", |v, _| {
+        v.data()["session"]["connected"] == true
+    });
+    fake.output(&json!({"type": "tool_execution_start", "toolCallId": "c1",
+        "toolName": "job", "args": {"command": "run it"}}));
+    fake.output(&json!({"type": "tool_execution_end", "toolCallId": "c1",
+        "toolName": "job", "isError": false, "result": {"content":
+        [{"type": "text", "text": "started"}], "details": {"links": [
+            {"text": "docs", "url": "https://example.com/docs"},
+            {"text": "r2", "url": "babysit://open?host=local&session=r2"}]}}}));
+    settle(cx, &view, "the tool", |v, _| {
+        v.data()["current"]["items"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["has_links"] == true))
+    });
+    redraw(cx, &view);
+    let key = data(cx, &view)["current"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "tool")
+        .unwrap()["key"]
+        .clone();
+    let link = format!("transcript-{key}-tool-links-run-1");
+    let r2 = cx.update(|window, _| {
+        find(window, &[], &link.clone().into())
+            .unwrap_or_else(|| panic!("{link} is drawn"))
+            .bounds()
+    });
+    cx.simulate_click(r2.center(), gpui_kit::Modifiers::none());
+    settle(cx, &view, "r2 on ts://h2", |v, _| {
+        v.data()["session"]["host"] == "ts://h2" && v.data()["session"]["id"] == "r2"
+    });
+    assert_eq!(data(cx, &view)["deck"]["notice"], Value::Null);
+    assert_eq!(cx.opened_url(), None, "not handed to the system");
+}
+
+/// A tool result with exactly one link shows it after the summary, as it
+/// shows two or more; the summary stays plain text. A click on the link
+/// opens it and does not toggle the block; a click on the summary does.
+#[gpui_kit::test]
+fn one_tool_link_is_shown_after_the_summary(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    fake.output(&json!({"type": "tool_execution_start", "toolCallId": "c1",
+        "toolName": "job", "args": {"description": "Start the job", "command": "x"}}));
+    fake.output(&json!({"type": "tool_execution_end", "toolCallId": "c1",
+        "toolName": "job", "isError": false, "durationMs": 1200, "result": {"content":
+        [{"type": "text", "text": "started"}], "details": {"links": [
+            {"text": "job-1", "url": "https://example.com/job-1"}]}}}));
+    settle(cx, &view, "the tool", |v, _| {
+        v.data()["current"]["items"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["has_links"] == true))
+    });
+    redraw(cx, &view);
+    let key = data(cx, &view)["current"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "tool")
+        .unwrap()["key"]
+        .clone();
+    let block = format!("transcript-{key}-tool-block");
+    let toggle = format!("{block}-toggle");
+    let bounds = |cx: &mut VisualTestContext, id: &str| {
+        cx.update(|window, _| {
+            find(window, &[], &id.to_owned().into())
+                .unwrap_or_else(|| panic!("{id} is drawn"))
+                .bounds()
+        })
+    };
+    let expanded = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| v.expanded.get(block.as_str()).copied())
+    };
+    let head = bounds(cx, &toggle);
+    let link = bounds(cx, &format!("transcript-{key}-tool-links-run-0"));
+    assert!(
+        head.contains(&link.center()),
+        "the link is in the header: {link:?} in {head:?}"
+    );
+    let summary = format!("transcript-{key}-tool-summary-prose-text");
+    cx.update(|window, _| {
+        assert!(
+            find(window, &[], &summary.clone().into()).is_none(),
+            "the summary is not a link"
+        )
+    });
+
+    // A click on the link opens it; the block stays collapsed.
+    cx.simulate_click(link.center(), gpui_kit::Modifiers::none());
+    redraw(cx, &view);
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://example.com/job-1")
+    );
+    assert_eq!(expanded(cx), None, "a link click does not toggle");
+
+    // A click left of the link, on the summary's side, toggles.
+    let left = gpui_kit::point(head.left() + gpui_kit::px(120.), head.center().y);
+    assert!(left.x < link.left(), "the summary is before the link");
+    cx.simulate_click(left, gpui_kit::Modifiers::none());
+    redraw(cx, &view);
+    assert_eq!(expanded(cx), Some(true), "the summary toggles");
+}
+
+#[gpui_kit::test]
+fn filter_controls_show_saved_and_reset_values(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("babysit-app-window-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.json");
+    std::fs::write(&path, r#"{"filter": {"query": "make"}}"#).unwrap();
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, Some(path.clone()));
+    // The controls start from the saved values.
+    assert_eq!(input_text(cx, &view, "filter-query"), "make");
+    // Typing runs the query's `change` action.
+    set_input(cx, &view, "filter-query", "worker");
+    cx.update(|window, cx| view.update(cx, |v, cx| v.input_changed("filter-query", window, cx)));
+    settle(cx, &view, "the query", |v, _| {
+        v.data()["filter"]["query"] == "worker"
+    });
+    // Reset restores the default and the controls show it.
+    action(cx, &view, json!("reset_filter"), None);
+    settle(cx, &view, "the reset controls", |v, cx| {
+        v.data()["filter"]["is_default"] == true
+            && v.inputs["filter-query"].read(cx).value().is_empty()
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn update_notice(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    assert_eq!(data(cx, &view)["view"]["update"], Value::Null);
+    // Nothing offered: apply_update only says so.
+    action(cx, &view, json!("apply_update"), None);
+    assert_eq!(data(cx, &view)["view"]["update"], Value::Null);
+    assert_eq!(data(cx, &view)["view"]["notice"]["error"], true);
+
+    let dir =
+        std::env::temp_dir().join(format!("babysit-app-window-update-{}", std::process::id()));
+    let staged = crate::update::Staged {
+        build: 99,
+        version: "0.1.99".into(),
+        app: dir.join("missing/babysit.app"),
+    };
+    view.update(cx, |v, cx| {
+        v.offer_update(dir.join("babysit.app"), staged, cx)
+    });
+    let u = data(cx, &view)["view"]["update"].clone();
+    assert_eq!(
+        u,
+        json!({"version": "0.1.99", "state": "ready", "ready": true, "installing": false,
+            "failed": false, "toast": true, "error": null})
+    );
+    // The install fails (no staged app, no bundle): the notice says why and
+    // offers it again; nothing quits.
+    action(cx, &view, json!("apply_update"), None);
+    settle(cx, &view, "the failed install", |v, _| {
+        v.data()["view"]["update"]["state"] == "failed"
+    });
+    let u = data(cx, &view)["view"]["update"].clone();
+    assert_eq!(u["installing"], false);
+    assert_eq!(u["failed"], true);
+    assert!(u["error"].as_str().is_some_and(|e| !e.is_empty()), "{u}");
+}
+
+/// The babysit menu's items: name and whether it is disabled.
+fn app_menu(cx: &mut VisualTestContext) -> Vec<(String, bool)> {
+    cx.update(|_, cx| {
+        let menus = cx.get_menus().expect("menus");
+        menus
+            .iter()
+            .filter(|m| m.name == "babysit")
+            .flat_map(|m| &m.items)
+            .filter_map(|i| match i {
+                gpui_kit::OwnedMenuItem::Action { name, disabled, .. } => {
+                    Some((name.to_string(), *disabled))
+                }
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// Whether the window handles `action` now (macOS enables a menu item
+/// only then).
+fn available(cx: &mut VisualTestContext, action: &dyn gpui_kit::Action) -> bool {
+    cx.update(|window, cx| window.is_action_available(action, cx))
+}
+
+/// The update toast floats at the top center over the content; its
+/// Restart to Update runs `apply_update` (shown failing in the toast), its
+/// close button hides it for that build while the app menu's Restart to
+/// Update item stays and retries, and a newer build shows it again. No
+/// sidebar notice is drawn.
+#[gpui_kit::test]
+fn update_toast(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    let bounds = |cx: &mut VisualTestContext, id: &str| {
+        cx.update(|window, _| find(window, &[], &id.to_owned().into()).map(|e| e.bounds()))
+    };
+    let click = |cx: &mut VisualTestContext, id: &str| {
+        let b = bounds(cx, id).unwrap_or_else(|| panic!("{id} is drawn"));
+        cx.simulate_click(b.center(), gpui_kit::Modifiers::none());
+        redraw(cx, &view);
+    };
+    redraw(cx, &view);
+    assert!(
+        bounds(cx, "update-toast").is_none(),
+        "no toast without an update"
+    );
+    // Dismissing with nothing offered only says so.
+    action(cx, &view, json!("dismiss_update"), None);
+    assert_eq!(data(cx, &view)["view"]["notice"]["error"], true);
+
+    let dir = std::env::temp_dir().join(format!("babysit-app-window-toast-{}", std::process::id()));
+    let offer = |cx: &mut VisualTestContext, build: u64| {
+        let staged = crate::update::Staged {
+            build,
+            version: format!("0.1.{build}"),
+            app: dir.join("missing/babysit.app"),
+        };
+        let bundle = dir.join("missing/bundle/babysit.app");
+        view.update(cx, |v, cx| v.offer_update(bundle, staged, cx));
+        redraw(cx, &view);
+    };
+    offer(cx, 99);
+    let toast = bounds(cx, "update-toast").expect("the toast is drawn");
+    let window = cx.update(|window, _| window.bounds());
+    // Under the title bar, centered in the window.
+    assert!(
+        f32::from(toast.top()) >= crate::style::TITLEBAR_HEIGHT,
+        "{toast:?}"
+    );
+    let center = f32::from(toast.center().x);
+    let middle = f32::from(window.size.width) / 2.;
+    assert!((center - middle).abs() < 1., "{center} vs {middle}");
+    for id in ["update-toast-restart", "update-toast-dismiss"] {
+        let b = bounds(cx, id).unwrap_or_else(|| panic!("{id} is drawn"));
+        assert!(toast.contains(&b.center()), "{id} inside the toast");
+    }
+    // No notice in the sidebar; the app menu offers it.
+    assert!(bounds(cx, "sidebar-update").is_none());
+    assert!(
+        app_menu(cx).contains(&("Restart to Update (0.1.99)…".into(), false)),
+        "{:?}",
+        app_menu(cx)
+    );
+    assert!(available(cx, &super::keys::RestartToUpdate));
+
+    // Restart to Update runs apply_update: the install fails (nothing is
+    // staged) and the toast says so, still offering it.
+    click(cx, "update-toast-restart");
+    settle(cx, &view, "the failed install", |v, _| {
+        v.data()["view"]["update"]["failed"] == true
+    });
+    redraw(cx, &view);
+    let failed = bounds(cx, "update-toast").expect("the toast stays");
+    // A second line: the error under the title.
+    assert!(failed.size.height > toast.size.height, "{failed:?}");
+    assert!(
+        bounds(cx, "update-toast-restart").is_some(),
+        "retrying is offered"
+    );
+
+    // The close button hides the toast; the update stays offered in the
+    // app menu, whose item retries (failing again, shown in the toast).
+    click(cx, "update-toast-dismiss");
+    assert_eq!(data(cx, &view)["view"]["update"]["toast"], false);
+    assert!(bounds(cx, "update-toast").is_none(), "dismissed");
+    assert_eq!(data(cx, &view)["view"]["update"]["version"], "0.1.99");
+    assert!(app_menu(cx).contains(&("Restart to Update (0.1.99)…".into(), false)));
+    assert!(available(cx, &super::keys::RestartToUpdate));
+    // The menu item runs apply_update: it fails again, and the toast
+    // shows the error again.
+    view.update(cx, |v, _| {
+        if let Some(u) = &mut v.update {
+            u.state = super::UpdateState::Failed("stale".into());
+        }
+    });
+    cx.dispatch_action(super::keys::RestartToUpdate);
+    settle(cx, &view, "the failed retry", |v, _| {
+        v.data()["view"]["update"]["failed"] == true
+            && v.data()["view"]["update"]["error"] != "stale"
+    });
+    redraw(cx, &view);
+    assert!(bounds(cx, "update-toast").is_some(), "the error shows");
+    // While installing: Installing Update…, disabled, not handled.
+    view.update(cx, |v, cx| {
+        if let Some(u) = &mut v.update {
+            u.state = super::UpdateState::Installing;
+        }
+        v.update_changed(cx);
+    });
+    redraw(cx, &view);
+    let menu = app_menu(cx);
+    assert!(
+        menu.contains(&("Installing Update…".into(), true)),
+        "{menu:?}"
+    );
+    assert!(!menu.iter().any(|(n, _)| n.starts_with("Restart to Update")));
+    assert!(!available(cx, &super::keys::RestartToUpdate));
+    view.update(cx, |v, cx| {
+        if let Some(u) = &mut v.update {
+            u.state = super::UpdateState::Ready;
+        }
+        v.update_changed(cx);
+    });
+    click(cx, "update-toast-dismiss");
+    // The same build offered again stays dismissed; a newer one shows.
+    offer(cx, 99);
+    assert!(bounds(cx, "update-toast").is_none(), "still dismissed");
+    offer(cx, 100);
+    assert!(bounds(cx, "update-toast").is_some(), "a newer build shows");
+    assert_eq!(data(cx, &view)["view"]["update"]["toast"], true);
+}
+
+/// babysit > Check for Updates… is always there: disabled without an
+/// update checker (not a release app bundle), else it asks for a check at
+/// once, is disabled while it runs, and its result shows in a toast (up to
+/// date, an error) or as the offered update.
+#[gpui_kit::test]
+fn check_for_updates(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    let drawn = |cx: &mut VisualTestContext, id: &str| {
+        redraw(cx, &view);
+        cx.update(|window, _| find(window, &[], &id.to_owned().into()).is_some())
+    };
+    let check_item = |cx: &mut VisualTestContext| {
+        app_menu(cx)
+            .into_iter()
+            .find(|(n, _)| n == "Check for Updates…")
+            .map(|(_, disabled)| disabled)
+    };
+    // Not a release bundle: there, disabled, and nothing happens.
+    view.update(cx, |v, cx| v.update_changed(cx));
+    assert_eq!(check_item(cx), Some(true));
+    assert!(!available(cx, &super::keys::CheckForUpdates));
+    assert_eq!(data(cx, &view)["view"]["update_check"], Value::Null);
+
+    let (checker, requests) = crate::update::Checker::channel();
+    view.update(cx, |v, cx| v.watch_updates(checker, cx));
+    redraw(cx, &view);
+    assert_eq!(check_item(cx), Some(false));
+    assert!(available(cx, &super::keys::CheckForUpdates));
+    cx.dispatch_action(super::keys::CheckForUpdates);
+    assert_eq!(requests.try_recv(), Ok(crate::update::Request::CheckNow));
+    assert_eq!(data(cx, &view)["view"]["update_check"]["checking"], true);
+    assert!(!drawn(cx, "update-check-toast"), "no toast while checking");
+    assert_eq!(check_item(cx), Some(true));
+    assert!(!available(cx, &super::keys::CheckForUpdates));
+
+    let dir = std::env::temp_dir().join(format!("babysit-app-window-check-{}", std::process::id()));
+    let bundle = dir.join("missing/bundle/babysit.app");
+    let report = |cx: &mut VisualTestContext, r: crate::update::Report| {
+        let bundle = bundle.clone();
+        view.update(cx, |v, cx| v.update_reported(bundle, r, cx));
+        redraw(cx, &view);
+    };
+    // Up to date: a toast says so; its ✕ closes it.
+    report(
+        cx,
+        crate::update::Report::UpToDate {
+            version: "0.1.50".into(),
+        },
+    );
+    let c = data(cx, &view)["view"]["update_check"].clone();
+    assert_eq!(c["up_to_date"], true, "{c}");
+    assert_eq!(c["version"], "0.1.50");
+    assert!(drawn(cx, "update-check-toast"));
+    assert_eq!(check_item(cx), Some(false));
+    action(cx, &view, json!("dismiss_update"), None);
+    assert_eq!(data(cx, &view)["view"]["update_check"], Value::Null);
+    assert!(!drawn(cx, "update-check-toast"));
+
+    // An error: shown in the toast.
+    cx.dispatch_action(super::keys::CheckForUpdates);
+    report(cx, crate::update::Report::Failed("offline".into()));
+    assert!(drawn(cx, "update-check-toast"));
+    assert_eq!(data(cx, &view)["view"]["update_check"]["error"], "offline");
+
+    // An update: offered as usual (toast and menu item), the check's
+    // toast gone.
+    cx.dispatch_action(super::keys::CheckForUpdates);
+    let staged = crate::update::Staged {
+        build: 51,
+        version: "0.1.51".into(),
+        app: dir.join("missing/babysit.app"),
+    };
+    report(cx, crate::update::Report::Ready(staged));
+    assert_eq!(data(cx, &view)["view"]["update_check"], Value::Null);
+    assert_eq!(data(cx, &view)["view"]["update"]["toast"], true);
+    assert!(drawn(cx, "update-toast"));
+    assert!(app_menu(cx).contains(&("Restart to Update (0.1.51)…".into(), false)));
+    // Its toast closed, checking again with nothing newer shows the
+    // offered update again rather than "up to date".
+    action(cx, &view, json!("dismiss_update"), None);
+    assert!(!drawn(cx, "update-toast"));
+    cx.dispatch_action(super::keys::CheckForUpdates);
+    report(
+        cx,
+        crate::update::Report::UpToDate {
+            version: "0.1.50".into(),
+        },
+    );
+    assert_eq!(data(cx, &view)["view"]["update_check"], Value::Null);
+    assert!(drawn(cx, "update-toast"));
+    assert_eq!(requests.try_iter().count(), 3);
+}
+
+#[gpui_kit::test]
+fn rename_sheet(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    settle(cx, &view, "the list", |v, _| {
+        v.data()["sessions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|r| r["id"] == "s1"))
+    });
+    let row = |cx: &mut VisualTestContext| {
+        data(cx, &view)["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "s1")
+            .cloned()
+            .unwrap()
+    };
+
+    // Opened for a row; Cancel closes it without renaming.
+    let r = row(cx);
+    action(cx, &view, json!("begin_rename"), Some(r));
+    let d = data(cx, &view);
+    assert_eq!(d["view"]["rename"]["id"], "s1");
+    assert_eq!(d["view"]["rename"]["label"], "s1");
+    assert_eq!(d["view"]["rename"]["title"], Value::Null);
+    action(cx, &view, json!("cancel_rename"), None);
+    assert_eq!(data(cx, &view)["view"]["rename"], Value::Null);
+    assert!(fake.log(|l| l.titles.is_empty()));
+
+    // Renaming closes the sheet, sets the title, and the row shows it.
+    let r = row(cx);
+    action(cx, &view, json!("begin_rename"), Some(r));
+    action(
+        cx,
+        &view,
+        json!({"name": "rename_session", "host": "local", "session": "s1", "value": "  Fix the build  "}),
+        None,
+    );
+    assert_eq!(data(cx, &view)["view"]["rename"], Value::Null);
+    settle(cx, &view, "the new label", |v, _| {
+        v.data()["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "s1" && r["label"] == "Fix the build")
+    });
+    assert_eq!(
+        fake.log(|l| l.titles.clone()),
+        [(SessionRef::new("local", "s1"), Some("Fix the build".into()))]
+    );
+    // The sheet starts from the current title.
+    let r = row(cx);
+    action(cx, &view, json!("begin_rename"), Some(r));
+    assert_eq!(data(cx, &view)["view"]["rename"]["title"], "Fix the build");
+
+    // An empty title removes it: the row shows the id again.
+    action(
+        cx,
+        &view,
+        json!({"name": "rename_session", "host": "local", "session": "s1", "value": " "}),
+        None,
+    );
+    settle(cx, &view, "the id label", |v, _| {
+        v.data()["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "s1" && r["label"] == "s1")
+    });
+    assert_eq!(
+        fake.log(|l| l.titles.last().cloned()),
+        Some((SessionRef::new("local", "s1"), None))
+    );
+}
+
+/// ⌘. is the Stop Run button's `shortcut` in the default definition: it
+/// aborts only while the button is shown (`$.session.can_abort`), and the
+/// abort names the open session (the engine refuses one for another
+/// session). On a read-only session it sends nothing (no "abort not sent"
+/// notice in the transcript).
+#[gpui_kit::test]
+fn abort_key_follows_can_abort(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    let abort = |cx: &mut VisualTestContext| {
+        redraw(cx, &view);
+        cx.simulate_keystrokes("cmd-.");
+        cx.run_until_parked();
+    };
+    let refused = |cx: &mut VisualTestContext| {
+        data(cx, &view)["current"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["text"].as_str().is_some_and(|t| t.contains("abort")))
+    };
+    // A read-only session (a running pi subagent): nothing to abort, and
+    // nothing refused.
+    let d = data(cx, &view);
+    let sub = d["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["pi_rpc"] == true)
+        .cloned()
+        .expect("a pi subagent row");
+    action(cx, &view, json!("open_session"), Some(sub.clone()));
+    settle(cx, &view, "the subagent", |v, _| {
+        v.data()["session"]["id"] == sub["id"]
+    });
+    view.update(cx, |v, cx| {
+        // Even with a (stale) run shown.
+        std::rc::Rc::make_mut(&mut v.data)["current"]["streaming"] = json!(true);
+        cx.notify();
+    });
+    abort(cx);
+    assert!(!refused(cx), "{:#}", data(cx, &view)["current"]["items"]);
+
+    live_s1(cx, &view, &fake);
+    let aborts = || fake.log(|l| l.writes.iter().filter(|w| w["type"] == "abort").count());
+    // No run: nothing to abort.
+    abort(cx);
+    // A stale `streaming` alone does not abort either.
+    view.update(cx, |v, cx| {
+        let d = std::rc::Rc::make_mut(&mut v.data);
+        d["current"]["streaming"] = json!(true);
+        d["session"]["can_abort"] = json!(false);
+        cx.notify();
+    });
+    abort(cx);
+    // A run: ⌘. aborts it.
+    fake.output(&json!({"type": "agent_start"}));
+    settle(cx, &view, "the run", |v, _| {
+        v.data()["session"]["can_abort"] == true
+    });
+    abort(cx);
+    settle(cx, &view, "the abort", |_, _| aborts() >= 1);
+    assert_eq!(aborts(), 1, "only the abort while it could abort");
+    assert!(!refused(cx));
+}
+
+/// Esc in the composer (when there is nothing to dismiss; the composer's
+/// `keys`), ⌘. (the button's `shortcut`) and the Interrupt button
+/// interrupt the run as pi does: `clear_queue`, then
+/// `abort`, and the queued texts go back to the composer before its text,
+/// the cursor at the end. ⌥↑ takes them back without aborting.
+#[gpui_kit::test]
+fn interrupt_puts_the_queue_back_in_the_composer(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::Position;
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    live_s1(cx, &view, &fake);
+    redraw(cx, &view);
+    let count = |ty: &str| fake.log(|l| l.writes.iter().filter(|w| w["type"] == ty).count());
+    // pi answers the last clear_queue.
+    let answer = |steering: Value, follow_up: Value| {
+        let id = fake.log(|l| {
+            l.writes
+                .iter()
+                .rev()
+                .find(|w| w["type"] == "clear_queue")
+                .map(|w| w["id"].clone())
+                .unwrap()
+        });
+        fake.output(
+            &json!({"type": "response", "command": "clear_queue", "id": id,
+            "success": true, "data": {"steering": steering, "followUp": follow_up}}),
+        );
+    };
+
+    // No run: Esc interrupts nothing.
+    assert!(focused(cx, &view, "input"));
+    cx.simulate_keystrokes("escape");
+    redraw(cx, &view);
+    assert_eq!(count("clear_queue") + count("abort"), 0);
+
+    fake.output(&json!({"type": "agent_start"}));
+    settle(cx, &view, "the run", |v, _| {
+        v.data()["session"]["can_abort"] == true
+    });
+    // A sheet is open: Esc closes it and interrupts nothing.
+    action(
+        cx,
+        &view,
+        json!({"name": "begin_new_session", "host": "local"}),
+        None,
+    );
+    redraw(cx, &view);
+    cx.simulate_keystrokes("escape");
+    redraw(cx, &view);
+    assert_eq!(data(cx, &view)["view"]["new_session"], Value::Null);
+    assert_eq!(count("clear_queue") + count("abort"), 0);
+    // The Filter has focus: Esc there does not interrupt either.
+    cx.simulate_keystrokes("cmd-f");
+    redraw(cx, &view);
+    cx.simulate_keystrokes("escape");
+    redraw(cx, &view);
+    assert_eq!(count("clear_queue") + count("abort"), 0);
+
+    // Esc in the composer: clear_queue, then abort; the texts come back
+    // before the draft.
+    let input = view.read_with(cx, |v, _| v.inputs["input"].clone());
+    cx.update(|window, cx| input.update(cx, |s, cx| s.focus(window, cx)));
+    set_input(cx, &view, "input", "draft");
+    cx.simulate_keystrokes("escape");
+    settle(cx, &view, "the interrupt", |_, _| {
+        count("clear_queue") == 1 && count("abort") == 1
+    });
+    let order: Vec<Value> = fake.log(|l| {
+        l.writes
+            .iter()
+            .map(|w| w["type"].clone())
+            .filter(|t| t == "clear_queue" || t == "abort")
+            .collect()
+    });
+    assert_eq!(order, [json!("clear_queue"), json!("abort")]);
+    answer(json!(["one"]), json!(["two\nlines"]));
+    settle(cx, &view, "the restored texts", |v, cx| {
+        v.inputs["input"].read(cx).value() == "one\n\ntwo\nlines\n\ndraft"
+    });
+    view.read_with(cx, |v, cx| {
+        assert_eq!(
+            v.inputs["input"].read(cx).cursor_position(),
+            Position::new(5, 5)
+        )
+    });
+
+    // ⌥↑: clear_queue only.
+    set_input(cx, &view, "input", "");
+    cx.simulate_keystrokes("alt-up");
+    settle(cx, &view, "the dequeue", |_, _| count("clear_queue") == 2);
+    answer(json!(["three"]), json!([]));
+    settle(cx, &view, "the dequeued text", |v, cx| {
+        v.inputs["input"].read(cx).value() == "three"
+    });
+    assert_eq!(count("abort"), 1);
+    // Nothing queued: said so, the text stays.
+    cx.simulate_keystrokes("alt-up");
+    settle(cx, &view, "the second dequeue", |_, _| {
+        count("clear_queue") == 3
+    });
+    answer(json!([]), json!([]));
+    settle(cx, &view, "the notice", |v, _| {
+        v.local_notice.as_deref() == Some("No queued messages to restore")
+    });
+    assert_eq!(input_text(cx, &view, "input"), "three");
+
+    // The Interrupt button and ⌘. do the same as Esc.
+    action(cx, &view, json!("abort"), None);
+    settle(cx, &view, "the button's interrupt", |_, _| {
+        count("clear_queue") == 4 && count("abort") == 2
+    });
+    answer(json!(["four"]), json!([]));
+    settle(cx, &view, "the button's texts", |v, cx| {
+        v.inputs["input"].read(cx).value() == "four\n\nthree"
+    });
+    cx.simulate_keystrokes("cmd-.");
+    settle(cx, &view, "⌘.'s interrupt", |_, _| {
+        count("clear_queue") == 5 && count("abort") == 3
+    });
+    answer(json!([]), json!(["five"]));
+    settle(cx, &view, "⌘.'s texts", |v, cx| {
+        v.inputs["input"].read(cx).value() == "five\n\nfour\n\nthree"
+    });
+}
+
+/// A patch that does not apply makes the window subscribe again: the next
+/// snapshot replaces its copy of the data model.
+#[gpui_kit::test]
+fn a_bad_patch_resubscribes(cx: &mut TestAppContext) {
+    use babysit_app_core::engine::{Event, Op};
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    let sessions = data(cx, &view)["sessions"].clone();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            // The window's copy diverged from the engine's.
+            std::rc::Rc::make_mut(&mut v.data)
+                .as_object_mut()
+                .unwrap()
+                .remove("sessions");
+            let rev = v.rev + 1;
+            let ops = vec![Op::Splice {
+                path: "/sessions".into(),
+                start: 0,
+                delete: 1,
+                insert: vec![],
+            }];
+            let header = v.header.clone();
+            v.apply_events(vec![Event::Patch { rev, ops, header }], window, cx);
+        })
+    });
+    settle(cx, &view, "a fresh snapshot", |v, _| {
+        v.data()["sessions"] == sessions
+    });
+}
+
+/// When the engine's event stream ends, the notice says the engine stopped.
+#[gpui_kit::test]
+fn an_ended_event_stream_is_shown(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            let (tx, rx) = mpsc::unbounded();
+            drop(tx);
+            v.follow_events(rx, window, cx);
+        })
+    });
+    settle(cx, &view, "the notice", |v, _| {
+        v.data()["view"]["notice"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("engine stopped"))
+    });
+}
+
+/// A deck session the app controls has its composer while it runs (also
+/// while not connected) and a note instead once it ended (here its row says
+/// it died): ⌘., Esc and ⌥↑ then write nothing.
+#[gpui_kit::test]
+fn an_ended_deck_session_has_no_composer(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    let shown = |cx: &mut VisualTestContext, id: &str| {
+        view.read_with(cx, |v, _| {
+            let mut out = Vec::new();
+            super::layout::shown_nodes(
+                &v.definition.layout,
+                babysit_app_core::ui::path::Scope::new(v.data()),
+                &mut out,
+            );
+            out.iter().any(|n| n.id == id)
+        })
+    };
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "local", "session": "s1"}),
+        None,
+    );
+    settle(cx, &view, "connecting", |v, _| {
+        v.data()["session"]["status"] == "connecting"
+    });
+    redraw(cx, &view);
+    assert!(shown(cx, "input") && shown(cx, "not-connected-text"));
+    assert!(!shown(cx, "session-ended"));
+    live_s1(cx, &view, &fake);
+    fake.output(&json!({"type": "agent_start"}));
+    settle(cx, &view, "the run", |v, _| {
+        v.data()["session"]["can_abort"] == true
+    });
+    redraw(cx, &view);
+    assert!(shown(cx, "input") && shown(cx, "abort"));
+    assert!(!shown(cx, "read-only-note"));
+
+    // s1 dies during the run.
+    {
+        let mut rows = fake.rows.lock().unwrap();
+        let row = rows.iter_mut().find(|r| r.id == "s1").unwrap();
+        let mut raw = row.raw.clone();
+        raw["status"] = json!("dead");
+        *row = SessionInfo::from_value(raw).unwrap();
+    }
+    fake.changed("local");
+    settle(cx, &view, "s1 exited", |v, _| {
+        v.data()["session"]["status"] == "exited"
+    });
+    redraw(cx, &view);
+    let d = data(cx, &view);
+    assert_eq!(d["session"]["writable"], false);
+    assert_eq!(d["session"]["can_abort"], false);
+    assert!(!shown(cx, "input") && !shown(cx, "abort"));
+    assert!(shown(cx, "session-ended") && !shown(cx, "read-only-pi"));
+    let writes = fake.log(|l| l.writes.len());
+    for key in ["cmd-.", "escape", "alt-up"] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+    }
+    assert_eq!(fake.log(|l| l.writes.len()), writes);
+}
+
+/// Opens `s1` and makes it live: its composer is enabled.
+fn live_s1(cx: &mut VisualTestContext, view: &Entity<WindowView>, fake: &Fake) {
+    action(
+        cx,
+        view,
+        json!({"name": "open_session", "host": "local", "session": "s1"}),
+        None,
+    );
+    settle(cx, view, "connecting", |_, _| {
+        fake.log(|l| l.writes.iter().any(|w| w["type"] == "get_messages"))
+    });
+    fake.sync();
+    settle(cx, view, "live", |v, _| {
+        v.data()["session"]["connected"] == true
+    });
+}
+
+/// Whether textarea `id` has keyboard focus.
+fn focused(cx: &mut VisualTestContext, view: &Entity<WindowView>, id: &str) -> bool {
+    let state = view.read_with(cx, |v, _| v.inputs[id].clone());
+    use gpui_kit::Focusable as _;
+    cx.update(|window, cx| state.read(cx).focus_handle(cx).is_focused(window))
+}
+
+/// Draws a frame (the view keeps the composer's focus as it renders).
+fn redraw(cx: &mut VisualTestContext, view: &Entity<WindowView>) {
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn the_composer_keeps_focus(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    live_s1(cx, &view, &fake);
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "input"), "after opening a session");
+
+    // Focus on the window itself (a click outside text fields, a closed
+    // sheet): the composer takes it back, and typed keys reach it.
+    cx.update(|window, cx| view.update(cx, |v, cx| window.focus(&v.focus_handle, cx)));
+    cx.simulate_keystrokes("h i");
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "input"));
+    assert_eq!(input_text(cx, &view, "input"), "hi");
+
+    // The Filter keeps focus while the user is in it.
+    cx.simulate_keystrokes("cmd-f");
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "filter-query"));
+    assert!(!focused(cx, &view, "input"));
+
+    // A sheet's field has focus while the sheet is open; Esc closes it and
+    // the composer has focus again.
+    action(
+        cx,
+        &view,
+        json!({"name": "begin_new_session", "host": "local"}),
+        None,
+    );
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "new-cwd"));
+    cx.simulate_keystrokes("escape");
+    redraw(cx, &view);
+    assert_eq!(data(cx, &view)["view"]["new_session"], Value::Null);
+    assert!(focused(cx, &view, "input"));
+    // Cancel (a button or a click outside the sheet) does the same.
+    action(
+        cx,
+        &view,
+        json!({"name": "begin_new_session", "host": "local"}),
+        None,
+    );
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "new-cwd"));
+    action(cx, &view, json!("cancel_new_session"), None);
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "input"));
+}
+
+#[gpui_kit::test]
+fn readline_keys_in_the_composer(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    live_s1(cx, &view, &fake);
+    redraw(cx, &view);
+    cx.simulate_input("ls -la /tmp");
+    // ⌃W cuts the word before the cursor; ⌃Y puts it back.
+    cx.simulate_keystrokes("ctrl-w");
+    assert_eq!(input_text(cx, &view, "input"), "ls -la ");
+    cx.simulate_keystrokes("ctrl-y");
+    assert_eq!(input_text(cx, &view, "input"), "ls -la /tmp");
+    // ⌥F, ⌃K: cut to the end of the line from after the first word.
+    cx.simulate_keystrokes("home alt-f ctrl-k");
+    assert_eq!(input_text(cx, &view, "input"), "ls");
+    // ⌃Y: the cut text at the end again.
+    cx.simulate_keystrokes("end ctrl-y");
+    assert_eq!(input_text(cx, &view, "input"), "ls -la /tmp");
+    // ⌃D: delete forward.
+    cx.simulate_keystrokes("left left ctrl-d backspace right");
+    assert_eq!(input_text(cx, &view, "input"), "ls -la /p");
+    // ⌃U: cut to the start of the line.
+    cx.simulate_keystrokes("ctrl-u");
+    assert_eq!(input_text(cx, &view, "input"), "");
+    cx.simulate_keystrokes("ctrl-y");
+    assert_eq!(input_text(cx, &view, "input"), "ls -la /p");
+    // ⌥B moves back a word.
+    cx.simulate_keystrokes("alt-b alt-b");
+    cx.simulate_input("X");
+    let t = input_text(cx, &view, "input");
+    assert_ne!(t, "ls -la /pX");
+    assert_eq!(t.replace('X', ""), "ls -la /p");
+    // GPUI Kit's own readline keys (macOS only): ⌃E, ⌃B, ⌃H, ⌃A, ⌃F.
+    #[cfg(target_os = "macos")]
+    {
+        set_input(cx, &view, "input", "one two");
+        cx.simulate_keystrokes("ctrl-e ctrl-b ctrl-h");
+        assert_eq!(input_text(cx, &view, "input"), "one to");
+        cx.simulate_keystrokes("ctrl-a ctrl-f ctrl-k");
+        assert_eq!(input_text(cx, &view, "input"), "o");
+    }
+    // ⇧Return and ⌥Return insert line breaks; Return sends.
+    set_input(cx, &view, "input", "p");
+    cx.simulate_keystrokes("end shift-enter");
+    cx.simulate_input("two");
+    cx.simulate_keystrokes("alt-enter");
+    cx.simulate_input("three");
+    assert_eq!(input_text(cx, &view, "input"), "p\ntwo\nthree");
+    cx.simulate_keystrokes("enter");
+    settle(cx, &view, "the cleared composer", |v, cx| {
+        v.inputs["input"].read(cx).value().is_empty()
+    });
+    let prompts: Vec<Value> = fake.log(|l| {
+        l.writes
+            .iter()
+            .filter(|w| w["type"] == "prompt")
+            .cloned()
+            .collect()
+    });
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["message"], "p\ntwo\nthree");
+    assert!(focused(cx, &view, "input"), "after sending");
+}
+
+#[test]
+fn kill_ranges() {
+    use super::editing::{Kill, kill_range};
+    let t = "one two  \nthree";
+    assert_eq!(kill_range(t, 4, Kill::ToLineEnd), 4..9);
+    // At the end of a line: the line break.
+    assert_eq!(kill_range(t, 9, Kill::ToLineEnd), 9..10);
+    assert_eq!(kill_range(t, t.len(), Kill::ToLineEnd), t.len()..t.len());
+    assert_eq!(kill_range(t, 13, Kill::ToLineStart), 10..13);
+    assert_eq!(kill_range(t, 10, Kill::ToLineStart), 9..10);
+    assert_eq!(kill_range(t, 0, Kill::ToLineStart), 0..0);
+    // The word before the cursor and the spaces after it.
+    assert_eq!(kill_range(t, 9, Kill::WordBackward), 4..9);
+    assert_eq!(kill_range(t, 3, Kill::WordBackward), 0..3);
+    assert_eq!(kill_range("日本 語", 10, Kill::WordBackward), 7..10);
+}
+
+#[test]
+fn dropped_paths_are_shell_words() {
+    use super::editing::paths_text;
+    use std::path::PathBuf;
+    let paths = [
+        PathBuf::from("/tmp/a.png"),
+        PathBuf::from("/Users/me/My Shots/b c.png"),
+        PathBuf::from("/tmp/it's.txt"),
+        PathBuf::from("/tmp/日本語.md"),
+    ];
+    assert_eq!(
+        paths_text(&paths),
+        r"/tmp/a.png '/Users/me/My Shots/b c.png' '/tmp/it'\''s.txt' /tmp/日本語.md"
+    );
+}
+
+#[gpui_kit::test]
+fn dropped_files_go_into_the_composer(cx: &mut TestAppContext) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, point, px};
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    redraw(cx, &view);
+    set_input(cx, &view, "input", "look at");
+    // Dropped onto the transcript (the `main` column), not the sidebar.
+    let paths = ExternalPaths(
+        [
+            std::path::PathBuf::from("/tmp/shot 1.png"),
+            std::path::PathBuf::from("/tmp/b.txt"),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let at = point(px(700.), px(200.));
+    cx.simulate_event(FileDropEvent::Entered {
+        position: at,
+        paths,
+    });
+    cx.simulate_event(FileDropEvent::Pending { position: at });
+    cx.simulate_event(FileDropEvent::Submit { position: at });
+    cx.run_until_parked();
+    // At the cursor: `set_value` left it at the start.
+    let text = input_text(cx, &view, "input");
+    assert_eq!(text, "'/tmp/shot 1.png' /tmp/b.txt look at");
+    assert!(focused(cx, &view, "input"));
+    // Dropped onto the sidebar: nothing.
+    let paths = ExternalPaths([std::path::PathBuf::from("/tmp/c")].into_iter().collect());
+    let at = point(px(100.), px(200.));
+    cx.simulate_event(FileDropEvent::Entered {
+        position: at,
+        paths,
+    });
+    cx.simulate_event(FileDropEvent::Submit { position: at });
+    cx.run_until_parked();
+    assert_eq!(input_text(cx, &view, "input"), text);
+}
+
+#[gpui_kit::test]
+fn image_preview_opens_and_closes(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    live_s1(cx, &view, &fake);
+    redraw(cx, &view);
+    let image = std::sync::Arc::new(gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Png,
+        Vec::new(),
+    ));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_preview(image, Some((40., 20.)), window, cx)
+        })
+    });
+    redraw(cx, &view);
+    view.read_with(cx, |v, _| assert!(v.preview_open()));
+    // Typing does not reach the composer behind the sheet.
+    cx.simulate_keystrokes("x");
+    assert_eq!(input_text(cx, &view, "input"), "");
+    cx.simulate_keystrokes("escape");
+    redraw(cx, &view);
+    view.read_with(cx, |v, _| assert!(!v.preview_open()));
+    assert!(focused(cx, &view, "input"));
+}
+
+#[gpui_kit::test]
+fn text_size_steps_and_is_saved(cx: &mut TestAppContext) {
+    use crate::style::TextSize;
+    let dir = std::env::temp_dir().join(format!("babysit-app-text-size-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("window.json");
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    view.update(cx, |v, _| {
+        v.keep_window_state(path.clone(), Default::default())
+    });
+    live_s1(cx, &view, &fake);
+    redraw(cx, &view);
+    let size = |cx: &mut VisualTestContext| cx.update(|_, cx| TextSize::global(cx).0);
+    cx.simulate_keystrokes("cmd-= cmd-=");
+    assert_eq!(size(cx), 15.);
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["text_size"], 15.);
+    cx.simulate_keystrokes("cmd--");
+    assert_eq!(size(cx), 14.);
+    cx.simulate_keystrokes("cmd-0");
+    assert_eq!(size(cx), 13.);
+    // The default is not written.
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(saved.get("text_size").is_none(), "{saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The window writes only `$.view`: its copy of `$` without `view` is the
+/// engine's, whatever its sheets and notices show.
+#[gpui_kit::test]
+fn the_window_writes_only_view(cx: &mut TestAppContext) {
+    use babysit_app_core::engine::Method;
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    // A sheet, a notice of the window's own, and the rename sheet.
+    action(
+        cx,
+        &view,
+        json!({"name": "begin_new_session", "host": "local"}),
+        None,
+    );
+    action(
+        cx,
+        &view,
+        json!({"name": "set_view", "value": "{{ $.input.nope }}"}),
+        None,
+    );
+    let d = data(cx, &view);
+    assert_eq!(d["view"]["new_session"]["host"], "local");
+    assert_eq!(d["view"]["notice"]["error"], true);
+    assert_eq!(d["view"]["ui"]["status"], "ok");
+    let engine = view.read_with(cx, |v, _| v.engine.clone().unwrap());
+    settle(cx, &view, "the engine's `$`", |v, _| {
+        let mut mine = v.data().clone();
+        mine.as_object_mut().unwrap().remove("view");
+        let theirs = futures::executor::block_on(engine.call(Method::State)).unwrap();
+        mine == theirs
+    });
+    for k in ["ui", "input"] {
+        assert!(
+            data(cx, &view).get(k).is_none(),
+            "`$.{k}` in the window's copy"
+        );
+    }
+    for k in ["new_session", "rename", "update"] {
+        assert!(data(cx, &view)["deck"].get(k).is_none(), "`$.deck.{k}`");
+    }
+    // The header names the open session, as `$` does.
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.header.session, Some(SessionRef::new("local", "s1")));
+    });
+}
+
+/// ⌘N and ⌘F are the default definition's keys: ⌘N opens the New Session
+/// sheet for the open session's host (`shortcuts`), ⌘F focuses the Filter
+/// (its textarea's `shortcut`), and File > New Session… runs ⌘N.
+#[gpui_kit::test]
+fn definition_keys(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    let def = crate::definition::builtin();
+    assert_eq!(super::keys::new_session_key(&def).as_deref(), Some("cmd-n"));
+    let mut keys = super::keys::definition_keys(&def);
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "alt-up",
+            "cmd-.",
+            "cmd-[",
+            "cmd-]",
+            "cmd-down",
+            "cmd-f",
+            "cmd-left",
+            "cmd-n",
+            "cmd-right",
+            "cmd-up",
+            "escape"
+        ]
+    );
+    redraw(cx, &view);
+    cx.simulate_keystrokes("cmd-n");
+    redraw(cx, &view);
+    assert_eq!(data(cx, &view)["view"]["new_session"]["host"], "local");
+    assert!(focused(cx, &view, "new-cwd"));
+    cx.simulate_keystrokes("escape");
+    live_s1(cx, &view, &fake);
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "input"));
+    cx.simulate_keystrokes("cmd-f");
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "filter-query"));
+    // The File menu's item without a key in the definition runs the action.
+    action(cx, &view, json!("cancel_new_session"), None);
+    cx.dispatch_action(super::NewSessionSheet);
+    redraw(cx, &view);
+    assert_eq!(data(cx, &view)["view"]["new_session"]["host"], "local");
+}
+
+/// File > New Session… shows ⌘N from launch: the app sets the menus
+/// before a window exists, and macOS takes an item's key from the keymap
+/// at that moment (the first binding of the item's action).
+#[gpui_kit::test]
+fn new_session_menu_item_has_its_key_at_launch(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        super::set_menus(&crate::definition::builtin(), cx);
+        let menus = cx.get_menus().expect("menus");
+        let action = menus
+            .iter()
+            .filter(|m| m.name == "File")
+            .flat_map(|m| &m.items)
+            .find_map(|i| match i {
+                gpui_kit::OwnedMenuItem::Action { name, action, .. } if name == "New Session…" => {
+                    Some(action.boxed_clone())
+                }
+                _ => None,
+            })
+            .expect("File > New Session…");
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let binding = keymap
+            .bindings_for_action(action.as_ref())
+            .next()
+            .expect("New Session… has no key binding when the menus are set");
+        let [k] = binding.keystrokes() else {
+            panic!("one keystroke");
+        };
+        let k = k.inner();
+        assert_eq!(k.key, "n");
+        assert!(k.modifiers.platform && !k.modifiers.shift && !k.modifiers.alt);
+    });
+}
+
+/// Every key the window binds itself (and GPUI Kit's text fields) is one a
+/// definition cannot bind (`babysit_app_core::ui::shortcut::RESERVED`), but for
+/// GPUI Kit's code editor keys, which the window's textareas do not handle
+/// (a key they do not handle goes on to the window's binding), and the
+/// text field keys a definition's binding goes before
+/// (`shortcut::TEXT_FIELD_KEYS`: the caret keys only while the field is
+/// empty, see `session_history_and_keys`). macOS only:
+/// GPUI Kit binds other keys elsewhere (ctrl for cmd), and the app is a Mac
+/// app.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn window_keys_cannot_be_bound_by_a_definition(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        super::bind_keys(cx);
+    });
+    let keys: Vec<String> = cx.update(|cx| {
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        keymap
+            .bindings()
+            .filter(|b| b.action().name() != "babysit_app::DefinitionKey")
+            .flat_map(|b| {
+                b.keystrokes()
+                    .iter()
+                    .map(|k| {
+                        let k = k.inner();
+                        let m = &k.modifiers;
+                        let mut parts = Vec::new();
+                        for (on, name) in [
+                            (m.control, "ctrl"),
+                            (m.alt, "alt"),
+                            (m.shift, "shift"),
+                            (m.platform, "cmd"),
+                        ] {
+                            if on {
+                                parts.push(name.to_owned());
+                            }
+                        }
+                        parts.push(k.key.clone());
+                        parts.join("-")
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    });
+    assert!(keys.contains(&"cmd-q".to_owned()), "{keys:?}");
+    let text_field = |k: &str| babysit_app_core::ui::shortcut::TEXT_FIELD_KEYS.contains(&k);
+    let bindable: Vec<&String> = keys
+        .iter()
+        .filter(|k| babysit_app_core::ui::shortcut::parse(k).is_ok())
+        .filter(|k| !["cmd-.", "cmd-f", "shift-cmd-f"].contains(&k.as_str()) && !text_field(k))
+        .collect();
+    assert!(bindable.is_empty(), "a definition could bind {bindable:?}");
+    // A textarea's `keys` may also take Esc: the composer's goes before the
+    // window's Dismiss (which it leaves to while anything is open) and GPUI
+    // Kit's field Escape.
+    let bindable: Vec<&String> = keys
+        .iter()
+        .filter(|k| babysit_app_core::ui::shortcut::parse_focused(k).is_ok())
+        .filter(|k| {
+            !["cmd-.", "cmd-f", "shift-cmd-f", "escape"].contains(&k.as_str()) && !text_field(k)
+        })
+        .collect();
+    // GPUI Kit's text fields do bind them (else the window would not need
+    // to go first).
+    for k in babysit_app_core::ui::shortcut::TEXT_FIELD_KEYS {
+        assert!(keys.iter().any(|b| b == k), "{k} is not a text field key");
+    }
+    assert!(
+        bindable.is_empty(),
+        "a textarea's keys could bind {bindable:?}"
+    );
+}
+
+/// A sheet that opens focuses its `focus` textarea with the textarea's
+/// `value` selected: the rename sheet starts from the title, the New
+/// Session sheet empty.
+#[gpui_kit::test]
+fn opening_a_sheet_sets_and_focuses_its_field(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    set_input(cx, &view, "new-cwd", "left over");
+    action(
+        cx,
+        &view,
+        json!({"name": "begin_new_session", "host": "local"}),
+        None,
+    );
+    redraw(cx, &view);
+    assert!(focused(cx, &view, "new-cwd"));
+    assert_eq!(input_text(cx, &view, "new-cwd"), "");
+    action(cx, &view, json!("cancel_new_session"), None);
+    let row = json!({"kind": "session", "host": "local", "id": "s2", "title": "Fix the build"});
+    action(cx, &view, json!("begin_rename"), Some(row));
+    redraw(cx, &view);
+    let d = data(cx, &view);
+    assert_eq!(d["view"]["rename"]["label"], "Fix the build");
+    assert!(focused(cx, &view, "rename-title"));
+    assert_eq!(input_text(cx, &view, "rename-title"), "Fix the build");
+    let selected = view.read_with(cx, |v, cx| {
+        v.inputs["rename-title"].read(cx).selected_range()
+    });
+    assert_eq!(selected, 0.."Fix the build".len(), "typing replaces it");
+    // Typing in the open sheet is not undone by later frames.
+    set_input(cx, &view, "rename-title", "New");
+    redraw(cx, &view);
+    assert_eq!(input_text(cx, &view, "rename-title"), "New");
+}
+
+/// A virtual list's `on_reach_start` runs when its first item is drawn
+/// (the transcript's `load_earlier`): through the definition and the
+/// header, not the engine's `earlier` row; not again before the engine
+/// answers; nothing while the header says there is nothing to load.
+#[gpui_kit::test]
+fn reaching_the_start_runs_the_lists_action(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    fake.output(&json!({"type": "message_end", "message": {"role": "user",
+        "content": [{"type": "text", "text": "hello"}]}}));
+    settle(cx, &view, "an item", |v, _| {
+        v.list_item_count("transcript") > 0
+    });
+    // Nothing earlier: nothing runs.
+    redraw(cx, &view);
+    view.read_with(cx, |v, _| {
+        assert!(!v.lists["transcript"].reach_pending);
+        assert_eq!(v.data()["view"]["notice"], Value::Null);
+    });
+    // The header says there is (for a session this window does not show as
+    // open, so `load_earlier` fails and says so): drawing the first item
+    // runs it, once.
+    view.update(cx, |v, cx| {
+        v.header.can_load_earlier = true;
+        v.header.session = None;
+        cx.notify();
+    });
+    redraw(cx, &view);
+    let notice = data(cx, &view)["view"]["notice"]["text"].clone();
+    assert_eq!(notice, "load_earlier: no session is open");
+    // With the open session: sent to the engine, and not again until it
+    // answered.
+    view.update(cx, |v, cx| {
+        v.header.session = Some(SessionRef::new("local", "s1"));
+        cx.notify();
+    });
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.reach_start("transcript", window, cx);
+            assert!(v.lists["transcript"].reach_pending);
+            v.reach_start("transcript", window, cx);
+        })
+    });
+    settle(cx, &view, "the answer", |v, _| {
+        !v.lists["transcript"].reach_pending
+    });
+    // A list without the action runs nothing.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.reach_start("sessions", window, cx);
+            assert!(!v.lists["sessions"].reach_pending);
+        })
+    });
+}
+
+/// Opens deck session `id` and makes it live: its composer is enabled.
+fn live(cx: &mut VisualTestContext, view: &Entity<WindowView>, fake: &Fake, id: &str) {
+    let syncs = || {
+        fake.log(|l| {
+            l.writes
+                .iter()
+                .filter(|w| w["type"] == "get_messages")
+                .count()
+        })
+    };
+    let before = syncs();
+    action(
+        cx,
+        view,
+        json!({"name": "open_session", "host": "local", "session": id}),
+        None,
+    );
+    settle(cx, view, "connecting", |_, _| syncs() > before);
+    fake.sync();
+    settle(cx, view, "live", |v, _| {
+        v.data()["session"]["id"] == id && v.data()["session"]["connected"] == true
+    });
+    redraw(cx, view);
+}
+
+/// The open session's id.
+fn shown(cx: &mut VisualTestContext, view: &Entity<WindowView>) -> String {
+    data(cx, view)["session"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// `$.view.history`: (`can_go_back`, `can_go_forward`), what the Back and
+/// Forward buttons' `disabled` read.
+fn can_go(cx: &mut VisualTestContext, view: &Entity<WindowView>) -> (bool, bool) {
+    let h = data(cx, view)["view"]["history"].clone();
+    (h["can_go_back"] == true, h["can_go_forward"] == true)
+}
+
+/// Gives the engine time to act on a key that should do nothing to the
+/// open session.
+fn idle(cx: &mut VisualTestContext) {
+    for _ in 0..10 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cx.run_until_parked();
+}
+
+/// The history of sessions shown and its keys (the default definition):
+/// ⌘← / ⌘[ go back and ⌘→ / ⌘] forward; ⌘↑ / ⌘↓ open the sidebar's row
+/// above or below. In a text field with text the ⌘ arrows move the caret
+/// instead; ⌘[ and ⌘] still go. Sessions no longer listed are skipped.
+#[gpui_kit::test]
+fn session_history_and_keys(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    fake.rows.lock().unwrap().push(
+        SessionInfo::from_value(json!({"id": "s3", "host": "local", "namespace": "pi-rpc",
+            "state": "running", "started_at": "2020-01-01T00:00:00Z",
+            "cmd": ["pi", "--mode", "rpc"]}))
+        .unwrap(),
+    );
+    let (view, cx) = open_window(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    assert_eq!(can_go(cx, &view), (false, false));
+    live(cx, &view, &fake, "s1");
+    assert_eq!(can_go(cx, &view), (false, false));
+    live(cx, &view, &fake, "s2");
+    live(cx, &view, &fake, "s3");
+    assert_eq!(can_go(cx, &view), (true, false));
+
+    // The composer has focus and is empty: ⌘← goes back.
+    assert!(focused(cx, &view, "input"));
+    cx.simulate_keystrokes("cmd-left");
+    settle(cx, &view, "back to s2", |v, _| {
+        v.data()["session"]["id"] == "s2"
+    });
+    assert_eq!(can_go(cx, &view), (true, true));
+    fake.sync();
+    settle(cx, &view, "s2 live", |v, _| {
+        v.data()["session"]["connected"] == true
+    });
+    redraw(cx, &view);
+
+    // With text, the ⌘ arrows move the caret and the session stays.
+    assert!(focused(cx, &view, "input"));
+    set_input(cx, &view, "input", "hello");
+    let cursor = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, cx| v.inputs["input"].read(cx).cursor())
+    };
+    // (GPUI Kit binds the caret keys to ⌘ only on macOS.)
+    let mac = cfg!(target_os = "macos");
+    cx.simulate_keystrokes("cmd-left");
+    idle(cx);
+    if mac {
+        assert_eq!(cursor(cx), 0);
+    }
+    cx.simulate_keystrokes("cmd-right");
+    idle(cx);
+    if mac {
+        assert_eq!(cursor(cx), 5);
+    }
+    cx.simulate_keystrokes("cmd-up");
+    cx.simulate_keystrokes("cmd-down");
+    idle(cx);
+    assert_eq!(shown(cx, &view), "s2");
+    assert_eq!(can_go(cx, &view), (true, true));
+    assert_eq!(input_text(cx, &view, "input"), "hello");
+
+    // ⌘[ and ⌘] go even so (and indent nothing).
+    cx.simulate_keystrokes("cmd-[");
+    settle(cx, &view, "back to s1", |v, _| {
+        v.data()["session"]["id"] == "s1"
+    });
+    assert_eq!(can_go(cx, &view), (false, true));
+    cx.simulate_keystrokes("cmd-]");
+    settle(cx, &view, "forward to s2", |v, _| {
+        v.data()["session"]["id"] == "s2"
+    });
+    cx.simulate_keystrokes("cmd-]");
+    settle(cx, &view, "forward to s3", |v, _| {
+        v.data()["session"]["id"] == "s3"
+    });
+    assert_eq!(can_go(cx, &view), (true, false));
+    assert_eq!(input_text(cx, &view, "input"), "hello");
+    set_input(cx, &view, "input", "");
+
+    // The buttons' actions do the same.
+    action(cx, &view, json!("go_back"), None);
+    settle(cx, &view, "back to s2", |v, _| {
+        v.data()["session"]["id"] == "s2"
+    });
+    action(cx, &view, json!("go_forward"), None);
+    settle(cx, &view, "forward to s3", |v, _| {
+        v.data()["session"]["id"] == "s3"
+    });
+
+    // ⌘↑ and ⌘↓: the sidebar's rows above and below (each a visit).
+    let rows: Vec<String> = data(cx, &view)["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "session")
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .collect();
+    // Same start time: by id.
+    let at = rows.iter().position(|r| r == "s3").unwrap();
+    assert_eq!(rows[at - 2..=at], ["s1", "s2", "s3"], "{rows:?}");
+    cx.simulate_keystrokes("cmd-up");
+    settle(cx, &view, "the row above", |v, _| {
+        v.data()["session"]["id"] == "s2"
+    });
+    cx.simulate_keystrokes("cmd-down");
+    settle(cx, &view, "s3 again", |v, _| {
+        v.data()["session"]["id"] == "s3"
+    });
+    // History: s1 s2 s3 s2 s3.
+    action(cx, &view, json!("go_back"), None);
+    settle(cx, &view, "back to s2", |v, _| {
+        v.data()["session"]["id"] == "s2"
+    });
+    action(cx, &view, json!("go_forward"), None);
+    settle(cx, &view, "forward to s3", |v, _| {
+        v.data()["session"]["id"] == "s3"
+    });
+
+    // A session no longer listed is skipped (and dropped): without s2,
+    // Back from s3 reaches s1 (s1 s3 s3 merge into s1 s3).
+    fake.rows
+        .lock()
+        .unwrap()
+        .retain(|r| !(r.host == "local" && r.id == "s2"));
+    fake.changed("local");
+    settle(cx, &view, "the shorter list", |v, _| {
+        !v.header.listed.contains(&SessionRef::new("local", "s2"))
+    });
+    action(cx, &view, json!("go_back"), None);
+    settle(cx, &view, "back past the gone ones", |v, _| {
+        v.data()["session"]["id"] == "s1"
+    });
+    assert_eq!(can_go(cx, &view), (false, true));
+
+    // A read-only session has no composer: the hidden one gives up focus,
+    // so the keys still reach the window.
+    redraw(cx, &view);
+    let row = data(cx, &view)["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "session" && r["read_only"] == true)
+        .cloned()
+        .expect("a read-only row");
+    action(cx, &view, json!("open_session"), Some(row.clone()));
+    settle(cx, &view, "the read-only session", |v, _| {
+        v.data()["session"]["id"] == row["id"]
+    });
+    redraw(cx, &view);
+    assert!(!focused(cx, &view, "input"));
+    cx.simulate_keystrokes("cmd-left");
+    settle(cx, &view, "back to s1", |v, _| {
+        v.data()["session"]["id"] == "s1"
+    });
+}
+
+/// The built-in dialog template: a text field per dialog item (prefilled
+/// from the item), whose Return and Submit answer with that dialog's text,
+/// and a button per select option; the fields go with their items.
+#[gpui_kit::test]
+fn dialogs_answer_with_their_own_fields(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "local", "session": "s1"}),
+        None,
+    );
+    settle(cx, &view, "connecting", |_, _| {
+        fake.log(|l| l.writes.iter().any(|w| w["type"] == "get_messages"))
+    });
+    fake.sync();
+    for request in [
+        json!({"type": "extension_ui_request", "id": "i1", "method": "input", "title": "Name?"}),
+        json!({"type": "extension_ui_request", "id": "e1", "method": "editor", "title": "Notes",
+            "prefill": "draft"}),
+        json!({"type": "extension_ui_request", "id": "p1", "method": "select", "title": "Env?",
+            "options": ["staging", "production"]}),
+    ] {
+        fake.output(&request);
+    }
+    // One per dialog item, shown or not (the select's is hidden).
+    settle(cx, &view, "a text field per dialog", |v, _| {
+        v.item_inputs.len() == 3
+    });
+    let dialog = |cx: &mut VisualTestContext, id: &str| {
+        data(cx, &view)["current"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["request_id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    let field = |cx: &mut VisualTestContext, id: &str| {
+        let key = crate::interpret::item_key(&dialog(cx, id));
+        let element = format!("transcript-{key}-ext-text");
+        let state = view.read_with(cx, |v, _| v.item_inputs[&element].state.clone());
+        (element, state)
+    };
+    let (_, editor) = field(cx, "e1");
+    assert_eq!(
+        cx.update(|_, cx| editor.read(cx).value().to_string()),
+        "draft"
+    );
+    // Return in the input dialog's field sends its text. A click puts
+    // focus in it and the composer does not take it back: typing goes in.
+    let (element, input) = field(cx, "i1");
+    use gpui_kit::Focusable as _;
+    cx.update(|window, cx| input.update(cx, |s, cx| s.focus(window, cx)));
+    redraw(cx, &view);
+    assert!(
+        cx.update(|window, cx| input.read(cx).focus_handle(cx).is_focused(window)),
+        "the dialog's field keeps focus"
+    );
+    assert!(!focused(cx, &view, "input"));
+    cx.simulate_input("Ada");
+    assert_eq!(cx.update(|_, cx| input.read(cx).value().to_string()), "Ada");
+    cx.update(|window, cx| view.update(cx, |v, cx| v.submit_item(&element, window, cx)));
+    // Submit in the editor dialog sends its own text, not the other's.
+    cx.update(|window, cx| editor.update(cx, |s, cx| s.set_value("draft\nmore", window, cx)));
+    let e1 = dialog(cx, "e1");
+    action(
+        cx,
+        &view,
+        json!({"name": "answer_dialog", "value": "{{ $.input.ext-text }}"}),
+        Some(e1),
+    );
+    // A select option's button runs with its choice.
+    let choice = dialog(cx, "p1")["choices"][1].clone();
+    action(
+        cx,
+        &view,
+        json!({"name": "answer_dialog", "value": "{{ item.value }}"}),
+        Some(choice),
+    );
+    settle(cx, &view, "the answers", |_, _| {
+        fake.log(|l| {
+            l.writes
+                .iter()
+                .filter(|w| w["type"] == "extension_ui_response")
+                .count()
+                == 3
+        })
+    });
+    let answers: Vec<Value> = fake.log(|l| {
+        l.writes
+            .iter()
+            .filter(|w| w["type"] == "extension_ui_response")
+            .cloned()
+            .collect()
+    });
+    assert_eq!(
+        answers,
+        [
+            json!({"type": "extension_ui_response", "id": "i1", "value": "Ada"}),
+            json!({"type": "extension_ui_response", "id": "e1", "value": "draft\nmore"}),
+            json!({"type": "extension_ui_response", "id": "p1", "value": "production"}),
+        ]
+    );
+    settle(cx, &view, "answered", |v, _| {
+        v.data()["session"]["needs_attention"] == false
+    });
+    // A hot reload changes what Return in a field there already does (its
+    // text stays).
+    fake.output(
+        &json!({"type": "extension_ui_request", "id": "i2", "method": "input", "title": "Again?"}),
+    );
+    settle(cx, &view, "the new field", |v, _| v.item_inputs.len() == 4);
+    let (element, again) = field(cx, "i2");
+    cx.update(|window, cx| again.update(cx, |s, cx| s.set_value("kept", window, cx)));
+    let reloaded = babysit_app_core::ui::DEFAULT_DEFINITION.replace(
+        r#""submit": { "name": "answer_dialog", "value": "{{ $.input.ext-text }}" }"#,
+        r#""submit": { "name": "answer_dialog", "cancelled": true }"#,
+    );
+    assert_ne!(reloaded, babysit_app_core::ui::DEFAULT_DEFINITION);
+    let definition = babysit_app_core::ui::check(&reloaded).definition.unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_definition(definition, Vec::new(), window, cx);
+            v.submit_item(&element, window, cx)
+        })
+    });
+    assert_eq!(
+        cx.update(|_, cx| again.read(cx).value().to_string()),
+        "kept"
+    );
+    settle(cx, &view, "the reloaded submit", |_, _| {
+        fake.log(|l| {
+            l.writes.iter().any(|w| {
+                *w == json!({"type": "extension_ui_response", "id": "i2", "cancelled": true})
+            })
+        })
+    });
+    // Another session: its items, and their fields, go.
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "local", "session": "s2"}),
+        None,
+    );
+    settle(cx, &view, "no fields", |v, _| {
+        v.data()["session"]["id"] == "s2" && v.item_inputs.is_empty()
+    });
+}
+
+/// A read-only pi session looks like a deck session with the same
+/// transcript: the header, the transcript, the extension widgets and the
+/// status line have the same data and are drawn in the same places. Only
+/// the composer row is a note instead, drawn over the composer's room.
+/// (A dialog's answer controls, which write, are not compared: a
+/// read-only session shows what the dialog offers instead.)
+#[gpui_kit::test]
+fn a_read_only_session_looks_like_a_deck_session(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    let fake = Fake::new();
+    {
+        // A subagent with the deck session's title.
+        let mut rows = fake.rows.lock().unwrap();
+        rows.push(
+            SessionInfo::from_value(json!({"id": "sub1", "host": "local",
+                "namespace": "pi/parent", "title": "Same", "state": "running",
+                "started_at": "2020-01-01T00:00:00Z", "cmd": ["pi", "--mode", "rpc"]}))
+            .unwrap(),
+        );
+        let s1 = rows.iter_mut().find(|r| r.id == "s1").unwrap();
+        let mut raw = s1.raw.clone();
+        raw["title"] = json!("Same");
+        *s1 = SessionInfo::from_value(raw).unwrap();
+    }
+    let (view, cx) = open_window(cx, &fake, None);
+    action(
+        cx,
+        &view,
+        json!({"name": "set_filter", "field": "kinds", "value": "deck,pi_rpc"}),
+        None,
+    );
+    // The same output; the responses answer the deck driver's commands
+    // (its ids) or the subagent's parent.
+    let print = |fake: &Fake, ids: Option<(Value, Value)>| {
+        let (state_id, stats_id) = ids.unwrap_or((json!("parent-1"), json!("parent-2")));
+        for line in [
+            json!({"type": "message_end", "message": {"role": "user",
+                "content": [{"type": "text", "text": "hello"}]}}),
+            json!({"type": "message_end", "message": {"role": "assistant",
+                "content": [{"type": "text", "text": "hi there"}], "stopReason": "stop",
+                "model": "claude-x", "provider": "anthropic",
+                "usage": {"input": 10, "output": 20, "cacheRead": 50_000, "cacheWrite": 100}}}),
+            json!({"type": "extension_ui_request", "id": "w1", "method": "setWidget",
+                "widgetKey": "a", "widgetLines": ["widget above"]}),
+            json!({"type": "extension_ui_request", "id": "w2", "method": "setWidget",
+                "widgetKey": "b", "widgetLines": ["below 1", "below 2"],
+                "widgetPlacement": "belowEditor"}),
+            json!({"type": "extension_ui_request", "id": "w3", "method": "setStatus",
+                "statusKey": "s", "statusText": "status text"}),
+            json!({"type": "response", "command": "get_state", "id": state_id, "success": true,
+                "data": {"model": {"id": "claude-x", "provider": "anthropic", "reasoning": true,
+                    "contextWindow": 200_000}, "thinkingLevel": "high", "isStreaming": false}}),
+            json!({"type": "response", "command": "get_session_stats", "id": stats_id,
+                "success": true, "data": {"tokens": {"input": 10, "output": 20,
+                    "cacheRead": 50_000, "cacheWrite": 100}, "cost": 0.25,
+                    "contextUsage": {"contextWindow": 200_000, "percent": 25.07}}}),
+        ] {
+            fake.output(&line);
+        }
+    };
+    let ready = |v: &WindowView, _: &App| {
+        v.data()["current"]["footer"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("25.1%/200k"))
+            && v.data()["current"]["items"]
+                .as_array()
+                .is_some_and(|i| i.iter().any(|i| i["kind"] == "assistant"))
+    };
+    // Where the window draws the parts of the view (containers are found by
+    // node id), and the transcript items by kind, in order.
+    type Drawn = Vec<(String, Option<gpui_kit::Bounds<gpui_kit::Pixels>>)>;
+    let drawn = |cx: &mut VisualTestContext| -> Drawn {
+        redraw(cx, &view);
+        let d = data(cx, &view);
+        let mut ids: Vec<(String, String)> = [
+            "header",
+            "header-titles",
+            "transcript-area",
+            "composer-area",
+            "composer",
+            "read-only-note",
+            "status-line",
+        ]
+        .iter()
+        .map(|id| (id.to_string(), id.to_string()))
+        .collect();
+        for item in d["current"]["items"].as_array().unwrap() {
+            let (kind, key) = (item["kind"].as_str().unwrap(), &item["key"]);
+            ids.push((kind.to_owned(), format!("transcript-{key}-{kind}")));
+        }
+        cx.update(|window, _| {
+            ids.into_iter()
+                .map(|(name, id)| {
+                    let b = find(window, &[], &id.into()).map(|e| e.bounds());
+                    (name, b)
+                })
+                .collect()
+        })
+    };
+
+    live_s1(cx, &view, &fake);
+    let id_of = |ty: &str| {
+        fake.log(|l| {
+            l.writes
+                .iter()
+                .rev()
+                .find(|w| w["type"] == ty)
+                .map(|w| w["id"].clone())
+                .unwrap()
+        })
+    };
+    print(
+        &fake,
+        Some((id_of("get_state"), id_of("get_session_stats"))),
+    );
+    settle(cx, &view, "the deck session's output", ready);
+    let deck = drawn(cx);
+    let deck_data = data(cx, &view);
+
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "local", "session": "sub1"}),
+        None,
+    );
+    settle(cx, &view, "the subagent", |v, _| {
+        v.data()["session"]["id"] == "sub1" && v.data()["session"]["status"] == "live"
+    });
+    print(&fake, None);
+    settle(cx, &view, "the subagent's output", ready);
+    let sub = drawn(cx);
+    let sub_data = data(cx, &view);
+
+    // The same data for the header and the footer.
+    for key in [
+        "/session/kind_label",
+        "/session/status_text",
+        "/session/label",
+        "/session/title",
+        "/session/host_label",
+        "/current/stats",
+        "/current/footer",
+        "/current/extension",
+        "/current/streaming",
+        "/current/queue",
+    ] {
+        assert_eq!(deck_data.pointer(key), sub_data.pointer(key), "{key}");
+    }
+    assert_eq!(
+        sub_data["current"]["stats"]["line"],
+        "↑10 ↓20 R50k W100 CH99.8% $0.250 25.1%/200k (auto)  claude-x • high"
+    );
+    assert_eq!(
+        sub_data["current"]["extension"]["widgets_above_text"],
+        "widget above"
+    );
+
+    // Everything is in the same place; the note is where the composer row
+    // was, and as high.
+    let at = |all: &Drawn, name: &str| {
+        all.iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, b)| *b)
+            .unwrap_or_else(|| panic!("{name} is not drawn: {all:#?}"))
+    };
+    assert_eq!(at(&deck, "composer"), at(&sub, "read-only-note"));
+    let same = |all: &Drawn| {
+        all.iter()
+            .filter(|(n, _)| n != "composer" && n != "read-only-note")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert!(same(&deck).iter().all(|(_, b)| b.is_some()), "{deck:#?}");
+    assert_eq!(same(&deck), same(&sub));
+    assert!(deck.iter().any(|(n, _)| n == "assistant"));
+}
+
+/// A window without an engine, on `definition` (the built-in one when
+/// `None`).
+fn bare_window(
+    cx: &mut TestAppContext,
+    definition: Option<babysit_app_core::ui::Definition>,
+) -> (Entity<WindowView>, &mut VisualTestContext) {
+    cx.update(gpui_kit::init);
+    let definition = definition.unwrap_or_else(crate::definition::builtin);
+    cx.add_window_view(|window, cx| WindowView::new(definition, None, window, cx))
+}
+
+/// Applies engine events as if they came from the engine.
+fn events(
+    cx: &mut VisualTestContext,
+    view: &Entity<WindowView>,
+    events: Vec<babysit_app_core::engine::Event>,
+) {
+    cx.update(|window, cx| view.update(cx, |v, cx| v.apply_events(events, window, cx)));
+}
+
+fn snapshot(data: Value, session: &str) -> babysit_app_core::engine::Event {
+    let header = babysit_app_core::engine::SessionHeader {
+        session: Some(SessionRef::new("local", session)),
+        ..Default::default()
+    };
+    babysit_app_core::engine::Event::Snapshot {
+        rev: 1,
+        data,
+        header,
+    }
+}
+
+fn patch(
+    ops: Vec<babysit_app_core::engine::Op>,
+    session: &str,
+    prepended: i64,
+) -> babysit_app_core::engine::Event {
+    let header = babysit_app_core::engine::SessionHeader {
+        session: Some(SessionRef::new("local", session)),
+        prepended,
+        ..Default::default()
+    };
+    babysit_app_core::engine::Event::Patch {
+        rev: 2,
+        ops,
+        header,
+    }
+}
+
+fn splice(
+    path: &str,
+    start: usize,
+    delete: usize,
+    insert: Vec<Value>,
+) -> babysit_app_core::engine::Op {
+    babysit_app_core::engine::Op::Splice {
+        path: path.into(),
+        start,
+        delete,
+        insert,
+    }
+}
+
+fn rows(keys: std::ops::Range<u64>, text: &str) -> Vec<Value> {
+    keys.map(|k| json!({"key": k, "kind": "raw", "text": format!("{text}{k}")}))
+        .collect()
+}
+
+fn scroll(cx: &mut VisualTestContext, view: &Entity<WindowView>, list: &str, ix: usize, y: f32) {
+    view.read_with(cx, |v, _| {
+        v.lists[list].state.scroll_to(gpui_kit::ListOffset {
+            item_ix: ix,
+            offset_in_item: gpui_kit::px(y),
+        })
+    });
+}
+
+fn scroll_top(cx: &mut VisualTestContext, view: &Entity<WindowView>, list: &str) -> (usize, f32) {
+    view.read_with(cx, |v, _| {
+        let top = v.lists[list].state.logical_scroll_top();
+        (top.item_ix, f32::from(top.offset_in_item))
+    })
+}
+
+/// The transcript keeps showing what it showed while items come and go
+/// around it; earlier output loaded above keeps the reading position
+/// (`$.current.prepended`), also on the `earlier` row, which stays first.
+#[gpui_kit::test]
+fn the_transcript_keeps_its_position(cx: &mut TestAppContext) {
+    let (view, cx) = bare_window(cx, None);
+    let earlier = |loading: bool| json!({"key": "earlier", "kind": "earlier", "loading": loading});
+    let mut items = vec![earlier(true)];
+    items.extend(rows(0..300, "t"));
+    events(
+        cx,
+        &view,
+        vec![snapshot(
+            json!({"sessions": [], "current": {"items": items}}),
+            "s1",
+        )],
+    );
+    // An item below goes (an info notice replaced): nothing moves.
+    scroll(cx, &view, "transcript", 100, 3.);
+    events(
+        cx,
+        &view,
+        vec![patch(
+            vec![splice("/current/items", 250, 1, vec![])],
+            "s1",
+            0,
+        )],
+    );
+    assert_eq!(scroll_top(cx, &view, "transcript"), (100, 3.));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.list_item_count("transcript")),
+        300
+    );
+
+    // Earlier output: five items below the `earlier` row.
+    let mut loaded = vec![earlier(false)];
+    loaded.extend(rows(1000..1005, "e"));
+    events(
+        cx,
+        &view,
+        vec![patch(
+            vec![splice("/current/items", 0, 1, loaded.clone())],
+            "s1",
+            5,
+        )],
+    );
+    assert_eq!(scroll_top(cx, &view, "transcript"), (105, 3.));
+    // Shown from the `earlier` row: the items that were below it stay where
+    // they were.
+    scroll(cx, &view, "transcript", 0, 7.);
+    let mut more = vec![earlier(false)];
+    more.extend(rows(2000..2003, "e"));
+    events(
+        cx,
+        &view,
+        vec![patch(vec![splice("/current/items", 0, 1, more)], "s1", 8)],
+    );
+    assert_eq!(scroll_top(cx, &view, "transcript"), (3, 7.));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.list_item_count("transcript"), 308);
+        assert_eq!(
+            *v.lists["transcript"].items,
+            *v.data()["current"]["items"].as_array().unwrap()
+        );
+    });
+}
+
+/// Another session's lists start anew (the transcript at its end, a log
+/// that lost its lines too); the sidebar keeps its place.
+#[gpui_kit::test]
+fn another_session_starts_its_lists_anew(cx: &mut TestAppContext) {
+    let (view, cx) = bare_window(cx, None);
+    let data = json!({"sessions": rows(0..300, "s"), "current": {"items": rows(0..300, "a")},
+        "log": {"lines": rows(0..300, "l")}});
+    events(cx, &view, vec![snapshot(data, "s1")]);
+    scroll(cx, &view, "sessions", 50, 2.);
+    scroll(cx, &view, "transcript", 100, 3.);
+    scroll(cx, &view, "log", 20, 1.);
+    let mut selected = rows(3..4, "s");
+    selected[0]["selected"] = json!(true);
+    events(
+        cx,
+        &view,
+        vec![patch(
+            vec![
+                splice("/sessions", 3, 1, selected),
+                // The other session's items have the same keys.
+                splice("/current/items", 0, 300, rows(0..300, "b")),
+                splice("/log/lines", 0, 300, rows(1000..1300, "m")),
+            ],
+            "s2",
+            0,
+        )],
+    );
+    assert_eq!(scroll_top(cx, &view, "sessions"), (50, 2.));
+    assert_eq!(scroll_top(cx, &view, "transcript"), (300, 0.));
+    assert_eq!(scroll_top(cx, &view, "log"), (300, 0.));
+}
+
+/// A batch with a patch that does not apply and later ones: the lists
+/// follow the data (and the window subscribes again for a snapshot).
+#[gpui_kit::test]
+fn lists_follow_the_data_after_a_bad_patch_in_a_batch(cx: &mut TestAppContext) {
+    let (view, cx) = bare_window(cx, None);
+    events(
+        cx,
+        &view,
+        vec![snapshot(json!({"sessions": rows(0..3, "s")}), "s1")],
+    );
+    events(
+        cx,
+        &view,
+        vec![
+            patch(vec![splice("/sessions", 7, 1, vec![])], "s1", 0),
+            patch(vec![splice("/sessions", 3, 0, rows(3..5, "s"))], "s1", 0),
+        ],
+    );
+    view.read_with(cx, |v, _| {
+        let data = v.data()["sessions"].as_array().unwrap().clone();
+        assert_eq!(data.len(), 5);
+        assert_eq!(*v.lists["sessions"].items, data);
+        assert_eq!(v.list_item_count("sessions"), 5);
+    });
+}
+
+/// A virtual list's `padding` is above its first item and below its last;
+/// `gap` is between items.
+#[gpui_kit::test]
+fn a_virtual_list_is_padded_at_both_ends(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    let definition = babysit_app_core::ui::check(
+        r#"{"version": 1, "layout": {"id": "root", "type": "column", "grow": true, "children": [
+            {"id": "list", "type": "virtual_list", "items": "$.sessions", "padding": 16, "gap": 12}
+        ]}, "templates": [
+            {"name": "row", "match": {"kind": "raw"}, "layout": {"id": "row", "type": "column",
+             "children": [{"id": "t", "type": "text", "text": "{{ item.text }}"}]}}
+        ]}"#,
+    )
+    .definition
+    .unwrap();
+    let (view, cx) = bare_window(cx, Some(definition));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.show_data(json!({"sessions": rows(0..200, "r")}), window, cx)
+        })
+    });
+    redraw(cx, &view);
+    let row = |cx: &mut VisualTestContext, key: u64| {
+        cx.update(|window, _| {
+            find(window, &[], &format!("list-{key}-row").into())
+                .unwrap_or_else(|| panic!("row {key} is drawn"))
+                .bounds()
+        })
+    };
+    let viewport = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| v.lists["list"].state.viewport_bounds())
+    };
+    // Following its tail: at the end.
+    let (last, before) = (row(cx, 199), row(cx, 198));
+    assert!(viewport(cx).size.height > gpui_kit::px(100.));
+    assert_eq!(viewport(cx).bottom() - last.bottom(), gpui_kit::px(16.));
+    assert_eq!(last.top() - before.bottom(), gpui_kit::px(12.));
+    // At the start.
+    scroll(cx, &view, "list", 0, 0.);
+    redraw(cx, &view);
+    assert_eq!(row(cx, 0).top() - viewport(cx).top(), gpui_kit::px(16.));
+    assert_eq!(row(cx, 1).top() - row(cx, 0).bottom(), gpui_kit::px(12.));
+}
+
+/// A second Return before the engine answered sends nothing more, and
+/// text typed after Return stays once the prompt is written.
+#[gpui_kit::test]
+fn a_prompt_is_sent_once_and_text_typed_after_it_stays(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    let prompts = || {
+        fake.log(|l| {
+            l.writes
+                .iter()
+                .filter(|w| w["type"] == "prompt")
+                .map(|w| w["message"].as_str().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    let answered = |v: &WindowView, _: &App| v.prompts_in_flight.is_empty();
+    // Return twice (or Return and Send) before the answer.
+    set_input(cx, &view, "input", "hello");
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.submit("input", window, cx);
+            v.submit("input", window, cx);
+        })
+    });
+    action(
+        cx,
+        &view,
+        json!({"name": "send_prompt", "input": "input"}),
+        None,
+    );
+    settle(cx, &view, "the answer", answered);
+    assert_eq!(input_text(cx, &view, "input"), "");
+    assert_eq!(prompts(), ["hello"]);
+
+    // The next message typed while the prompt is written stays.
+    set_input(cx, &view, "input", "steer left");
+    cx.update(|window, cx| view.update(cx, |v, cx| v.submit("input", window, cx)));
+    set_input(cx, &view, "input", "steer left\nand then right");
+    settle(cx, &view, "the answer", answered);
+    assert_eq!(input_text(cx, &view, "input"), "and then right");
+    // Text replaced meanwhile is left alone.
+    cx.update(|window, cx| view.update(cx, |v, cx| v.submit("input", window, cx)));
+    set_input(cx, &view, "input", "something else");
+    settle(cx, &view, "the answer", answered);
+    assert_eq!(input_text(cx, &view, "input"), "something else");
+    assert_eq!(prompts(), ["hello", "steer left", "and then right"]);
+}
+
+/// A sheet is modal: with the Rename sheet open, the keys of the window
+/// behind it (a button's `shortcut`, `shortcuts`) do nothing.
+#[gpui_kit::test]
+fn keys_do_not_reach_behind_a_sheet(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    live_s1(cx, &view, &fake);
+    fake.output(&json!({"type": "agent_start"}));
+    settle(cx, &view, "the run", |v, _| {
+        v.data()["session"]["can_abort"] == true
+    });
+    action(
+        cx,
+        &view,
+        json!({"name": "begin_rename", "host": "local", "session": "s1"}),
+        None,
+    );
+    redraw(cx, &view);
+    assert_eq!(data(cx, &view)["view"]["rename"]["id"], "s1");
+    // ⌘. (the Interrupt button's), ⌘N and ⌘[ (`shortcuts`).
+    cx.simulate_keystrokes("cmd-. cmd-n cmd-[");
+    idle(cx);
+    let d = data(cx, &view);
+    assert_eq!(d["view"]["rename"]["id"], "s1");
+    assert_eq!(d["view"]["new_session"], Value::Null);
+    assert_eq!(d["session"]["id"], "s1");
+    assert!(fake.log(|l| !l.writes.iter().any(|w| w["type"] == "abort")));
+    // Closed, ⌘. interrupts again.
+    action(cx, &view, json!("cancel_rename"), None);
+    redraw(cx, &view);
+    cx.simulate_keystrokes("cmd-.");
+    settle(cx, &view, "the abort", |_, _| {
+        fake.log(|l| l.writes.iter().any(|w| w["type"] == "abort"))
+    });
+}
+
+/// A hot reload drops the textareas, selects and lists the new layout no
+/// longer has: a removed textarea's text is no longer `$.input`.
+#[gpui_kit::test]
+fn a_reload_drops_the_widgets_of_removed_nodes(cx: &mut TestAppContext) {
+    let definition = |children: &str| {
+        let text = format!(
+            r#"{{"version": 1, "layout": {{"id": "root", "type": "column", "children": [{children}]}},
+            "templates": []}}"#
+        );
+        let checked = babysit_app_core::ui::check(&text);
+        checked
+            .definition
+            .unwrap_or_else(|| panic!("{:#?}", checked.issues))
+    };
+    let all = r#"{"id": "x", "type": "textarea"}, {"id": "y", "type": "textarea"},
+        {"id": "s", "type": "select", "options": "$.hosts"},
+        {"id": "l", "type": "virtual_list", "items": "$.sessions"}"#;
+    let (view, cx) = bare_window(cx, Some(definition(all)));
+    set_input(cx, &view, "x", "draft");
+    let inputs = |cx: &mut VisualTestContext| view.read_with(cx, |v, cx| v.input_values(cx));
+    assert_eq!(inputs(cx)["x"], "draft");
+    let reloaded = definition(r#"{"id": "y", "type": "textarea"}"#);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_definition(reloaded, Vec::new(), window, cx)
+        })
+    });
+    assert_eq!(inputs(cx), json!({"y": ""}));
+    view.read_with(cx, |v, _| {
+        assert!(v.selects.is_empty());
+        assert!(!v.lists.contains_key("l"));
+        let mut subscribed: Vec<&String> = v.widget_subscriptions.keys().collect();
+        subscribed.sort();
+        assert_eq!(subscribed, ["y"]);
+    });
+    // Back again: a new, empty field.
+    let again = definition(all);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.set_definition(again, Vec::new(), window, cx))
+    });
+    assert_eq!(inputs(cx)["x"], "");
+}
+
+/// The bounds are saved once a move or resize has stopped, not at every
+/// step of it.
+#[gpui_kit::test]
+fn window_bounds_are_saved_once_they_settle(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("babysit-app-bounds-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("window.json");
+    let (view, cx) = bare_window(cx, None);
+    view.update(cx, |v, _| {
+        v.keep_window_state(path.clone(), Default::default())
+    });
+    for _ in 0..3 {
+        cx.update(|window, cx| view.update(cx, |v, cx| v.window_bounds_changed(window, cx)));
+        cx.run_until_parked();
+    }
+    assert!(!path.exists());
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(path.exists());
+    view.read_with(cx, |v, _| assert!(v.unsaved_bounds.is_none()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The accent color is read again when the window becomes active, so a
+/// change in System Settings shows without a restart.
+#[gpui_kit::test]
+fn the_accent_color_follows_the_system(cx: &mut TestAppContext) {
+    use crate::style::{Accent, Palette};
+    let (view, cx) = bare_window(cx, None);
+    let before = cx.update(|_, cx| Palette::global(cx).accent);
+    view.update(cx, |v, _| v.read_accent = || Accent::Red);
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert_eq!(v.accent, Accent::Red));
+    assert_ne!(cx.update(|_, cx| Palette::global(cx).accent), before);
+}
+
+/// `$.view` flags of the iOS layout: (`compact`, `hide_list`,
+/// `hide_session`).
+fn pages(cx: &mut VisualTestContext, view: &Entity<WindowView>) -> (bool, bool, bool) {
+    let v = &data(cx, view)["view"];
+    (
+        v["compact"] == true,
+        v["hide_list"] == true,
+        v["hide_session"] == true,
+    )
+}
+
+/// A narrow window on a touch screen shows the list or the session, one at
+/// a time: opening a session shows it, `show_list` goes back, opening it
+/// again shows it again. A wide one shows both. Without touch (the Mac) a
+/// narrow window keeps both.
+#[gpui_kit::test]
+fn a_narrow_touch_window_shows_one_page_at_a_time(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    let redraw = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    };
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(390.), gpui_kit::px(844.)));
+    redraw(cx);
+    assert_eq!(pages(cx, &view), (false, false, false), "the Mac");
+    assert_eq!(data(cx, &view)["view"]["touch"], false);
+
+    view.update(cx, |v, _| v.touch = true);
+    redraw(cx);
+    assert_eq!(pages(cx, &view), (true, false, true), "the list first");
+    let open = json!({"name": "open_session", "host": "local", "session": "s1"});
+    action(cx, &view, open.clone(), None);
+    settle(cx, &view, "the session page", |v, _| {
+        v.data()["view"]["hide_list"] == true && v.data()["view"]["hide_session"] == false
+    });
+    action(cx, &view, json!("show_list"), None);
+    assert_eq!(pages(cx, &view), (true, false, true), "back to the list");
+    action(cx, &view, open, None);
+    assert_eq!(
+        pages(cx, &view),
+        (true, true, false),
+        "the same session again"
+    );
+
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1024.), gpui_kit::px(768.)));
+    redraw(cx);
+    assert_eq!(pages(cx, &view), (false, false, false), "wide: both");
+}
+
+/// The Hosts sheet: `add_host` closes it once the engine took the host
+/// (an empty one keeps it open), and the host is followed.
+#[gpui_kit::test]
+fn hosts_sheet(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    action(cx, &view, json!("begin_hosts"), None);
+    assert_eq!(data(cx, &view)["view"]["hosts_sheet"], true);
+    action(cx, &view, json!({"name": "add_host", "value": " "}), None);
+    settle(cx, &view, "the refusal", |v, _| {
+        v.data()["deck"]["notice"]["error"] == true
+    });
+    assert_eq!(data(cx, &view)["view"]["hosts_sheet"], true, "still open");
+    action(
+        cx,
+        &view,
+        json!({"name": "add_host", "value": "devbox"}),
+        None,
+    );
+    settle(cx, &view, "the sheet closed", |v, _| {
+        v.data()["view"]["hosts_sheet"] == false
+    });
+    settle(cx, &view, "the host", |v, _| {
+        v.data()["deck"]["configured_hosts"] == json!([{"host": "devbox", "label": "devbox"}])
+            && v.data()["hosts"]
+                .as_array()
+                .is_some_and(|h| h.contains(&json!("devbox")))
+    });
+    action(cx, &view, json!("begin_hosts"), None);
+    action(cx, &view, json!("cancel_hosts"), None);
+    assert_eq!(data(cx, &view)["view"]["hosts_sheet"], false);
+}

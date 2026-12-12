@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the distributable nursery DMG for Apple silicon:
+# Builds the distributable babysit DMG for Apple silicon:
 # build -> bundle -> sign (Developer ID, hardened runtime) -> DMG -> sign
 # -> notarize -> staple -> Gatekeeper check.
 #
@@ -7,19 +7,19 @@
 #   scripts/release.sh --unsigned   # local check: ad-hoc app, unsigned DMG
 #   scripts/release.sh --check      # only check that the credentials are set
 #
-# Output: target/release/dist/nursery-<version>-arm64.dmg (with
+# Output: target/release/dist/babysit-app-<version>-arm64.dmg (with
 # "-unsigned" before ".dmg" in --unsigned mode). When GITHUB_OUTPUT is set,
 # the path is also written there as `dmg`.
 #
-# Version: NURSERY_VERSION (CFBundleShortVersionString) and
-# NURSERY_BUILD_NUMBER (CFBundleVersion). Without them: 0.1.<N> and <N>,
+# Version: BABYSIT_APP_VERSION (CFBundleShortVersionString) and
+# BABYSIT_APP_BUILD_NUMBER (CFBundleVersion). Without them: 0.1.<N> and <N>,
 # N = `git rev-list --count HEAD`.
 #
 # Signing, one of:
 #   MACOS_CERTIFICATE (base64 .p12 with the "Developer ID Application"
 #   identity) and MACOS_CERTIFICATE_PASSWORD: imported into a temporary
 #   keychain that is deleted on exit.
-#   NURSERY_SIGN_IDENTITY: an identity already in your keychains (name or
+#   BABYSIT_APP_SIGN_IDENTITY: an identity already in your keychains (name or
 #   SHA-1), for local use.
 # Notarization, one of:
 #   APPLE_API_KEY (base64 .p8), APPLE_API_KEY_ID, APPLE_API_ISSUER_ID
@@ -51,7 +51,7 @@ case "${1:-}" in
   *) usage >&2; exit 2 ;;
 esac
 
-team_id=${NURSERY_TEAM_ID:-4TZUUASNPN}
+team_id=${BABYSIT_APP_TEAM_ID:-4TZUUASNPN}
 
 # --- Credentials (checked before the long build) ----------------------------
 
@@ -60,7 +60,7 @@ set_() { [ -n "${!1:-}" ]; }
 notary=""
 check_credentials() {
   local missing=""
-  if ! set_ NURSERY_SIGN_IDENTITY; then
+  if ! set_ BABYSIT_APP_SIGN_IDENTITY; then
     set_ MACOS_CERTIFICATE || missing="$missing MACOS_CERTIFICATE"
     set_ MACOS_CERTIFICATE_PASSWORD || missing="$missing MACOS_CERTIFICATE_PASSWORD"
   fi
@@ -86,7 +86,7 @@ check_credentials() {
     echo "  For a local, unsigned DMG run: scripts/release.sh --unsigned" >&2
     exit 1
   fi
-  echo "credentials: signing $(set_ NURSERY_SIGN_IDENTITY && echo NURSERY_SIGN_IDENTITY || echo MACOS_CERTIFICATE), notarization $notary"
+  echo "credentials: signing $(set_ BABYSIT_APP_SIGN_IDENTITY && echo BABYSIT_APP_SIGN_IDENTITY || echo MACOS_CERTIFICATE), notarization $notary"
 }
 
 if [ "$mode" != unsigned ]; then
@@ -97,14 +97,14 @@ fi
 [ "$(uname -s)" = Darwin ] || die "macOS only"
 [ "$(uname -m)" = arm64 ] || die "the release is arm64 only; run on Apple silicon"
 
-if ! set_ NURSERY_VERSION; then
+if ! set_ BABYSIT_APP_VERSION; then
   n=$(git rev-list --count HEAD)
-  NURSERY_VERSION=0.1.$n
-  NURSERY_BUILD_NUMBER=${NURSERY_BUILD_NUMBER:-$n}
+  BABYSIT_APP_VERSION=0.1.$n
+  BABYSIT_APP_BUILD_NUMBER=${BABYSIT_APP_BUILD_NUMBER:-$n}
 fi
-NURSERY_BUILD_NUMBER=${NURSERY_BUILD_NUMBER:-$NURSERY_VERSION}
-export NURSERY_VERSION NURSERY_BUILD_NUMBER
-version=$NURSERY_VERSION
+BABYSIT_APP_BUILD_NUMBER=${BABYSIT_APP_BUILD_NUMBER:-$BABYSIT_APP_VERSION}
+export BABYSIT_APP_VERSION BABYSIT_APP_BUILD_NUMBER
+version=$BABYSIT_APP_VERSION
 
 work=$(mktemp -d)
 keychain=""
@@ -125,7 +125,7 @@ trap cleanup EXIT
 create_keychain() {
   [ -n "$keychain" ] && return
   original_keychains=$(security list-keychains -d user | tr '\n' ' ')
-  keychain="$work/nursery-signing.keychain-db"
+  keychain="$work/babysit-app-signing.keychain-db"
   keychain_password=$(openssl rand -hex 24)
   security create-keychain -p "$keychain_password" "$keychain"
   security set-keychain-settings -lut 21600 "$keychain"
@@ -136,8 +136,8 @@ create_keychain() {
 
 identity=""
 setup_identity() {
-  if set_ NURSERY_SIGN_IDENTITY; then
-    identity=$NURSERY_SIGN_IDENTITY
+  if set_ BABYSIT_APP_SIGN_IDENTITY; then
+    identity=$BABYSIT_APP_SIGN_IDENTITY
     return
   fi
   step "Importing the Developer ID certificate into a temporary keychain"
@@ -171,26 +171,26 @@ if [ "$mode" = signed ]; then
   setup_identity
 fi
 
-step "Building nursery.app $version ($NURSERY_BUILD_NUMBER)"
+step "Building babysit.app $version ($BABYSIT_APP_BUILD_NUMBER)"
 scripts/bundle.sh
-app=target/release/bundle/nursery.app
-grep -qw arm64 <<<"$(lipo -archs "$app/Contents/MacOS/nursery")" ||
+app=target/release/bundle/babysit.app
+grep -qw arm64 <<<"$(lipo -archs "$app/Contents/MacOS/babysit-app")" ||
   die "$app is not an arm64 binary"
 
 if [ "$mode" = signed ]; then
   # Hardened runtime, no entitlements: Metal compiles GPUI's shaders in
-  # Apple's own compiler service, and nursery needs no JIT, unsigned
+  # Apple's own compiler service, and the app needs no JIT, unsigned
   # executable memory, DYLD variables or third-party libraries.
-  step "Signing nursery.app (Developer ID, hardened runtime)"
+  step "Signing babysit.app (Developer ID, hardened runtime)"
   codesign --force --options runtime --timestamp --sign "$identity" "$app"
   codesign --verify --deep --strict --verbose=2 "$app"
   details=$(codesign --display --verbose=2 "$app" 2>&1)
   grep -q '^Authority=Developer ID Application:' <<<"$details" ||
-    die "nursery.app is not signed with a Developer ID Application identity"
+    die "babysit.app is not signed with a Developer ID Application identity"
   grep -q "^TeamIdentifier=$team_id\$" <<<"$details" ||
-    die "nursery.app is not signed by team $team_id"
+    die "babysit.app is not signed by team $team_id"
   grep -q 'flags=.*runtime' <<<"$details" ||
-    die "nursery.app lacks the hardened runtime"
+    die "babysit.app lacks the hardened runtime"
 fi
 
 # --- DMG ----------------------------------------------------------------------
@@ -198,20 +198,20 @@ fi
 dist=target/release/dist
 mkdir -p "$dist"
 if [ "$mode" = signed ]; then
-  dmg="$dist/nursery-$version-arm64.dmg"
+  dmg="$dist/babysit-app-$version-arm64.dmg"
 else
-  dmg="$dist/nursery-$version-arm64-unsigned.dmg"
+  dmg="$dist/babysit-app-$version-arm64-unsigned.dmg"
 fi
 rm -f "$dmg"
 
 step "Creating $dmg"
 stage="$work/dmg"
 mkdir -p "$stage"
-ditto "$app" "$stage/nursery.app"
+ditto "$app" "$stage/babysit.app"
 ln -s /Applications "$stage/Applications"
 # hdiutil sometimes fails with "Resource busy" on CI machines; retry.
 for attempt in 1 2 3; do
-  if hdiutil create -volname nursery -srcfolder "$stage" -fs HFS+ \
+  if hdiutil create -volname babysit -srcfolder "$stage" -fs HFS+ \
     -format UDZO -ov "$dmg"; then
     break
   fi
@@ -247,11 +247,11 @@ else
   # call, not for the whole `submit --wait`.
   step "Storing the notarization credentials in the temporary keychain"
   create_keychain
-  xcrun notarytool store-credentials nursery --keychain "$keychain" \
+  xcrun notarytool store-credentials babysit-app --keychain "$keychain" \
     --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
     --password "$APPLE_APP_PASSWORD" >/dev/null ||
     die "could not store the notarization credentials (wrong APPLE_ID, APPLE_TEAM_ID or APPLE_APP_PASSWORD?)"
-  notary_auth=(--keychain-profile nursery --keychain "$keychain")
+  notary_auth=(--keychain-profile babysit-app --keychain "$keychain")
 fi
 
 step "Notarizing the DMG (waits for Apple)"

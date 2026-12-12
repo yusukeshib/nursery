@@ -1,31 +1,31 @@
 # UI definition
 
-The window is described by a JSON UI definition that nursery loads at
+The window is described by a JSON UI definition that the app loads at
 runtime, so agents can change the layout without a rebuild. The full,
-current reference is the JSON Schema printed by `nursery schema` (every node,
+current reference is the JSON Schema printed by `babysit-app schema` (every node,
 prop, action and the data model under `x-data-model`); this page explains how
 the pieces fit.
 
 ## Files and commands
 
-- `~/.config/nursery/ui.json` (or `--ui FILE`). While it does not exist, the
-  built-in default (`crates/nursery-core/src/ui/default.json`) is used.
+- `~/.config/babysit-app/ui.json` (or `--ui FILE`). While it does not exist, the
+  built-in default (`crates/babysit-app-core/src/ui/default.json`) is used.
 - The file is watched. A valid edit applies at once (text, focus and scroll
   are kept by node `id`); an invalid one keeps the last good definition. The
   load status is written next to the file, named after it
-  (`~/.config/nursery/ui.status.json` for `ui.json`).
+  (`~/.config/babysit-app/ui.status.json` for `ui.json`).
 
 ```sh
-nursery schema                      # JSON Schema with the data model
-nursery ui default > ui.json        # the built-in definition
-nursery ui check ui.json --json     # {ok, errors[], warnings[]} with JSON pointers; exit 1 on errors
-nursery ui render ui.json --fixture records.jsonl [--sessions list.json] --out shot.png
-nursery ui render ui.json --live [--session ts://host/ID] --out shot.png
+babysit-app schema                      # JSON Schema with the data model
+babysit-app ui default > ui.json        # the built-in definition
+babysit-app ui check ui.json --json     # {ok, errors[], warnings[]} with JSON pointers; exit 1 on errors
+babysit-app ui render ui.json --fixture records.jsonl [--sessions list.json] --out shot.png
+babysit-app ui render ui.json --live [--session ts://host/ID] --out shot.png
 ```
 
 `ui render` renders offscreen, without a window. With `--fixture` it replays
 recorded session output through the reducer (recorded sessions and session
-lists are in `crates/nursery-core/tests/fixtures/`). With `--live` it reads
+lists are in `crates/babysit-app-core/tests/fixtures/`). With `--live` it reads
 the real babysit hosts with the app's saved filter, opens `--session` and
 renders once every host's list and the session have loaded: what the app
 would show now. It never writes to a session: every session is opened
@@ -94,14 +94,14 @@ refused.
   `answer_dialog` without exactly one answer; the engine refuses an answer
   the method does not take, one to a dialog that no longer waits, and a
   second one while the first is being written (a transcript notice).
-  Dialogs pi asked before nursery attached are found in the output before
+  Dialogs pi asked before the app attached are found in the output before
   it, and those a session was left with pending are kept, and shown too
   (see [architecture.md](architecture.md)). The default template shows the
-  title and message, then, in a session nursery controls and while the
+  title and message, then, in a session the app controls and while the
   dialog is pending, one button per option (select), a text field with
   Submit (input; editor, prefilled), Confirm and Deny (confirm) and
   Cancel, disabled while the session is not `connected`; afterwards how
-  it was answered. A session nursery cannot answer in (read-only, or
+  it was answered. A session the app cannot answer in (read-only, or
   ended) shows the request (its options or prefilled text) and how it
   ended; a read-only one adds "The session's owner answers this
   request."
@@ -110,7 +110,7 @@ refused.
   `needs_attention` is that for the open session, and stays for a running
   session left with a dialog pending until the dialog times out or the
   session, opened again, shows its dialogs (the session list does not say whether a
-  session waits, so a dialog asked in a session nursery has not opened
+  session waits, so a dialog asked in a session the app has not opened
   since does not show). The default sidebar shows an orange dot.
 - **Wrapping rows**: a `row` with `"wrap": true` puts children that do
   not fit on further lines, as inline blocks in text (`gap` spaces them
@@ -127,7 +127,7 @@ refused.
   default and must lie within them (`ui check` reports an error
   otherwise, as for `resizable` on a `scroll`, without a `width` or inside
   a template). The app saves the width by node `id` in
-  `~/.config/nursery/window.json` when a drag ends and applies it at the
+  `~/.config/babysit-app/window.json` when a drag ends and applies it at the
   next start, clamped to the node's limits.
 - **Dropping files**: a `row`, `column` or `scroll` in `layout` can have
   `"drop_files": "<textarea id>"`. Files dropped onto it (e.g. from
@@ -161,7 +161,7 @@ refused.
   `"overlay": true` is drawn over its parent container, filling it, and
   takes no room (or gap) of its own. Together they let one node take
   exactly the room of another: the default definition keeps the
-  composer's row laid out but hidden for a session nursery cannot write
+  composer's row laid out but hidden for a session the app cannot write
   to, and shows the read-only note over it, so the rest of the window
   stays where it is whatever the text size. `ui check` reports either on
   a `scroll`.
@@ -188,7 +188,7 @@ refused.
   spelling: `cmd-shift-k` is `shift-cmd-k`), a `shortcut` inside a
   template, and keys the window keeps: text editing (⌘A/C/V/X/Z, the
   readline ⌃ keys, selection keys), the text size (⌘+, ⌘-, ⌘0), ⌘Q, ⌘H,
-  ⌘M, GPUI Kit's inspector (⌥⌘I) and ⇧F10 (`nursery_core::ui::shortcut`
+  ⌘M, GPUI Kit's inspector (⌥⌘I) and ⇧F10 (`babysit_app_core::ui::shortcut`
   lists them). Esc (but in a textarea's `keys`), Return and the arrow keys
   are the window's too (sheets, menus, the composer).
   ⌘←, ⌘→, ⌘↑ and ⌘↓ move the caret in a text field (to the line's start
@@ -264,7 +264,7 @@ refused.
   click outside runs its `dismiss`. A sheet without a textarea takes the
   keys from the composer while it is shown. `ui check` reports a `focus`
   that names no textarea of the sheet.
-- **Stop confirmation**: the first `stop_session` of a session nursery
+- **Stop confirmation**: the first `stop_session` of a session the app
   does not control sets `$.deck.confirm_stop` (`host`, `host_label`, `id`,
   `label`, `kind`); a second one kills it, and `cancel_stop` (or any other
   action but `load_earlier`) drops it. The default definition asks in a
@@ -291,19 +291,19 @@ refused.
   the toast material (translucent; dark in dark mode, light in light
   mode, with a hairline border and a shadow) with its children in a
   row, then, when it has a `dismiss` action, a small round close button
-  (✕) that runs it. It shows while its `visible` holds; nursery never
+  (✕) that runs it. It shows while its `visible` holds; the app never
   hides it on a timer. `gap` spaces the children (default 10) and
   `max_width` caps its width (default 560; long text should `truncate`).
   Put it in the root to center it in the window, after the content and
   before any sheets (later siblings draw on top). Toasts shown at once
   overlap, so show one at a time. `ui check` checks `dismiss` like a
   sheet's and reports a toast inside a template. The default definition
-  shows the app update in one (`update-toast`): "nursery 0.1.N is
-  ready" with Restart to Update (`apply_update`), "Installing nursery
+  shows the app update in one (`update-toast`): "babysit 0.1.N is
+  ready" with Restart to Update (`apply_update`), "Installing babysit
   0.1.N…" while it installs, and the error after a failed install, with
   Restart to Update to retry; ✕ runs `dismiss_update`. A second toast
-  (`update-check-toast`) shows the result of nursery > Check for
-  Updates… (`$.view.update_check`): "nursery 0.1.N is up to date" or why
+  (`update-check-toast`) shows the result of babysit > Check for
+  Updates… (`$.view.update_check`): "babysit 0.1.N is up to date" or why
   the check failed; its ✕ runs `dismiss_update` too. The app menu's
   Restart to Update (0.1.N)… and Check for Updates… items are the
   window's, not the definition's.
@@ -376,7 +376,7 @@ refused.
   Updates) and `dismiss_update` (close the result of Check for Updates…
   when `$.view.update_check` shows one, else hide the update toast for
   that version: `$.view.update.toast` turns false until a newer version is
-  offered, nursery restarts or Check for Updates… finds it again; the
+  offered, the app restarts or Check for Updates… finds it again; the
   update stays offered). A name alone works
   for actions that need no argument (`"stop_session"`); otherwise write
   `{"name": "set_view", "value": "screen"}`. The schema (`Action` and
@@ -460,7 +460,7 @@ refused.
   compares the schema with the `$` the engine builds from the recorded
   sessions, and with `$.view` in the window's states (the window builds
   it from the type the schema describes it with)
-  (`crates/nursery-core/tests/data_model.rs`).
+  (`crates/babysit-app-core/tests/data_model.rs`).
 - **Large raw fields only when read**: a tool item's `args`, `partial` and
   `result`, an assistant item's `blocks` and a session row's `raw` are big
   copies of raw records. The engine leaves them out (they evaluate to

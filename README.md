@@ -1,4 +1,4 @@
-# nursery
+# babysit
 
 A native Mac app (Rust + [GPUI](https://github.com/zed-industries/gpui)) for
 watching and steering coding agents: every [babysit](https://github.com/yusukeshib/babysit)
@@ -14,9 +14,9 @@ session on every host (this Mac, SSH, tailnet), with full control of `pi
 
 ## Install
 
-Download `nursery-<version>-arm64.dmg` from the latest
-[GitHub Release](https://github.com/yusukeshib/nursery/releases/latest)
-(Apple silicon, macOS 13 or later), open it and drag nursery to
+Download `babysit-app-<version>-arm64.dmg` from the latest
+[GitHub Release](https://github.com/yusukeshib/babysit-app/releases/latest)
+(Apple silicon, macOS 13 or later), open it and drag babysit to
 Applications. The app is signed with a Developer ID and notarized by Apple.
 
 ## Keys
@@ -45,15 +45,15 @@ skipped.
 
 ## Updates
 
-Only the app bundle updates itself: when nursery runs as
-`<X>.app/Contents/MacOS/nursery` with a numeric `CFBundleVersion` (a
+Only the app bundle updates itself: when the app runs as
+`<X>.app/Contents/MacOS/babysit-app` with a numeric `CFBundleVersion` (a
 release build). `cargo run`, a local `scripts/bundle.sh` build (its
 `CFBundleVersion` is the Cargo version) and a translocated copy never
 check.
 
 - **Check**: 15 s after launch and then every 30 minutes (releases are
-  cut on every merge), nursery asks the GitHub API (unauthenticated) for
-  the `releases/latest` of `yusukeshib/nursery`. It also checks when the
+  cut on every merge), the app asks the GitHub API (unauthenticated) for
+  the `releases/latest` of `yusukeshib/babysit-app`. It also checks when the
   window becomes active and the last successful check is 30 minutes old
   or older (for example after the Mac slept), at most once every 5
   minutes. Drafts, prereleases and tags other than `v0.1.<N>` are
@@ -61,61 +61,61 @@ check.
   When offline or rate limited it retries quietly after 15 minutes, then
   every 30 minutes. That stays well below GitHub's limit of 60
   unauthenticated requests an hour per IP.
-- **Download and verify**: a newer release's `nursery-0.1.<N>-arm64.dmg`
-  is downloaded in the background into `~/Library/Caches/nursery/updates`
+- **Download and verify**: a newer release's `babysit-app-0.1.<N>-arm64.dmg`
+  is downloaded in the background into `~/Library/Caches/babysit-app/updates`
   (size and SHA-256 from the API checked), mounted read-only
-  (`hdiutil attach -nobrowse -readonly`), and `nursery.app` is copied out
+  (`hdiutil attach -nobrowse -readonly`), and `babysit.app` is copied out
   and checked: `codesign --verify --deep --strict`, signing team
-  `4TZUUASNPN` and identifier `com.yusukeshib.nursery` (`codesign -dv`),
+  `4TZUUASNPN` and identifier `dev.yusukeshib.babysit` (`codesign -dv`),
   Gatekeeper accepts it as notarized (`spctl -a -t exec`), and its
   `CFBundleVersion` is N. A build that fails any check is deleted and never
   offered (Check for Updates… then says why). A download that fails or is
   cut short, or a copy that fails, is retried at the next check. Several
-  nursery processes (the app, `nursery update`) share the directory: each
+  babysit-app processes (the app, `babysit-app update`) share the directory: each
   downloads into a file of its own, and staging, removing other versions
   and installing take turns under a lock on its `.lock` file.
-- **Check now**: nursery > Check for Updates… checks at once instead of
+- **Check now**: babysit > Check for Updates… checks at once instead of
   waiting for the next check. A newer release is downloaded, verified and
-  offered as below; otherwise a toast says "nursery 0.1.N is up to date",
+  offered as below; otherwise a toast says "babysit 0.1.N is up to date",
   or why the check failed. The item is disabled while a check runs, and
   always in builds that do not update themselves (not a release app
   bundle: `cargo run`, a local `scripts/bundle.sh` build, a translocated
   copy).
 - **Apply**: a verified update shows a toast at the top center of the
-  window, "nursery 0.1.N is ready" with Restart to Update, and the app
-  menu gets nursery > Restart to Update (0.1.N)…. The toast stays until it
+  window, "babysit 0.1.N is ready" with Restart to Update, and the app
+  menu gets babysit > Restart to Update (0.1.N)…. The toast stays until it
   is applied or closed (✕); closing it hides it for that version until a
-  newer one is ready, nursery restarts or Check for Updates… finds it
+  newer one is ready, the app restarts or Check for Updates… finds it
   again, while the menu item stays. While it installs the toast says so
   and the menu item reads Installing Update…, disabled; a failed install
   shows its error in the toast (shown again if it was closed), and the
   toast's button or the menu item retries. A newer version that became
   ready during the install is offered instead of the error. When the
-  staged update is gone (the cache was cleared, or another nursery
-  replaced it), nursery stages it again and offers it anew. nursery never
+  staged update is gone (the cache was cleared, or another app process
+  replaced it), the app stages it again and offers it anew. The app never
   restarts on its own. The click copies the update next to the running
   bundle, checks its signature again and swaps the two bundles in one
   step (on APFS; elsewhere it moves the old bundle aside, moves the new
   one into place and puts the old one back when that fails) and removes
   the old one; the notice says why a step failed. Then it opens the new
-  bundle with `open -n` (passing on `HOME`, `NURSERY_BABYSIT` and the
+  bundle with `open -n` (passing on `HOME`, `BABYSIT_APP_BABYSIT` and the
   `--ui` it was started with) and quits.
 
 The same updater runs from the command line:
 
 ```sh
-nursery update --check   # installed and latest version; exit 0 up to date, 1 update available
-nursery update           # download, verify, replace the bundle; quit and reopen it if it runs
-nursery update --app ~/Applications/nursery.app --no-restart --json
+babysit-app update --check   # installed and latest version; exit 0 up to date, 1 update available
+babysit-app update           # download, verify, replace the bundle; quit and reopen it if it runs
+babysit-app update --app ~/Applications/babysit.app --no-restart --json
 ```
 
-The bundle is `--app`, else the one the `nursery` executable runs from,
-else `/Applications/nursery.app`, else `~/Applications/nursery.app`. The
+The bundle is `--app`, else the one the `babysit-app` executable runs from,
+else `/Applications/babysit.app`, else `~/Applications/babysit.app`. The
 download, checks and swap are the app's. The bundle's directory must be
 writable by the user running it (no password prompt); otherwise it says so
 and changes nothing. When that bundle is running
-(a process whose executable is exactly its `Contents/MacOS/nursery`),
-`nursery update` sends it SIGTERM, which the app takes as Quit (it stops
+(a process whose executable is exactly its `Contents/MacOS/babysit-app`),
+`babysit-app update` sends it SIGTERM, which the app takes as Quit (it stops
 its attach processes), waits up to 5 s and reopens it with `open`
 (without the arguments it was started with); `--no-restart` leaves it
 running (it uses the update from its next start). `--json` prints one
@@ -129,29 +129,29 @@ Rust 1.100.0 is pinned in `rust-toolchain.toml` (gpui-macros 0.3.0 needs it).
 # Once after cloning (stages patched dependencies):
 scripts/patch-deps.sh
 
-cargo run --release -p nursery
+cargo run --release -p babysit-app
 
 # Or open a session right away:
-cargo run --release -p nursery -- --host ts://yusuke-t4-3 --session 084946d1
+cargo run --release -p babysit-app -- --host ts://yusuke-t4-3 --session 084946d1
 ```
 
 `--host` takes what babysit takes: `local` (default), an SSH destination, or
 `ts://<name>`. The `babysit` binary comes from `$PATH`, or from
-`NURSERY_BABYSIT`. Settings live in `~/.config/nursery` (`state.json` for the
+`BABYSIT_APP_BABYSIT`. Settings live in `~/.config/babysit-app` (`state.json` for the
 filter, collapsed hosts, the sessions' color tags and the session opened last, which reopens at the
 next start unless `--session` is given; `window.json` for the window's
 position and size, the sidebar's width and the text size (⌘+ / ⌘-); `ui.json` for a custom UI
 definition).
 
-To open nursery like any Mac app (double-click, Dock, Spotlight), build and
+To open the app like any Mac app (double-click, Dock, Spotlight), build and
 install the bundle:
 
 ```sh
-scripts/bundle.sh --install   # -> ~/Applications/nursery.app
+scripts/bundle.sh --install   # -> ~/Applications/babysit.app
 ```
 
 Started this way the app gets launchd's minimal `PATH`. When `babysit` is not
-on it and `NURSERY_BABYSIT` is unset, nursery takes `PATH` from your login
+on it and `BABYSIT_APP_BABYSIT` is unset, the app takes `PATH` from your login
 shell (`$SHELL -l -i`), as a terminal would have it.
 
 ### iOS (preview)
@@ -164,14 +164,14 @@ Xcode (`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` when
 pinned toolchain (`rustup target add aarch64-apple-ios aarch64-apple-ios-sim`).
 
 ```sh
-scripts/ios-bundle.sh sim     # -> target/ios/sim/nursery.app
-xcrun simctl install booted target/ios/sim/nursery.app
-xcrun simctl launch booted dev.yusukeshib.nursery.ios
+scripts/ios-bundle.sh sim     # -> target/ios/sim/babysit.app
+xcrun simctl install booted target/ios/sim/babysit.app
+xcrun simctl launch booted dev.yusukeshib.babysit.ios
 
 # A device: an Apple Development identity and a provisioning profile for
-# dev.yusukeshib.nursery.ios that lists the device.
+# dev.yusukeshib.babysit.ios that lists the device.
 scripts/ios-bundle.sh device "Apple Development: …" path/to/profile.mobileprovision
-xcrun devicectl device install app --device <id> target/ios/device/nursery.app
+xcrun devicectl device install app --device <id> target/ios/device/babysit.app
 ```
 
 CI (`.github/workflows/ios.yml`, macOS) runs clippy for `aarch64-apple-ios` and builds the simulator bundle when the app's sources change.
@@ -187,20 +187,20 @@ Noto Sans Mono, under the SIL Open Font License.
 
 ### babysit:// links
 
-The bundle registers nursery as the handler of the `babysit` URL scheme.
+The bundle registers the app as the handler of the `babysit` URL scheme.
 `babysit://open?host=<host>&session=<id>` (both values percent-encoded; `host`
 is `local`, an SSH destination or `ts://<name>` and defaults to `local`) opens
-that session in the window, as a click on its row does, and brings nursery to
-the front. It works whether nursery is running or the link starts it. The
+that session in the window, as a click on its row does, and brings the app to
+the front. It works whether the app is running or the link starts it. The
 babysit pi extension's widget rows link to these URLs, so clicking a running
-session in pi opens it in nursery. Such a link clicked inside nursery (in the
+session in pi opens it in the app. Such a link clicked inside the app (in the
 status line or a tool block's header) opens its session in that window
 directly.
 
 `local` names the machine that made the link. A link clicked in the view of
 a session on another host (a pi session on `ts://yusuke-t4` names the
 sessions it starts there `local`) opens the session on that host; a link
-from outside nursery keeps `local` as this Mac. A link naming this Mac's own
+from outside the app keeps `local` as this Mac. A link naming this Mac's own
 tailnet host (`ts://<name>`, as `babysit tailnet status --json` reports its
 node `babysit-<name>`) opens the local session. A link opens its session
 whether or not the filter or a closed host section hides its row; when the
@@ -224,7 +224,7 @@ installed apps offer every release as an update:
   publishes nothing, so re-runs are safe. The release is built from the
   commit CI checked; when CI runs finish out of order, an older release
   published after a newer one is not marked as the latest.
-- `scripts/release.sh` builds the release, bundles `nursery.app`, signs it
+- `scripts/release.sh` builds the release, bundles `babysit.app`, signs it
   with the Developer ID Application identity (team `4TZUUASNPN`, hardened
   runtime, no entitlements), packs it into a DMG with an `/Applications`
   link, signs the DMG, notarizes it with `notarytool`, staples the ticket
@@ -252,7 +252,7 @@ Instead of the API key, notarization can use an Apple ID: `APPLE_ID`,
 stored as a `notarytool` profile in a temporary keychain.
 
 Locally, `scripts/release.sh --unsigned` builds
-`target/release/dist/nursery-<version>-arm64-unsigned.dmg` (ad-hoc app,
+`target/release/dist/babysit-app-<version>-arm64-unsigned.dmg` (ad-hoc app,
 unsigned DMG, not notarized) to check packaging; the same environment
 variables make a signed release (see the header of `scripts/release.sh`).
 
@@ -264,11 +264,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The core integration test (`crates/nursery-core/tests/session.rs`) runs a
+The core integration test (`crates/babysit-app-core/tests/session.rs`) runs a
 fake pi RPC server (`tests/fake_pi.py`, needs `python3`) under local babysit
 and covers open, sync from `get_messages`, and resume by offset after the
 connection drops mid-line. Without `babysit` on `PATH` it is skipped, unless
-`NURSERY_REQUIRE_BABYSIT` is set (as in CI).
+`BABYSIT_APP_REQUIRE_BABYSIT` is set (as in CI).
 
 CI (GitHub Actions, ubuntu): fmt, clippy, core tests (with babysit installed),
 and the app tests with GPUI's Linux system libraries. Releases: see above.
@@ -293,19 +293,19 @@ and the app tests with GPUI's Linux system libraries. Releases: see above.
 - Optional `driver` feature: GPUI Kit's in-process driver for scripted checks
   of the real window (debug builds, `GPUI_KIT_DRIVER=stdin` or
   `socket:<path>`; see GPUI Kit's `docs/DRIVER.md`). It does not take focus
-  or send global input. With the feature, `NURSERY_DRIVER_UPDATE=<N>`
+  or send global input. With the feature, `BABYSIT_APP_DRIVER_UPDATE=<N>`
   offers a fake update 0.1.N at launch, so the update toast and the app
   menu's update items can be checked; its staged app does not exist, so
   Restart to Update fails without installing anything. Check for Updates…
   is enabled then and answers after a second with what
-  `NURSERY_DRIVER_UPDATE_CHECK` says: `up_to_date` (the default),
-  `failed`, or a build number to offer (`NURSERY_DRIVER_UPDATE=0` offers
+  `BABYSIT_APP_DRIVER_UPDATE_CHECK` says: `up_to_date` (the default),
+  `failed`, or a build number to offer (`BABYSIT_APP_DRIVER_UPDATE=0` offers
   nothing at launch); the driver cannot open native menus, so
-  `NURSERY_DRIVER_CHECK_NOW=1` runs Check for Updates… two seconds after
+  `BABYSIT_APP_DRIVER_CHECK_NOW=1` runs Check for Updates… two seconds after
   launch. Example:
 
   ```sh
-  cargo build -p nursery --features driver
+  cargo build -p babysit-app --features driver
   printf 'wait 8000\nscreenshot /tmp/shot.png\nquit\n' |
-    GPUI_KIT_DRIVER=stdin ./target/debug/nursery --host ts://H --session ID
+    GPUI_KIT_DRIVER=stdin ./target/debug/babysit-app --host ts://H --session ID
   ```

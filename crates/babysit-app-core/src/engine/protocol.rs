@@ -1,0 +1,682 @@
+//! The engine's in-process API, used through [`super::EngineHandle`]:
+//!
+//! - a [`Request`] (the data model, an [`Action`], or the fields in use)
+//!   gets one [`Response`];
+//! - a subscription ([`super::EngineHandle::subscribe`]) gets [`Event`]s: a
+//!   snapshot of the data model, then patches (see [`super::patch`]).
+//!
+//! Actions, events and patch ops have a JSON form (actions are tagged by
+//! `name`, events by `event`, ops by `op`).
+//!
+//! Actions are resolved: every binding of a UI definition (`$.input`,
+//! `item`) was evaluated by the client that owns it.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::View;
+use crate::filter::FilterField;
+use crate::pi::reducer::NoticeLevel;
+use crate::pi::rpc::DialogAnswer;
+use crate::sessions::Direction;
+use crate::tags::TagColor;
+use crate::transport::SessionRef;
+use crate::ui::DataUses;
+
+/// A request to the engine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    pub id: u64,
+    pub method: Method,
+}
+
+/// What a request asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Method {
+    /// The data model (`$` without the client's `input` and view keys).
+    State,
+    /// Run an action. The result is `{"rev": n}`: the revision whose patch
+    /// (or snapshot) shows the action's effect.
+    Action(Action),
+    /// The optional fields of the data model the client's definition reads
+    /// (see [`DataUses`]); the others are left out from then on. Until a
+    /// client says, every field is there. The result is `{"rev": n}`.
+    Uses(DataUses),
+}
+
+/// A resolved action. A UI definition's actions
+/// ([`crate::ui::action::ActionSpec`]) resolve to these (or to window-only
+/// ones).
+///
+/// Actions on the open session (`send_prompt`, `abort`, `dequeue`,
+/// `send_rpc`, `answer_dialog`, `set_view`, `load_earlier`) name it with
+/// `host` and `id`; the engine refuses them when another session is open
+/// (the client's view of the open session can lag behind the engine's).
+/// That refusal is the action's error only, without a notice: it belongs to
+/// a session that is no longer shown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "name", rename_all = "snake_case")]
+pub enum Action {
+    /// Open a session with the kind of its list row (read-only unless it is
+    /// a deck session). Before the first list arrives, it opens once the
+    /// list tells its kind.
+    OpenSession {
+        host: String,
+        id: String,
+    },
+    /// Open the session a `babysit://open` link names (`host` and `id` as
+    /// the link has them), as [`Action::OpenSession`] does. `from` is the
+    /// host of the session whose view shows the link (`None` for a link
+    /// from outside, e.g. the system URL handler): there, `local` means
+    /// that host (see [`crate::link::resolve`]); this machine's own
+    /// tailnet host is `local`. A session its host does not list is not
+    /// opened: a notice says it was not found.
+    OpenLink {
+        host: String,
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    /// Open the session of the sidebar row before or after the open
+    /// session's (in `$.sessions`: the rows the filter shows, without those
+    /// of closed host sections). Nothing past either end; when no row is
+    /// the open session's, the first row (`next`) or the last
+    /// (`previous`).
+    OpenAdjacentSession {
+        direction: Direction,
+    },
+    /// Set a session's title (`babysit title`); `None` removes it.
+    RenameSession {
+        host: String,
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Reopen the session opened last (saved in the state file), once the
+    /// list shows it. Nothing happens when it is no longer listed or another
+    /// session is opened first.
+    RestoreSession,
+    /// Start `pi --mode rpc` on `host` (in `cwd`), then open it.
+    NewSession {
+        host: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    /// Kill a session. A session that is not a deck session needs a second,
+    /// confirming call with no other action than [`Action::LoadEarlier`]
+    /// (which a list scrolled to its start runs) in between, at least
+    /// [`super::CONFIRM_DELAY`] after the first (an earlier one is the second
+    /// click of a double-click and is ignored). The first call sets
+    /// `$.deck.confirm_stop` (the default definition's confirmation sheet).
+    StopSession {
+        host: String,
+        id: String,
+    },
+    /// Drop a Stop waiting for its confirmation (`$.deck.confirm_stop`).
+    CancelStop,
+    /// Send a prompt to the open (deck) session; steers while it streams.
+    /// The reply comes once it is written to the session (or failed).
+    SendPrompt {
+        host: String,
+        id: String,
+        text: String,
+    },
+    /// Interrupt the open session's run as pi's TUI does (Esc): send
+    /// `clear_queue`, then `abort` (also when `clear_queue` fails; `abort`
+    /// alone would go on with the queued messages). The reply holds the
+    /// texts taken from the queue, for the client to put back in its
+    /// editor: `{"steering": [...], "follow_up": [...]}` (empty when
+    /// `clear_queue` failed, which is a transcript notice). An error only
+    /// when no texts were taken and `abort` was not written (whether
+    /// `clear_queue` was or not).
+    Abort {
+        host: String,
+        id: String,
+    },
+    /// Take the queued steering and follow-up messages back without
+    /// interrupting (pi's `app.message.dequeue`, Alt+Up): send
+    /// `clear_queue`; the reply holds their texts as for [`Action::Abort`].
+    Dequeue {
+        host: String,
+        id: String,
+    },
+    /// Send a pi RPC command to the open (deck) session. The reply comes
+    /// once it is written (or failed).
+    SendRpc {
+        host: String,
+        id: String,
+        rpc: Value,
+    },
+    /// Answer the open (deck) session's pending extension dialog
+    /// `request_id` with an `extension_ui_response`: `{"value": text}`
+    /// (select, input, editor), `{"confirmed": bool}` (confirm) or
+    /// `"cancelled"` (any). Refused for a dialog that is not pending, that
+    /// an answer is being written to already, or that does not take the
+    /// answer. The reply comes once it is written; the
+    /// dialog then shows how it was answered.
+    AnswerDialog {
+        host: String,
+        id: String,
+        request_id: String,
+        answer: DialogAnswer,
+    },
+    /// Set filter `field` to `value`.
+    SetFilter {
+        field: FilterField,
+        value: String,
+    },
+    /// Toggle filter `field` (or `value` in it).
+    ToggleFilter {
+        field: FilterField,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<String>,
+    },
+    ResetFilter,
+    /// Open or close the sidebar section of `host`.
+    ToggleHost {
+        host: String,
+    },
+    /// Follow `host` besides the transport's own hosts, and ask it for
+    /// more (`babysit hosts`); saved in the state file. Trimmed; where the
+    /// transport has no `local` (iOS), only tailnet hosts, and a bare
+    /// `<name>` means `ts://<name>`. A host followed already is left as
+    /// it is.
+    AddHost {
+        host: String,
+    },
+    /// Connect again at once: restart every host's list watcher (its
+    /// events stream and backoff) and the open session's connection.
+    Reconnect,
+    /// Stop following a host added with [`Action::AddHost`]. Its rows go,
+    /// unless `babysit hosts` of another host still lists it.
+    RemoveHost {
+        host: String,
+    },
+    /// Set a session's color tag to `color` (red, orange, yellow, green,
+    /// blue, purple, gray), replacing another; its current color clears it.
+    /// Persisted by the app.
+    SetTag {
+        host: String,
+        id: String,
+        color: TagColor,
+    },
+    /// Switch the open session's view: `transcript`, `log` or `screen`.
+    SetView {
+        host: String,
+        id: String,
+        view: View,
+    },
+    /// Load the output before what a read-only transcript shows.
+    LoadEarlier {
+        host: String,
+        id: String,
+    },
+}
+
+impl Action {
+    /// The action writes to, starts, stops or renames a session: an engine
+    /// that only observes (`ui render --live`) refuses it. Every action is
+    /// classified here, without a catch-all, so a new one must be.
+    pub fn writes_session(&self) -> bool {
+        match self {
+            Action::NewSession { .. }
+            | Action::StopSession { .. }
+            | Action::RenameSession { .. }
+            | Action::SendPrompt { .. }
+            | Action::Abort { .. }
+            | Action::Dequeue { .. }
+            | Action::SendRpc { .. }
+            | Action::AnswerDialog { .. } => true,
+            // Reading sessions, and the app's own state (the filter,
+            // collapsed hosts and color tags are in `state.json`).
+            Action::OpenSession { .. }
+            | Action::OpenLink { .. }
+            | Action::OpenAdjacentSession { .. }
+            | Action::RestoreSession
+            | Action::CancelStop
+            | Action::SetFilter { .. }
+            | Action::ToggleFilter { .. }
+            | Action::ResetFilter
+            | Action::ToggleHost { .. }
+            | Action::AddHost { .. }
+            | Action::RemoveHost { .. }
+            | Action::Reconnect
+            | Action::SetTag { .. }
+            | Action::SetView { .. }
+            | Action::LoadEarlier { .. } => false,
+        }
+    }
+
+    /// The session an action on the open session names.
+    pub fn open_session_target(&self) -> Option<(&str, &str)> {
+        match self {
+            Action::SendPrompt { host, id, .. }
+            | Action::Abort { host, id }
+            | Action::Dequeue { host, id }
+            | Action::SendRpc { host, id, .. }
+            | Action::AnswerDialog { host, id, .. }
+            | Action::SetView { host, id, .. }
+            | Action::LoadEarlier { host, id } => Some((host, id)),
+            _ => None,
+        }
+    }
+}
+
+/// The engine's answer to a request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Response {
+    pub id: u64,
+    pub result: Result<Value, String>,
+}
+
+/// An event of a subscription. Each carries the [`SessionHeader`] of its
+/// revision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    /// The whole data model at revision `rev`. Always the first event.
+    Snapshot {
+        rev: u64,
+        data: Value,
+        header: SessionHeader,
+    },
+    /// The changes that make revision `rev` from the one before.
+    Patch {
+        rev: u64,
+        ops: Vec<Op>,
+        header: SessionHeader,
+    },
+}
+
+/// What a client needs to know about the open session to act on it,
+/// typed: the client never reads these from `$` by fixed paths, which
+/// belong to its definition. Each but [`Self::listed`] is also in `$`
+/// (named on each field), where a definition shows it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionHeader {
+    /// The open session (`$.session.host` and `$.session.id` while
+    /// `$.session.open`).
+    pub session: Option<SessionRef>,
+    /// Its status (`$.session.status`): whether it has loaded what it
+    /// shows ([`Status::settled`]).
+    pub status: Status,
+    /// Every known host has reported its sessions or an error
+    /// (`$.deck.list_loaded`).
+    pub list_loaded: bool,
+    /// Its title (`$.session.title`).
+    pub title: Option<String>,
+    /// How far the items of [`Self::ITEMS`] moved down since the session
+    /// opened, by loading earlier output (`$.current.prepended`): a client
+    /// keeps its scroll position with it.
+    pub prepended: i64,
+    /// Earlier output can be loaded now ([`Action::LoadEarlier`]): the
+    /// transcript starts with its `earlier` row, which is not loading.
+    pub can_load_earlier: bool,
+    /// The engine's notice (`$.deck.notice`).
+    pub notice: Option<(NoticeLevel, String)>,
+    /// Every session the hosts list, whether the filter shows it or not
+    /// (`$.sessions` has only those it shows): a client drops sessions
+    /// that no longer exist, e.g. from its history of sessions shown.
+    pub listed: Arc<BTreeSet<SessionRef>>,
+}
+
+impl SessionHeader {
+    /// The list whose items [`Self::prepended`] counts.
+    pub const ITEMS: &'static str = "$.current.items";
+}
+
+/// The open session's status (`$.session.status`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// No session is open.
+    #[default]
+    None,
+    Connecting,
+    /// A read-only backlog is being read.
+    Loading,
+    Live,
+    Reconnecting,
+    Exited,
+    Error,
+}
+
+impl Status {
+    /// The session shows what there is to load: it is live, has ended or
+    /// failed (not opening, reading its backlog or reconnecting).
+    pub fn settled(self) -> bool {
+        match self {
+            Status::Live | Status::Exited | Status::Error => true,
+            Status::None | Status::Connecting | Status::Loading | Status::Reconnecting => false,
+        }
+    }
+
+    /// As `$.session.status` names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::None => "none",
+            Status::Connecting => "connecting",
+            Status::Loading => "loading",
+            Status::Live => "live",
+            Status::Reconnecting => "reconnecting",
+            Status::Exited => "exited",
+            Status::Error => "error",
+        }
+    }
+}
+
+/// One change of a patch. Paths are JSON pointers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Op {
+    /// Replace (or add) the value at `path`.
+    Set { path: String, value: Value },
+    /// Remove the value at `path`.
+    Remove { path: String },
+    /// Replace `delete` items of the list at `path` from `start` with
+    /// `insert`.
+    Splice {
+        path: String,
+        start: usize,
+        delete: usize,
+        insert: Vec<Value>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn action(v: Value) -> Action {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn decodes_every_action() {
+        let cases = [
+            (
+                json!({"name": "open_session", "host": "ts://a", "id": "s1"}),
+                Action::OpenSession {
+                    host: "ts://a".into(),
+                    id: "s1".into(),
+                },
+            ),
+            (
+                json!({"name": "open_link", "host": "local", "id": "s1", "from": "ts://a"}),
+                Action::OpenLink {
+                    host: "local".into(),
+                    id: "s1".into(),
+                    from: Some("ts://a".into()),
+                },
+            ),
+            (
+                json!({"name": "open_link", "host": "ts://a", "id": "s1"}),
+                Action::OpenLink {
+                    host: "ts://a".into(),
+                    id: "s1".into(),
+                    from: None,
+                },
+            ),
+            (
+                json!({"name": "new_session", "host": "local"}),
+                Action::NewSession {
+                    host: "local".into(),
+                    cwd: None,
+                },
+            ),
+            (
+                json!({"name": "new_session", "host": "local", "cwd": "/srv"}),
+                Action::NewSession {
+                    host: "local".into(),
+                    cwd: Some("/srv".into()),
+                },
+            ),
+            (
+                json!({"name": "stop_session", "host": "local", "id": "x"}),
+                Action::StopSession {
+                    host: "local".into(),
+                    id: "x".into(),
+                },
+            ),
+            (
+                json!({"name": "send_prompt", "host": "local", "id": "x", "text": "hi"}),
+                Action::SendPrompt {
+                    host: "local".into(),
+                    id: "x".into(),
+                    text: "hi".into(),
+                },
+            ),
+            (
+                json!({"name": "abort", "host": "local", "id": "x"}),
+                Action::Abort {
+                    host: "local".into(),
+                    id: "x".into(),
+                },
+            ),
+            (
+                json!({"name": "dequeue", "host": "local", "id": "x"}),
+                Action::Dequeue {
+                    host: "local".into(),
+                    id: "x".into(),
+                },
+            ),
+            (
+                json!({"name": "send_rpc", "host": "local", "id": "x", "rpc": {"type": "get_state"}}),
+                Action::SendRpc {
+                    host: "local".into(),
+                    id: "x".into(),
+                    rpc: json!({"type": "get_state"}),
+                },
+            ),
+            (
+                json!({"name": "answer_dialog", "host": "local", "id": "x", "request_id": "r1",
+                    "answer": {"value": "Allow"}}),
+                Action::AnswerDialog {
+                    host: "local".into(),
+                    id: "x".into(),
+                    request_id: "r1".into(),
+                    answer: DialogAnswer::Value("Allow".into()),
+                },
+            ),
+            (
+                json!({"name": "answer_dialog", "host": "local", "id": "x", "request_id": "r2",
+                    "answer": {"confirmed": false}}),
+                Action::AnswerDialog {
+                    host: "local".into(),
+                    id: "x".into(),
+                    request_id: "r2".into(),
+                    answer: DialogAnswer::Confirmed(false),
+                },
+            ),
+            (
+                json!({"name": "answer_dialog", "host": "local", "id": "x", "request_id": "r3",
+                    "answer": "cancelled"}),
+                Action::AnswerDialog {
+                    host: "local".into(),
+                    id: "x".into(),
+                    request_id: "r3".into(),
+                    answer: DialogAnswer::Cancelled,
+                },
+            ),
+            (
+                json!({"name": "set_filter", "field": "query", "value": "a "}),
+                Action::SetFilter {
+                    field: FilterField::Query,
+                    value: "a ".into(),
+                },
+            ),
+            (
+                json!({"name": "toggle_filter", "field": "running_only"}),
+                Action::ToggleFilter {
+                    field: FilterField::RunningOnly,
+                    value: None,
+                },
+            ),
+            (json!({"name": "reset_filter"}), Action::ResetFilter),
+            (json!({"name": "cancel_stop"}), Action::CancelStop),
+            (
+                json!({"name": "toggle_host", "host": "ts://h"}),
+                Action::ToggleHost {
+                    host: "ts://h".into(),
+                },
+            ),
+            (
+                json!({"name": "set_view", "host": "local", "id": "x", "view": "screen"}),
+                Action::SetView {
+                    host: "local".into(),
+                    id: "x".into(),
+                    view: View::Screen,
+                },
+            ),
+            (
+                json!({"name": "load_earlier", "host": "local", "id": "x"}),
+                Action::LoadEarlier {
+                    host: "local".into(),
+                    id: "x".into(),
+                },
+            ),
+        ];
+        for (json, expected) in cases {
+            assert_eq!(action(json.clone()), expected, "{json}");
+            // And back to the same JSON.
+            assert_eq!(serde_json::to_value(&expected).unwrap(), json);
+        }
+        // Required arguments.
+        for bad in [
+            json!({"name": "open_session", "host": "local"}),
+            json!({"name": "send_prompt"}),
+            json!({"name": "set_view"}),
+            // The open session's actions name it.
+            json!({"name": "abort"}),
+            json!({"name": "dequeue"}),
+            json!({"name": "send_prompt", "text": "hi"}),
+            json!({"name": "load_earlier"}),
+            json!({"name": "fly"}),
+            // Arguments are typed.
+            json!({"name": "set_filter", "field": "color", "value": "x"}),
+            json!({"name": "set_view", "host": "local", "id": "x", "view": "movie"}),
+        ] {
+            assert!(
+                serde_json::from_value::<Action>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn writing_actions_are_those_that_write_start_stop_or_rename() {
+        let writing = [
+            "new_session",
+            "stop_session",
+            "rename_session",
+            "send_prompt",
+            "abort",
+            "dequeue",
+            "send_rpc",
+            "answer_dialog",
+        ];
+        let s = json!({"host": "local", "id": "s1"});
+        let with = |name: &str, extra: Value| {
+            let mut v = s.clone();
+            v["name"] = json!(name);
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            action(v)
+        };
+        let cases = [
+            with("open_session", json!({})),
+            with("open_link", json!({})),
+            action(json!({"name": "open_adjacent_session", "direction": "next"})),
+            with("rename_session", json!({"title": "t"})),
+            action(json!({"name": "restore_session"})),
+            action(json!({"name": "new_session", "host": "local"})),
+            with("stop_session", json!({})),
+            action(json!({"name": "cancel_stop"})),
+            with("send_prompt", json!({"text": "hi"})),
+            with("abort", json!({})),
+            with("dequeue", json!({})),
+            with("send_rpc", json!({"rpc": {"type": "get_state"}})),
+            with(
+                "answer_dialog",
+                json!({"request_id": "q", "answer": "cancelled"}),
+            ),
+            action(json!({"name": "set_filter", "field": "query", "value": "x"})),
+            action(json!({"name": "toggle_filter", "field": "running_only"})),
+            action(json!({"name": "reset_filter"})),
+            action(json!({"name": "toggle_host", "host": "local"})),
+            with("set_tag", json!({"color": "red"})),
+            with("set_view", json!({"view": "log"})),
+            with("load_earlier", json!({})),
+        ];
+        for a in cases {
+            let name = serde_json::to_value(&a).unwrap()["name"].clone();
+            let name = name.as_str().unwrap();
+            assert_eq!(a.writes_session(), writing.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn events_round_trip() {
+        let patch = Event::Patch {
+            rev: 2,
+            ops: vec![
+                Op::Set {
+                    path: "/session".into(),
+                    value: json!({"open": true}),
+                },
+                Op::Splice {
+                    path: "/sessions".into(),
+                    start: 1,
+                    delete: 0,
+                    insert: vec![json!({"key": "a"})],
+                },
+            ],
+            header: SessionHeader {
+                session: Some(SessionRef::new("local", "s1")),
+                status: Status::Live,
+                list_loaded: true,
+                title: Some("Fix".into()),
+                prepended: 3,
+                can_load_earlier: true,
+                notice: Some((NoticeLevel::Error, "failed".into())),
+                listed: Arc::new(
+                    [
+                        SessionRef::new("local", "s1"),
+                        SessionRef::new("ts://a", "s2"),
+                    ]
+                    .into(),
+                ),
+            },
+        };
+        let json = serde_json::to_value(&patch).unwrap();
+        assert_eq!(
+            json,
+            json!({"event": "patch", "rev": 2, "ops": [
+                {"op": "set", "path": "/session", "value": {"open": true}},
+                {"op": "splice", "path": "/sessions", "start": 1, "delete": 0, "insert": [{"key": "a"}]},
+            ], "header": {"session": {"host": "local", "id": "s1"}, "status": "live",
+                "list_loaded": true, "title": "Fix",
+                "prepended": 3, "can_load_earlier": true, "notice": ["error", "failed"],
+                "listed": [{"host": "local", "id": "s1"}, {"host": "ts://a", "id": "s2"}]}})
+        );
+        assert_eq!(serde_json::from_value::<Event>(json).unwrap(), patch);
+        let snap = Event::Snapshot {
+            rev: 0,
+            data: json!({}),
+            header: SessionHeader::default(),
+        };
+        assert_eq!(
+            serde_json::to_value(&snap).unwrap(),
+            json!({"event": "snapshot", "rev": 0, "data": {}, "header": {"session": null,
+                "status": "none", "list_loaded": false,
+                "title": null, "prepended": 0, "can_load_earlier": false, "notice": null,
+                "listed": []}})
+        );
+    }
+}

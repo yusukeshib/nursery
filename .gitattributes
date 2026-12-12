@@ -1,1 +1,1 @@
-crates/nursery-core/tests/fixtures/data-model-golden.json -diff linguist-generated
+crates/babysit-app-core/tests/fixtures/data-model-golden.json -diff linguist-generated

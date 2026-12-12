@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/nursery-core", "crates/nursery"]
+members = ["crates/babysit-app-core", "crates/babysit-app"]
 resolver = "3"
 
 [workspace.package]
@@ -9,7 +9,7 @@ publish = false
 version = "0.1.0"
 
 [workspace.dependencies]
-nursery-core = { path = "crates/nursery-core" }
+babysit-app-core = { path = "crates/babysit-app-core" }
 anyhow = "1"
 async-executor = "1"
 async-io = "2"
@@ -30,6 +30,6 @@ gpui-component-macros = { path = "patches/gpui-component-macros" }
 opt-level = 2
 
 # The engine (session list, reducer, publishing) runs 2-4x faster at
-# opt-level 1; it rebuilds only when nursery-core itself changes.
-[profile.dev.package.nursery-core]
+# opt-level 1; it rebuilds only when babysit-app-core itself changes.
+[profile.dev.package.babysit-app-core]
 opt-level = 1

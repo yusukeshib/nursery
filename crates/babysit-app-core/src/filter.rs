@@ -1,0 +1,776 @@
+//! Session list filters and the state the app saves between runs.
+//!
+//! Pure functions: the app keeps one [`Filter`], changes it through the
+//! definition's `set_filter` / `toggle_filter` / `reset_filter` actions,
+//! shows it as `$.filter` ([`Filter::to_value`]) and persists it as
+//! [`SavedState`] in `~/.config/babysit-app/state.json`.
+
+use std::borrow::Borrow;
+
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::sessions::{SessionKind, classify, command_text, host_label};
+use crate::tags::Tags;
+use crate::transport::SessionInfo;
+
+/// A criterion of the [`Filter`]: the `field` of `set_filter` /
+/// `toggle_filter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterField {
+    /// Text (search terms).
+    Query,
+    /// A comma-separated list of hosts (`all`: every host).
+    Hosts,
+    /// A comma-separated list of session kinds (deck, pi_rpc, process).
+    Kinds,
+    /// true or false.
+    RunningOnly,
+    /// Text (a namespace prefix).
+    Namespace,
+}
+
+impl FilterField {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FilterField::Query => "query",
+            FilterField::Hosts => "hosts",
+            FilterField::Kinds => "kinds",
+            FilterField::RunningOnly => "running_only",
+            FilterField::Namespace => "namespace",
+        }
+    }
+
+    /// A text field, which `toggle_filter` cannot toggle.
+    pub fn is_text(self) -> bool {
+        matches!(self, FilterField::Query | FilterField::Namespace)
+    }
+
+    /// A list field, whose `toggle_filter` needs the `value` to toggle.
+    pub fn is_list(self) -> bool {
+        matches!(self, FilterField::Hosts | FilterField::Kinds)
+    }
+}
+
+/// Host choice meaning "every host" (`hosts` is empty).
+pub const ALL_HOSTS: &str = "all";
+
+/// Which sessions the list shows. Every criterion must hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Filter {
+    /// Whitespace-separated terms; each must occur (case-insensitively) in
+    /// the id, the title, the command line, the namespace or the name of
+    /// the session's color tag (`red`, …). Empty: no restriction.
+    pub query: String,
+    /// Hosts to show (`local`, `ts://<name>`). Empty: every host.
+    pub hosts: Vec<String>,
+    /// Kinds to show. Empty: none.
+    pub kinds: Vec<SessionKind>,
+    /// Only running sessions.
+    pub running_only: bool,
+    /// Namespace prefix. Empty: no restriction.
+    pub namespace: String,
+}
+
+impl Default for Filter {
+    /// pi RPC sessions (deck and others), running only.
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            hosts: Vec::new(),
+            kinds: vec![SessionKind::Deck, SessionKind::PiRpc],
+            running_only: true,
+            namespace: String::new(),
+        }
+    }
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" => Some(true),
+        "false" | "0" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Comma-separated values, trimmed, empty ones dropped.
+fn parse_list(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A session kind named in a filter value.
+pub fn parse_kind(s: &str) -> Result<SessionKind, String> {
+    SessionKind::parse(s)
+        .ok_or_else(|| format!("unknown session kind `{s}` (deck, pi_rpc, process)"))
+}
+
+impl Filter {
+    /// Whether `s` (with the color tags in `tags`) passes every criterion.
+    pub fn matches(&self, s: &SessionInfo, tags: &Tags) -> bool {
+        if self.running_only && !s.is_running() {
+            return false;
+        }
+        if !self.kinds.contains(&classify(s)) {
+            return false;
+        }
+        if !self.hosts.is_empty() && !self.hosts.contains(&s.host) {
+            return false;
+        }
+        let namespace = s.namespace.as_deref().unwrap_or("");
+        let prefix = self.namespace.trim();
+        if !prefix.is_empty() && !namespace.starts_with(prefix) {
+            return false;
+        }
+        let terms: Vec<String> = self
+            .query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        if !terms.is_empty() {
+            let color = tags.get(&s.host, &s.id).map_or("", |c| c.as_str());
+            let haystack = format!(
+                "{}\n{}\n{}\n{}\n{}",
+                s.id,
+                s.title.as_deref().unwrap_or(""),
+                command_text(&s.cmd),
+                namespace,
+                color,
+            )
+            .to_lowercase();
+            if !terms.iter().all(|t| haystack.contains(t.as_str())) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The rows of `list` that pass, in list order.
+    pub fn apply<'a, S: Borrow<SessionInfo>>(
+        &self,
+        list: &'a [S],
+        tags: &Tags,
+    ) -> Vec<&'a SessionInfo> {
+        list.iter()
+            .map(Borrow::borrow)
+            .filter(|s| self.matches(s, tags))
+            .collect()
+    }
+
+    /// `set_filter`: `query` and `namespace` take the text; `running_only`
+    /// takes true/false; `hosts` and `kinds` take a comma-separated list
+    /// (`hosts`: empty or `all` means every host).
+    pub fn set(&mut self, field: FilterField, value: &str) -> Result<(), String> {
+        match field {
+            FilterField::Query => self.query = value.to_owned(),
+            FilterField::Namespace => self.namespace = value.trim().to_owned(),
+            FilterField::RunningOnly => {
+                self.running_only = parse_bool(value)
+                    .ok_or_else(|| format!("running_only: `{value}` is not true or false"))?
+            }
+            FilterField::Hosts => {
+                let hosts = parse_list(value);
+                self.hosts = if hosts.iter().any(|h| h == ALL_HOSTS) {
+                    Vec::new()
+                } else {
+                    hosts
+                };
+            }
+            FilterField::Kinds => {
+                let mut kinds = parse_list(value)
+                    .iter()
+                    .map(|k| parse_kind(k))
+                    .collect::<Result<Vec<_>, _>>()?;
+                kinds.sort();
+                kinds.dedup();
+                self.kinds = kinds;
+            }
+        }
+        Ok(())
+    }
+
+    /// `toggle_filter`: flips `running_only`, or adds / removes `value` in
+    /// `kinds` or `hosts`.
+    pub fn toggle(&mut self, field: FilterField, value: Option<&str>) -> Result<(), String> {
+        let value = value.map(str::trim).filter(|v| !v.is_empty());
+        match (field, value) {
+            (FilterField::RunningOnly, _) => self.running_only = !self.running_only,
+            (FilterField::Kinds, Some(v)) => {
+                let k = parse_kind(v)?;
+                if let Some(i) = self.kinds.iter().position(|x| *x == k) {
+                    self.kinds.remove(i);
+                } else {
+                    self.kinds.push(k);
+                    self.kinds.sort();
+                }
+            }
+            (FilterField::Hosts, Some(v)) => {
+                if let Some(i) = self.hosts.iter().position(|x| x == v) {
+                    self.hosts.remove(i);
+                } else {
+                    self.hosts.push(v.to_owned());
+                }
+            }
+            (FilterField::Kinds | FilterField::Hosts, None) => {
+                let field = field.as_str();
+                return Err(format!("toggle_filter {field}: needs a `value`"));
+            }
+            (FilterField::Query | FilterField::Namespace, _) => {
+                let field = field.as_str();
+                return Err(format!("toggle_filter: `{field}` is text; use set_filter"));
+            }
+        }
+        Ok(())
+    }
+
+    /// `$.filter` as JSON (see [`Self::data`]).
+    pub fn to_value<S: Borrow<SessionInfo>>(
+        &self,
+        list: &[S],
+        hosts: &[String],
+        shown: usize,
+    ) -> Value {
+        serde_json::to_value(self.data(list, hosts, shown)).expect("the filter serializes")
+    }
+
+    /// `$.filter`: the criteria, one flag per kind, the host choice for a
+    /// host select (`all`, or the one host chosen) and its options (`all`,
+    /// `hosts`: the known hosts, `local` first where there is one; then
+    /// hosts seen in the list), and the counts.
+    pub fn data<S: Borrow<SessionInfo>>(
+        &self,
+        list: &[S],
+        hosts: &[String],
+        shown: usize,
+    ) -> FilterData<'_> {
+        let mut choices = vec![ALL_HOSTS.to_owned()];
+        for h in hosts
+            .iter()
+            .chain(list.iter().map(|s| &s.borrow().host))
+            .chain(&self.hosts)
+        {
+            if !choices.contains(h) {
+                choices.push(h.clone());
+            }
+        }
+        let host_choice = match self.hosts.as_slice() {
+            [] => ALL_HOSTS.to_owned(),
+            [one] => one.clone(),
+            many => format!("{} hosts", many.len()),
+        };
+        let has = |k: SessionKind| self.kinds.contains(&k);
+        let host_items = choices
+            .iter()
+            .filter(|h| *h != ALL_HOSTS)
+            .map(|h| HostItemData {
+                host: h.clone(),
+                label: host_label(h),
+                checked: self.hosts.contains(h),
+            })
+            .collect();
+        FilterData {
+            all_hosts: self.hosts.is_empty(),
+            host_items,
+            query: &self.query,
+            hosts: &self.hosts,
+            kinds: &self.kinds,
+            running_only: self.running_only,
+            namespace: &self.namespace,
+            kind_deck: has(SessionKind::Deck),
+            kind_pi_rpc: has(SessionKind::PiRpc),
+            kind_process: has(SessionKind::Process),
+            host_choice,
+            host_choices: choices,
+            is_default: *self == Filter::default(),
+            shown,
+            total: list.len(),
+            hidden: list.len() - shown.min(list.len()),
+        }
+    }
+}
+
+/// `$.filter`: the session list filter (persisted in
+/// `~/.config/babysit-app/state.json`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FilterData<'a> {
+    /// No host restriction (`hosts` is empty).
+    all_hosts: bool,
+    /// One entry per known host, e.g. for a menu's `for_each`.
+    host_items: Vec<HostItemData>,
+    /// Whitespace-separated terms, each matched (case-insensitively)
+    /// against the id, title, command line, namespace and color tag name.
+    query: &'a str,
+    /// Hosts shown (empty: every host).
+    hosts: &'a [String],
+    /// Kinds shown: deck, pi_rpc, process.
+    kinds: &'a [SessionKind],
+    /// Only running sessions.
+    running_only: bool,
+    /// Namespace prefix (empty: any).
+    namespace: &'a str,
+    /// One flag per kind in `kinds`.
+    kind_deck: bool,
+    kind_pi_rpc: bool,
+    kind_process: bool,
+    /// `all`, the one host shown, or `N hosts`.
+    host_choice: String,
+    /// Options for a host select: `all`, `local`, then every known host.
+    host_choices: Vec<String>,
+    /// The filter equals the default (deck + pi_rpc, running only).
+    is_default: bool,
+    /// Rows shown, rows listed, rows hidden by the filter.
+    shown: usize,
+    total: usize,
+    hidden: usize,
+}
+
+/// A known host in `$.filter.host_items`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HostItemData {
+    host: String,
+    /// The host as the sidebar names it.
+    label: String,
+    /// The filter names this host.
+    checked: bool,
+}
+
+/// What the app persists between runs (`~/.config/babysit-app/state.json`).
+/// Read with [`SavedState::parse`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SavedState {
+    pub filter: Filter,
+    /// Hosts whose sidebar section is closed.
+    pub collapsed_hosts: Vec<String>,
+    /// The session opened last, reopened at the next start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_session: Option<SavedSession>,
+    /// Color tags (one per session) by `host/id` (see [`crate::tags`]).
+    #[serde(skip_serializing_if = "Tags::is_empty")]
+    pub tags: Tags,
+    /// Hosts the user added (`add_host`), followed besides the transport's
+    /// own (see [`crate::transport::Transport::base_hosts`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+}
+
+/// A session as saved in the state file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSession {
+    pub host: String,
+    pub id: String,
+}
+
+impl SavedState {
+    /// Parses a state file field by field, so that a value this version of the app
+    /// cannot read (a kind or tag color of a newer one, a value of the
+    /// wrong type) loses only itself, not every tag and setting: it is left
+    /// out, and the second value says why. Missing fields take their
+    /// defaults. An error only when the text is not a JSON object.
+    pub fn parse(text: &str) -> Result<(Self, Vec<String>), String> {
+        let value: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let Value::Object(fields) = value else {
+            return Err("not a JSON object".to_owned());
+        };
+        let mut dropped = unknown_keys(
+            &fields,
+            &["filter", "collapsed_hosts", "last_session", "tags", "hosts"],
+            "",
+        );
+        let state = Self {
+            filter: fields
+                .get("filter")
+                .map(|v| Filter::from_value_lenient(v, &mut dropped))
+                .unwrap_or_default(),
+            collapsed_hosts: field(&fields, "collapsed_hosts", "collapsed_hosts", &mut dropped)
+                .unwrap_or_default(),
+            last_session: field::<Option<SavedSession>>(
+                &fields,
+                "last_session",
+                "last_session",
+                &mut dropped,
+            )
+            .flatten(),
+            tags: fields
+                .get("tags")
+                .map(|v| Tags::from_value_lenient(v, &mut dropped))
+                .unwrap_or_default(),
+            hosts: field(&fields, "hosts", "hosts", &mut dropped).unwrap_or_default(),
+        };
+        Ok((state, dropped))
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("serializable") + "\n"
+    }
+}
+
+/// Why the keys of `fields` other than `known` are left out (a newer
+/// version's), each named after `prefix`.
+fn unknown_keys(fields: &Map<String, Value>, known: &[&str], prefix: &str) -> Vec<String> {
+    fields
+        .keys()
+        .filter(|k| !known.contains(&k.as_str()))
+        .map(|k| format!("{prefix}{k}: not known to this version"))
+        .collect()
+}
+
+/// `fields[key]` as a `T`: `None` when it is missing, or when it cannot be
+/// read, which adds why (naming it `what`) to `dropped`.
+fn field<T: DeserializeOwned>(
+    fields: &Map<String, Value>,
+    key: &str,
+    what: &str,
+    dropped: &mut Vec<String>,
+) -> Option<T> {
+    let v = fields.get(key)?;
+    serde_json::from_value(v.clone())
+        .map_err(|e| dropped.push(format!("{what}: {e}")))
+        .ok()
+}
+
+impl Filter {
+    /// A state file's `filter`, field by field (see [`SavedState::parse`]):
+    /// a kind this version of the app does not know is left out of `kinds`.
+    fn from_value_lenient(value: &Value, dropped: &mut Vec<String>) -> Self {
+        let mut f = Filter::default();
+        let Some(fields) = value.as_object() else {
+            dropped.push("filter: not an object".to_owned());
+            return f;
+        };
+        let known = ["query", "hosts", "kinds", "running_only", "namespace"];
+        dropped.extend(unknown_keys(fields, &known, "filter."));
+        if let Some(query) = field(fields, "query", "filter.query", dropped) {
+            f.query = query;
+        }
+        if let Some(hosts) = field(fields, "hosts", "filter.hosts", dropped) {
+            f.hosts = hosts;
+        }
+        match fields.get("kinds").map(Value::as_array) {
+            None => {}
+            Some(None) => dropped.push("filter.kinds: not an array".to_owned()),
+            Some(Some(kinds)) => {
+                f.kinds = kinds
+                    .iter()
+                    .filter_map(|k| {
+                        serde_json::from_value(k.clone())
+                            .map_err(|e| dropped.push(format!("filter.kinds: {e}")))
+                            .ok()
+                    })
+                    .collect();
+            }
+        }
+        if let Some(running_only) = field(fields, "running_only", "filter.running_only", dropped) {
+            f.running_only = running_only;
+        }
+        if let Some(namespace) = field(fields, "namespace", "filter.namespace", dropped) {
+            f.namespace = namespace;
+        }
+        f
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::parse_list as parse_rows;
+    use serde_json::json;
+
+    fn row(host: &str, id: &str, ns: &str, state: &str, cmd: &[&str]) -> SessionInfo {
+        SessionInfo::from_value(json!({
+            "host": host, "id": id, "namespace": ns, "state": state, "cmd": cmd,
+        }))
+        .unwrap()
+    }
+
+    fn rows() -> Vec<SessionInfo> {
+        let wrap = "stty -icanon -echo 2>/dev/null; exec \"$0\" \"$@\"";
+        vec![
+            row(
+                "local",
+                "deck1",
+                "pi-rpc",
+                "running",
+                &["pi", "--mode", "rpc"],
+            ),
+            row(
+                "ts://a",
+                "deck2",
+                "pi-rpc",
+                "killed",
+                &["pi", "--mode", "rpc"],
+            ),
+            row(
+                "ts://a",
+                "worker-7",
+                "pi/0001",
+                "running",
+                &["sh", "-c", wrap, "pi", "--mode", "rpc"],
+            ),
+            row(
+                "ts://b",
+                "build",
+                "pi/0001",
+                "running",
+                &["cargo", "build", "--release"],
+            ),
+            row("local", "sleepy", "tests", "exited", &["sleep", "600"]),
+        ]
+    }
+
+    fn ids(f: &Filter, list: &[SessionInfo]) -> Vec<String> {
+        f.apply(list, &Tags::default())
+            .iter()
+            .map(|s| s.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn query_matches_color_tags() {
+        use crate::tags::TagColor;
+        let list = rows();
+        let mut tags = Tags::default();
+        tags.set("ts://b", "build", TagColor::Red, 0);
+        tags.set("local", "sleepy", TagColor::Gray, 0);
+        let mut f = all();
+        f.query = "RED".into();
+        let shown: Vec<&str> = f
+            .apply(&list, &tags)
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(shown, ["build"]);
+        f.query = "gray tests".into();
+        let shown: Vec<&str> = f
+            .apply(&list, &tags)
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(shown, ["sleepy"]);
+        f.query = "blue".into();
+        assert!(f.apply(&list, &tags).is_empty());
+    }
+
+    fn all() -> Filter {
+        Filter {
+            kinds: SessionKind::ALL.to_vec(),
+            running_only: false,
+            ..Filter::default()
+        }
+    }
+
+    #[test]
+    fn default_shows_running_pi_rpc_sessions() {
+        let list = rows();
+        assert_eq!(ids(&Filter::default(), &list), ["deck1", "worker-7"]);
+        assert_eq!(ids(&all(), &list).len(), list.len());
+    }
+
+    #[test]
+    fn each_criterion() {
+        let list = rows();
+        let mut f = all();
+        f.running_only = true;
+        assert_eq!(ids(&f, &list), ["deck1", "worker-7", "build"]);
+
+        let mut f = all();
+        f.kinds = vec![SessionKind::Process];
+        assert_eq!(ids(&f, &list), ["build", "sleepy"]);
+        f.kinds.clear();
+        assert!(ids(&f, &list).is_empty(), "no kinds: nothing");
+
+        let mut f = all();
+        f.hosts = vec!["ts://a".into()];
+        assert_eq!(ids(&f, &list), ["deck2", "worker-7"]);
+        f.hosts.push("local".into());
+        assert_eq!(ids(&f, &list).len(), 4);
+
+        let mut f = all();
+        f.namespace = "pi/".into();
+        assert_eq!(ids(&f, &list), ["worker-7", "build"]);
+        f.namespace = " pi-rpc ".into();
+        assert_eq!(ids(&f, &list), ["deck1", "deck2"]);
+
+        let mut f = all();
+        // id, command (exec wrapper or not) and namespace, case-insensitive;
+        // every term must match.
+        f.query = "WORKER".into();
+        assert_eq!(ids(&f, &list), ["worker-7"]);
+        f.query = "release".into();
+        assert_eq!(ids(&f, &list), ["build"]);
+        f.query = "tests".into();
+        assert_eq!(ids(&f, &list), ["sleepy"]);
+        f.query = "pi --mode".into();
+        assert_eq!(ids(&f, &list), ["deck1", "deck2", "worker-7"]);
+        f.query = "pi cargo".into();
+        assert_eq!(
+            ids(&f, &list),
+            ["build"],
+            "pi in namespace, cargo in command"
+        );
+        f.query = "stty".into();
+        assert!(
+            ids(&f, &list).is_empty(),
+            "the exec wrapper is not searched"
+        );
+        f.query = "   ".into();
+        assert_eq!(ids(&f, &list).len(), list.len());
+        // The title too.
+        let mut titled = list.clone();
+        titled[0].title = Some("Fix the Flaky Test".into());
+        f.query = "flaky".into();
+        assert_eq!(ids(&f, &titled), [titled[0].id.clone()]);
+    }
+
+    #[test]
+    fn set_and_toggle() {
+        use FilterField::*;
+        let mut f = Filter::default();
+        f.set(Query, "abc").unwrap();
+        f.set(Namespace, " pi/ ").unwrap();
+        f.set(RunningOnly, "false").unwrap();
+        f.set(Hosts, "ts://a, local").unwrap();
+        f.set(Kinds, "process,deck,deck").unwrap();
+        assert_eq!(f.query, "abc");
+        assert_eq!(f.namespace, "pi/");
+        assert!(!f.running_only);
+        assert_eq!(f.hosts, ["ts://a", "local"]);
+        assert_eq!(f.kinds, [SessionKind::Deck, SessionKind::Process]);
+        f.set(Hosts, "all").unwrap();
+        assert!(f.hosts.is_empty());
+        assert!(f.set(RunningOnly, "maybe").is_err());
+        assert!(f.set(Kinds, "deck,robot").is_err());
+
+        f.toggle(RunningOnly, None).unwrap();
+        assert!(f.running_only);
+        f.toggle(Kinds, Some("deck")).unwrap();
+        assert_eq!(f.kinds, [SessionKind::Process]);
+        f.toggle(Kinds, Some("pi_rpc")).unwrap();
+        assert_eq!(f.kinds, [SessionKind::PiRpc, SessionKind::Process]);
+        f.toggle(Hosts, Some("ts://b")).unwrap();
+        f.toggle(Hosts, Some("local")).unwrap();
+        f.toggle(Hosts, Some("ts://b")).unwrap();
+        assert_eq!(f.hosts, ["local"]);
+        assert!(f.toggle(Kinds, None).is_err());
+        assert!(f.toggle(Query, Some("x")).is_err());
+        // Unknown fields are not a `FilterField`.
+        assert!(serde_json::from_value::<FilterField>(json!("color")).is_err());
+        assert_eq!(
+            serde_json::from_value::<FilterField>(json!("running_only")).unwrap(),
+            RunningOnly
+        );
+    }
+
+    #[test]
+    fn data_model() {
+        let list = rows();
+        let f = Filter::default();
+        let shown = f.apply(&list, &Tags::default()).len();
+        let v = f.to_value(
+            &list,
+            &["local".into(), "ts://a".into(), "ts://c".into()],
+            shown,
+        );
+        assert_eq!(v["kind_deck"], true);
+        assert_eq!(v["kind_pi_rpc"], true);
+        assert_eq!(v["kind_process"], false);
+        assert_eq!(v["kinds"], json!(["deck", "pi_rpc"]));
+        assert_eq!(v["running_only"], true);
+        assert_eq!(v["host_choice"], "all");
+        assert_eq!(
+            v["host_choices"],
+            json!(["all", "local", "ts://a", "ts://c", "ts://b"])
+        );
+        assert_eq!(v["is_default"], true);
+        assert_eq!(
+            (v["shown"].clone(), v["total"].clone(), v["hidden"].clone()),
+            (json!(2), json!(5), json!(3))
+        );
+        let mut f = f;
+        f.hosts = vec!["ts://z".into()];
+        let v = f.to_value(&list, &[], 0);
+        assert_eq!(v["host_choice"], "ts://z");
+        assert!(
+            v["host_choices"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("ts://z"))
+        );
+        assert_eq!(v["is_default"], false);
+    }
+
+    #[test]
+    fn state_round_trip_and_defaults() {
+        let mut s = SavedState::default();
+        s.filter.query = "x".into();
+        s.filter.kinds = vec![SessionKind::Process];
+        let parse = |text: &str| {
+            SavedState::parse(text).map(|(s, dropped)| {
+                assert!(dropped.is_empty(), "{dropped:?}");
+                s
+            })
+        };
+        assert_eq!(parse(&s.to_json()).unwrap(), s);
+        // Missing fields take defaults.
+        let partial = parse(r#"{"filter": {"query": "q"}}"#).unwrap();
+        assert_eq!(partial.filter.query, "q");
+        assert_eq!(partial.filter.kinds, Filter::default().kinds);
+        assert!(partial.filter.running_only);
+        assert_eq!(parse("{}").unwrap(), SavedState::default());
+        assert!(SavedState::parse("nope").is_err());
+        assert!(SavedState::parse("[]").is_err());
+        // Tags round-trip; files written before tags existed read fine.
+        let mut s = SavedState::default();
+        s.tags.set("local", "a", crate::tags::TagColor::Green, 7);
+        assert_eq!(parse(&s.to_json()).unwrap(), s);
+        assert!(!SavedState::default().to_json().contains("tags"));
+    }
+
+    /// A value this version of the app cannot read (e.g. written by a newer one) loses
+    /// only itself: the other tags, settings and kinds stay.
+    #[test]
+    fn unreadable_values_lose_only_themselves() {
+        let text = r#"{
+            "filter": {"query": "q", "kinds": ["deck", "robot"], "running_only": "yes"},
+            "collapsed_hosts": ["ts://a"],
+            "last_session": {"host": "local"},
+            "tags": {
+                "local/a": {"color": "red", "seen": 1},
+                "local/b": {"color": "teal", "seen": 1}
+            },
+            "future": 1
+        }"#;
+        let (s, dropped) = SavedState::parse(text).unwrap();
+        assert_eq!(s.filter.query, "q");
+        assert_eq!(s.filter.kinds, [SessionKind::Deck]);
+        assert!(s.filter.running_only, "the default");
+        assert_eq!(s.collapsed_hosts, ["ts://a"]);
+        assert_eq!(s.last_session, None);
+        assert_eq!(s.tags.get("local", "a"), Some(crate::tags::TagColor::Red));
+        assert_eq!(s.tags.get("local", "b"), None);
+        // robot, running_only, last_session, local/b and future.
+        assert_eq!(dropped.len(), 5, "{dropped:?}");
+    }
+
+    #[test]
+    fn recorded_list_default_filter() {
+        let list = parse_rows(include_bytes!(
+            "../tests/fixtures/babysit-list-all-kinds.json"
+        ))
+        .unwrap();
+        let shown = Filter::default().apply(&list, &Tags::default());
+        assert!(!shown.is_empty());
+        assert!(
+            shown
+                .iter()
+                .all(|s| s.is_running() && classify(s) != SessionKind::Process)
+        );
+        assert!(shown.iter().any(|s| s.host != "local"), "across hosts");
+    }
+}

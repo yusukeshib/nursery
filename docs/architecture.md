@@ -7,22 +7,22 @@
                  ▲  list / events / run / attach / log / kill
                  │  (Transport)
 ┌────────────────┴─────────────────┐
-│ engine (nursery-core, no GPUI)   │  all state and behavior
+│ engine (babysit-app-core, no GPUI)   │  all state and behavior
 └────────────────┬─────────────────┘
                  │  EngineHandle (in-process): state, action, uses; subscribe
               window (GPUI)
 ```
 
 babysit owns session state: every host's babysit serves its own sessions
-(list and changes, output, actions), and nursery connects to each host and
-draws: nursery is babysit's UI. Agents observe and control sessions with the
-babysit CLI directly, so nursery has no control socket or headless mode. What
-is nursery's own (how sessions become transcripts and how they look) agents
+(list and changes, output, actions), and the app connects to each host and
+draws: the app is babysit's UI. Agents observe and control sessions with the
+babysit CLI directly, so the app has no control socket or headless mode. What
+is the app's own (how sessions become transcripts and how they look) agents
 check with `ui check` and `ui render`, which renders recorded data or, with
 `--live`, what the app would show now on the real hosts (see
 [ui-definition.md](ui-definition.md)).
 
-- **`crates/nursery-core`**: everything that is not drawing.
+- **`crates/babysit-app-core`**: everything that is not drawing.
   - `transport`: the `Transport` trait and its two implementations, which
     send the same `babysit` arguments (`transport::args`). Every remote
     operation is a `babysit` command, so local, SSH and tailnet hosts work
@@ -46,7 +46,7 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     answers (`babysit hosts --json`), learning their addresses; until then
     a host is dialed by its MagicDNS name `babysit-<name>`.
     `tests/tailnet_live.rs` checks it read-only against a real host when
-    `NURSERY_TAILNET_HOST` is set.
+    `BABYSIT_APP_TAILNET_HOST` is set.
   - `engine`: owns the session list, the open session, its transcript,
     filters, notices and the actions, and builds the data model (`$`). It
     runs on its own thread with a single-threaded executor. By concern:
@@ -83,7 +83,7 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     the header against the `$` it comes with and the list).
     `uses` names the large raw fields the window's definition reads; the
     others are left out of `$`.
-  - `pi`: what nursery knows about `pi --mode rpc` sessions: `pi::rpc`
+  - `pi`: what the app knows about `pi --mode rpc` sessions: `pi::rpc`
     (the tolerant pi RPC record types and command builders, the pi wire
     protocol, unrelated to `engine::protocol`), `pi::sync` (opening a deck
     session that runs), `pi::reducer` (turns pi RPC records into
@@ -111,7 +111,7 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     `go_forward` through the window's history). A definition's action prop is an
     `ActionProp`: the parsed action, or the JSON as written when it does
     not parse, so `ui check` can say why.
-- **`crates/nursery`**: the GPUI app. `main.rs` starts `desktop` (the
+- **`crates/babysit-app`**: the GPUI app. `main.rs` starts `desktop` (the
   command line, the window on `CliTransport`, the updater, SIGTERM, window
   bounds) or, on iOS, `ios` (one window on `TailnetTransport`, the platform
   from `gpui_platform`, embedded fonts because GPUI's iOS text system loads
@@ -154,19 +154,19 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
 ## Sessions
 
 - **Kinds**, decided from the list row:
-  - `deck`: `pi --mode rpc` in namespace `pi-rpc`, as nursery starts it
+  - `deck`: `pi --mode rpc` in namespace `pi-rpc`, as the app starts it
     (`babysit run -d --namespace pi-rpc -- pi --mode rpc`): the program
     is a `pi` executable itself. Full control while it runs. Anything
     else in that namespace is not a deck session; pi run by a wrapper or
     a shell there is `pi_rpc`, since the wrapper's stdin need not be pi's.
-  - `pi_rpc`: any other `pi --mode rpc`, one nursery did not start: its
+  - `pi_rpc`: any other `pi --mode rpc`, one the app did not start: its
     command line runs a `pi` executable with `--mode rpc`, directly, as
     the arguments of a wrapper, or as a command of a shell's `-c` script
     (the shell possibly started through `env`, `nohup`, `timeout`, `nice`
     or `exec`; in the script, pi may follow assignments, wrappers and
     reserved words such as `then` or `!`). A script that only passes `pi
     --mode rpc` to another program is a process. Read-only, because its stdin belongs to whoever started it:
-    anything nursery wrote would be read by pi as if its owner sent it.
+    anything the app wrote would be read by pi as if its owner sent it.
     To instruct it, ask its owner.
   - `process`: anything else. Read-only Log and Screen views.
 - **The list** follows one `babysit events` stream per host (`hello`, a
@@ -188,7 +188,7 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   older babysit: clap's usage error) has its list polled every 5 s
   instead, and `events` tried again every 60 s; any other end of a stream
   is a disconnect, retried with backoff. `babysit events` ends when its stdin closes,
-  so nursery keeps that pipe open. Rows are shared (`Arc`) between the
+  so the app keeps that pipe open. Rows are shared (`Arc`) between the
   host watchers and the engine, not copied. Each row's `status` from
   babysit is shown as is (`dead` when the owner died without recording an
   exit); for older babysit it is derived from `state` and `alive`.
@@ -244,9 +244,9 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   outside a run (an extension command's, which never settles a run) does
   not; any closes when the session ends; one with a `timeout` is `timed
   out` once pi's own message timestamps show that much time passing after
-  it, or that long (less what they showed) after nursery saw it, by
-  nursery's clock (a timer marks it; pi's timestamps are never compared
-  with nursery's clock, so clock skew cannot expire a dialog early). The
+  it, or that long (less what they showed) after the app saw it, by
+  the app's clock (a timer marks it; pi's timestamps are never compared
+  with the app's clock, so clock skew cannot expire a dialog early). The
   engine remembers the dialogs it answered, so a session opened again
   shows them answered, and keeps the dialogs a session was left with
   pending: opened again, they join the reported ones unless what was read
@@ -286,7 +286,7 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   the position; the transcript is
   rebuilt from what it was built from: the raw lines read so far, which
   the engine keeps as bytes (not parsed), and the notices and the
-  session's end; its dialogs keep the expiry they had (when nursery saw
+  session's end; its dialogs keep the expiry they had (when the app saw
   them is not in the output). Items are keyed by the offset of the line that made
   them, so they keep their keys (and expanded blocks) across the rebuild,
   and `$.current.prepended` says exactly how far the shown items moved. A
@@ -319,15 +319,15 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   only the context usage and the model, from the transcript (a read-only
   transcript may hold only part of the session, so no totals or cost).
   pi's ` (sub)` after the cost needs pi's auth
-  store, which RPC does not expose; nursery adds it only for the
+  store, which RPC does not expose; the app adds it only for the
   `kimi-coding` provider, which pi marks without the store.
-- **Color tags** are nursery's, not babysit's: one color per session in
+- **Color tags** are the app's, not babysit's: one color per session in
   `state.json` under `tags`, keyed by `host/id`, with when the session
   was last listed. An entry whose session has not been listed for 7 days
   is dropped, but only while its host's list is read without an error,
   so an unreachable host keeps its sessions' colors.
 - **`state.json`** (the filter, collapsed hosts, the session opened last,
-  color tags) is read value by value: a value nursery cannot read (a
+  color tags) is read value by value: a value the app cannot read (a
   kind, color or field of a newer version) loses only itself, and a copy
   of the file is kept as `state.json.bad` before it is saved again. A
   file that is not JSON is moved to `state.json.bad`; when it cannot be
@@ -336,7 +336,7 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
 - **Links** (`babysit://open?host=…&session=…`, from a session's view or
   from the system) open the session they name, with `local` meaning the
   host of the session that shows the link. Any web page or document can
-  open one, so a link to a host nursery does not read sessions from (not
+  open one, so a link to a host the app does not read sessions from (not
   a fixed host, not in `babysit hosts`, without listed rows) is refused with a
   notice: babysit is never asked to connect to it. Until `babysit hosts`
   (or, for a `ts://` host, this machine's tailnet name) is known, the
@@ -353,7 +353,7 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   took (matched to its response by a command id of the engine's own;
   none after 5 s without one). `dequeue` (pi's ⌥↑) sends only
   `clear_queue`. The window puts the texts back in the composer.
-- **Stop** runs `babysit kill` only from an explicit action. Sessions nursery
+- **Stop** runs `babysit kill` only from an explicit action. Sessions the app
   does not control need a second, confirming Stop; a confirming Stop less
   than 500 ms after the first is the second click of a double-click and is
   ignored. Closing the window never stops a session.
@@ -368,10 +368,10 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   and GPUI Kit.
 - UI as a data definition that names roles: agents can change and verify the
   layout (`ui check`, `ui render`) while the design stays consistent.
-- State in babysit, drawing in nursery: babysit runs on every host and is
-  already what agents use, so it is the one source of truth. nursery keeps
+- State in babysit, drawing in the app: babysit runs on every host and is
+  already what agents use, so it is the one source of truth. The app keeps
   pi knowledge (session kinds, transcripts) so babysit stays pi-agnostic.
-- An engine inside nursery separates the state built from babysit streams
+- An engine inside the app separates the state built from babysit streams
   from the view, so the window holds only view state.
 - `babysit events` instead of polling: polling all hosts moved about 5 MB
   every 5 s.

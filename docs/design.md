@@ -1,6 +1,6 @@
 # Design
 
-nursery is a Mac app for watching and steering coding agents. It follows the
+babysit is a Mac app for watching and steering coding agents. It follows the
 macOS Human Interface Guidelines and looks like a standard Mac app (Mail,
 Finder, Xcode); it does not invent its own visual language.
 
@@ -59,7 +59,7 @@ Decide details from these.
 - **Sidebar**: 260 pt wide by default; dragging its right edge resizes it
   (200 to 480 pt), and the width is remembered across restarts. One
   collapsible section per host (This Mac, then tailnet hosts). Within a
-  host, agents nursery started come first, then subagents, then
+  host, agents the app started come first, then subagents, then
   processes, each group newest first (no group headers). A row is one
   line: the kind icon (a robot for an agent, two linked nodes for a
   subagent, a terminal for a process), the session title (babysit
@@ -74,25 +74,25 @@ Decide details from these.
   a separator and Finder's row of color dots (Red,
   Orange, Yellow, Green, Blue, Purple, Gray). A session has at most one
   color: clicking a dot sets it, clicking the checked dot clears it.
-  nursery keeps the colors in `state.json`; the filter also matches color
-  names (`red`). Stop kills a session nursery started at once; for any
-  other session (one nursery only reads) it first asks in a sheet, as a
+  The app keeps the colors in `state.json`; the filter also matches color
+  names (`red`). Stop kills a session the app started at once; for any
+  other session (one the app only reads) it first asks in a sheet, as a
   Mac app confirms a destructive action: “Stop “title”?” with Cancel
   (Esc) and a destructive Stop button. When a verified update of the app is ready, it
   shows as a toast floating
   at the top center of the window, over the content (nothing moves): a
   pill on a translucent material (dark in dark mode, light in light mode)
-  with a leading check icon, "nursery 0.1.N is ready", an accent Restart
-  to Update button and a small round ✕. It shows "Installing nursery
+  with a leading check icon, "babysit 0.1.N is ready", an accent Restart
+  to Update button and a small round ✕. It shows "Installing babysit
   0.1.N…" while it installs and the error after a failed install (with
   Restart to Update to retry), or a newer version that became ready
-  meanwhile. nursery never restarts on its own. ✕ hides
-  the toast for that version until a newer one is ready or nursery
-  restarts; the update stays in the app menu as nursery > Restart to
+  meanwhile. The app never restarts on its own. ✕ hides
+  the toast for that version until a newer one is ready or the app
+  restarts; the update stays in the app menu as babysit > Restart to
   Update (0.1.N)… (Installing Update…, disabled, while it installs), which
-  also retries a failed install. nursery > Check for Updates… (disabled
+  also retries a failed install. babysit > Check for Updates… (disabled
   while a check runs, and in builds that do not update themselves) checks
-  at once; "nursery 0.1.N is up to date" or the error shows in the same
+  at once; "babysit 0.1.N is up to date" or the error shows in the same
   kind of toast. At the bottom, a Filter
   field and a menu that opens upward (kinds, Running Only, hosts, Reset).
 - **Header**: the session title with its color dot and one line of
@@ -126,14 +126,14 @@ Decide details from these.
   is collapsed, as in pi's TUI. Clicking an image opens a preview sheet
   with the image as large as fits the window (its aspect kept); Esc, a
   click outside the image or the close button closes it.
-- **Read-only sessions look like the ones nursery controls**: a pi
+- **Read-only sessions look like the ones the app controls**: a pi
   subagent (driven by its parent) has the same header (its kind reads
   `pi`), transcript, extension widgets, status line and dialog cards, each
   in the same place. Only the composer row is a note instead
   ("Read-only: this subagent is driven by its parent session."), drawn
   over the composer's row, which stays laid out but hidden, so nothing
   else moves whatever the text size; the queue has no `⌥↑` hint. A
-  session nursery started has the same note once it has ended (exited,
+  session the app started has the same note once it has ended (exited,
   killed or dead): "This session has ended.", with its transcript still
   readable. A session that runs keeps its composer, disabled with the
   reason while it connects or reconnects. What differs on purpose: a
@@ -375,7 +375,7 @@ The window is described by a JSON UI definition (see the README). It names
 roles for text styles (`title`, `body`, `secondary`, `code`, `diff`, ...),
 surfaces (`card`, `band`, `accent_band`, `attention`, ...), button variants,
 symbols and tints. Concrete fonts, colors and sizes live in
-`crates/nursery/src/style.rs`, so every definition stays consistent with this
+`crates/babysit-app/src/style.rs`, so every definition stays consistent with this
 design. Gaps and paddings are numbers (points) where they are the same on
 every platform; the ones that differ (side margins, bar heights) are named
 by role (`margin`, `bar`), and `style.rs` gives each platform's value.

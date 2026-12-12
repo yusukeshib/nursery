@@ -58,7 +58,7 @@ jobs:
 
       # The device target, with the app's lints.
       - name: Clippy (aarch64-apple-ios)
-        run: cargo clippy -p nursery --target aarch64-apple-ios -- -D warnings
+        run: cargo clippy -p babysit-app --target aarch64-apple-ios -- -D warnings
 
       # The simulator app, as scripts/ios-bundle.sh packages it (Info.plist,
       # ad-hoc signature).

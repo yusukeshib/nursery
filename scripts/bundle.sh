@@ -1,16 +1,16 @@
 #!/bin/sh
-# Builds nursery.app (release) so nursery opens from Finder, the Dock and
+# Builds babysit.app (release) so the app opens from Finder, the Dock and
 # Spotlight like any Mac app.
 #
-#   scripts/bundle.sh             # -> target/release/bundle/nursery.app
-#   scripts/bundle.sh --install   # ... and replace ~/Applications/nursery.app
+#   scripts/bundle.sh             # -> target/release/bundle/babysit.app
+#   scripts/bundle.sh --install   # ... and replace ~/Applications/babysit.app
 #
-# NURSERY_VERSION sets CFBundleShortVersionString and NURSERY_BUILD_NUMBER
+# BABYSIT_APP_VERSION sets CFBundleShortVersionString and BABYSIT_APP_BUILD_NUMBER
 # sets CFBundleVersion (both default to the workspace version in Cargo.toml).
 # The bundle gets an ad-hoc signature; scripts/release.sh re-signs it with a
 # Developer ID for distribution.
 #
-# Started this way, the app gets launchd's minimal PATH; nursery then takes
+# Started this way, the app gets launchd's minimal PATH; it then takes
 # PATH from your login shell to find babysit (see adopt_login_shell_path).
 set -eu
 cd "$(dirname "$0")/.."
@@ -23,23 +23,23 @@ case "${1:-}" in
 esac
 
 scripts/patch-deps.sh >/dev/null
-cargo build --release --locked -p nursery
+cargo build --release --locked -p babysit-app
 
-version=${NURSERY_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)}
-build_number=${NURSERY_BUILD_NUMBER:-$version}
-app=target/release/bundle/nursery.app
+version=${BABYSIT_APP_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)}
+build_number=${BABYSIT_APP_BUILD_NUMBER:-$version}
+app=target/release/bundle/babysit.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
-cp target/release/nursery "$app/Contents/MacOS/nursery"
+cp target/release/babysit-app "$app/Contents/MacOS/babysit-app"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>nursery</string>
-  <key>CFBundleDisplayName</key><string>nursery</string>
-  <key>CFBundleIdentifier</key><string>com.yusukeshib.nursery</string>
-  <key>CFBundleExecutable</key><string>nursery</string>
+  <key>CFBundleName</key><string>babysit</string>
+  <key>CFBundleDisplayName</key><string>babysit</string>
+  <key>CFBundleIdentifier</key><string>dev.yusukeshib.babysit</string>
+  <key>CFBundleExecutable</key><string>babysit-app</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>$build_number</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
@@ -49,7 +49,7 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
-      <key>CFBundleURLName</key><string>com.yusukeshib.nursery</string>
+      <key>CFBundleURLName</key><string>dev.yusukeshib.babysit</string>
       <key>CFBundleURLSchemes</key><array><string>babysit</string></array>
     </dict>
   </array>
@@ -63,7 +63,7 @@ echo "built $app ($version)"
 
 if $install; then
   mkdir -p "$HOME/Applications"
-  rm -rf "$HOME/Applications/nursery.app"
-  cp -R "$app" "$HOME/Applications/nursery.app"
-  echo "installed $HOME/Applications/nursery.app"
+  rm -rf "$HOME/Applications/babysit.app"
+  cp -R "$app" "$HOME/Applications/babysit.app"
+  echo "installed $HOME/Applications/babysit.app"
 fi

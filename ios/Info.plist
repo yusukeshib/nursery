@@ -5,15 +5,15 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>nursery</string>
+	<string>babysit</string>
 	<key>CFBundleExecutable</key>
-	<string>nursery</string>
+	<string>babysit-app</string>
 	<key>CFBundleIdentifier</key>
-	<string>dev.yusukeshib.nursery.ios</string>
+	<string>dev.yusukeshib.babysit.ios</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>nursery</string>
+	<string>babysit</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -40,7 +40,7 @@
 	<key>MinimumOSVersion</key>
 	<string>15.0</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>nursery connects to babysit on your tailnet hosts.</string>
+	<string>This app connects to babysit on your tailnet hosts.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
