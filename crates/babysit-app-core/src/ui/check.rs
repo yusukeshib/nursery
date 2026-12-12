@@ -2112,12 +2112,10 @@ mod tests {
              "children": [{"id": "pt", "type": "text", "text": "x"}]}
         ]}}"#;
         let p = pointers(text);
-        for ptr in ["/layout/children/0/action/host"] {
-            assert!(
-                p.contains(&(Severity::Error, ptr.to_owned())),
-                "{ptr}: {p:?}"
-            );
-        }
+        assert!(
+            p.contains(&(Severity::Error, "/layout/children/0/action/host".to_owned())),
+            "{p:?}"
+        );
         assert!(p.contains(&(
             Severity::Warning,
             "/layout/children/0/context_menu/0/action".to_owned()
