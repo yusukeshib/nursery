@@ -13,9 +13,14 @@ use nursery_core::ui::{Surface, TextStyle, Tint};
 pub const UI_FONT: &str = ".SystemUIFont";
 /// Monospaced text: SF Mono, registered from the system font files by
 /// [`load_fonts`] (macOS does not list it as a family).
+#[cfg(not(target_os = "ios"))]
 pub const MONO_FONT: &str = ".SF NS Mono";
+/// Monospaced text on iOS: Noto Sans Mono, embedded (see [`load_fonts`]).
+#[cfg(target_os = "ios")]
+pub const MONO_FONT: &str = "Noto Sans Mono";
 
 /// Registers SF Mono with the text system (once per process).
+#[cfg(not(target_os = "ios"))]
 pub fn load_fonts(cx: &App) {
     static LOADED: std::sync::Once = std::sync::Once::new();
     LOADED.call_once(|| {
@@ -29,6 +34,33 @@ pub fn load_fonts(cx: &App) {
         .collect();
         if let Err(e) = cx.text_system().add_fonts(fonts) {
             eprintln!("nursery: cannot load SF Mono: {e:#}");
+        }
+    });
+}
+
+/// Registers the fonts embedded for iOS (once per process). GPUI's iOS
+/// text system loads no installed font but the system UI font (it cannot
+/// read their traits), so the monospaced font is embedded, and so is Noto
+/// Sans: a family of GPUI's fallback stack, which a family that cannot be
+/// found resolves to instead of panicking (GPUI Kit's theme probes one at
+/// its init). Both are under the SIL Open Font License (`ios/fonts`).
+#[cfg(target_os = "ios")]
+pub fn load_fonts(cx: &App) {
+    static LOADED: std::sync::Once = std::sync::Once::new();
+    LOADED.call_once(|| {
+        let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
+            include_bytes!("../../../ios/fonts/NotoSans-Regular.ttf")
+                .as_slice()
+                .into(),
+            include_bytes!("../../../ios/fonts/NotoSansMono-Regular.ttf")
+                .as_slice()
+                .into(),
+            include_bytes!("../../../ios/fonts/NotoSansMono-Bold.ttf")
+                .as_slice()
+                .into(),
+        ];
+        if let Err(e) = cx.text_system().add_fonts(fonts) {
+            eprintln!("nursery: cannot load the embedded fonts: {e:#}");
         }
     });
 }

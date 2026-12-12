@@ -154,6 +154,35 @@ Started this way the app gets launchd's minimal `PATH`. When `babysit` is not
 on it and `NURSERY_BABYSIT` is unset, nursery takes `PATH` from your login
 shell (`$SHELL -l -i`), as a terminal would have it.
 
+### iOS (preview)
+
+The same window runs on iPhone and iPad. It reaches only babysit hosts on
+your tailnet (`ts://<name>`, `babysit serve`), through the Tailscale app;
+there is no `local` host and nothing is started on the device. It needs
+Xcode (`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` when
+`xcode-select` points at the Command Line Tools) and the iOS targets of the
+pinned toolchain (`rustup target add aarch64-apple-ios aarch64-apple-ios-sim`).
+
+```sh
+scripts/ios-bundle.sh sim     # -> target/ios/sim/nursery.app
+xcrun simctl install booted target/ios/sim/nursery.app
+xcrun simctl launch booted dev.yusukeshib.nursery.ios
+
+# A device: an Apple Development identity and a provisioning profile for
+# dev.yusukeshib.nursery.ios that lists the device.
+scripts/ios-bundle.sh device "Apple Development: …" path/to/profile.mobileprovision
+xcrun devicectl device install app --device <id> target/ios/device/nursery.app
+```
+
+The simulator uses this Mac's network, so the Mac's Tailscale reaches the
+hosts. Hosts are added with the `add_host` action (an in-app sheet is still
+to come); until then, add them to the app's state file
+(`Library/Application Support/nursery/state.json` in its data container,
+`xcrun simctl get_app_container booted dev.yusukeshib.nursery.ios data`):
+`{"hosts": ["ts://<name>"]}`. One host is enough: the others it knows are
+found through it. The fonts embedded for iOS (`ios/fonts`) are Noto Sans and
+Noto Sans Mono, under the SIL Open Font License.
+
 ### babysit:// links
 
 The bundle registers nursery as the handler of the `babysit` URL scheme.

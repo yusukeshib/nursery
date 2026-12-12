@@ -8,11 +8,17 @@ use std::time::SystemTime;
 use nursery_core::ui::{self, Definition, Issue};
 use serde_json::{Value, json};
 
+/// `~/.config/nursery`; on iOS, where the app's sandbox has no `.config`,
+/// its `Library/Application Support/nursery`.
 pub fn config_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
-    home.join(".config").join("nursery")
+    if cfg!(target_os = "ios") {
+        home.join("Library/Application Support/nursery")
+    } else {
+        home.join(".config").join("nursery")
+    }
 }
 
 pub fn default_definition_path() -> PathBuf {
