@@ -1422,8 +1422,10 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             } else {
                 text
             };
+            // Replies are text to read: the body size of SF Pro, as the
+            // user's messages and thinking.
             div()
-                .text_size(env.size(12.))
+                .text_size(env.size(13.))
                 .text_color(pal.label)
                 .child(
                     TextView::markdown(env.element_id(&node.id), text).selectable(env.selectable),

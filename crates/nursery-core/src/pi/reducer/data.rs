@@ -131,6 +131,10 @@ pub struct ToolItemData<'a> {
     /// One line from the arguments: the `description`, else the
     /// command, path, ...
     summary: String,
+    /// The summary is code (a command, a pattern, or arguments without a
+    /// field to show), not text to read (a description, path, query or
+    /// URL): the default definition shows it monospaced.
+    summary_is_code: bool,
     /// The purpose the call states in a `description` argument (any
     /// tool's), trimmed; empty when none. A described call has no
     /// collapsed preview: collapsed, it is the header alone.
@@ -775,6 +779,7 @@ impl ToolItem {
             None
         };
         let tool_kind = tool_kind(&self.tool_name);
+        let (summary, summary_is_code) = tool_summary(&self.args, &self.args_stream);
         let diff = edit_diff(&self.args);
         let preview = tool_preview(&self.tool_name, &self.args, &result_text, self.is_error);
         ToolItemData {
@@ -784,7 +789,8 @@ impl ToolItem {
             tool_name: &self.tool_name,
             args: uses.args.then_some(&self.args),
             args_text: cap_lines(&args_text, 200, 20_000),
-            summary: tool_summary(&self.args, &self.args_stream),
+            summary,
+            summary_is_code,
             description: tool_description(&self.args).unwrap_or(""),
             links: &self.links,
             has_links: !self.links.is_empty(),
@@ -898,30 +904,33 @@ pub(super) fn cap_lines(s: &str, max_lines: usize, max_chars: usize) -> String {
 /// A one-line description of a tool call from its arguments: the
 /// description it states (see [`tool_description`]), else its command,
 /// path, pattern, ...
-fn tool_summary(args: &Value, stream: &str) -> String {
+/// A tool call's one-line summary, and whether it is code (see
+/// `ToolItemData::summary_is_code`).
+fn tool_summary(args: &Value, stream: &str) -> (String, bool) {
     if let Some(d) = tool_description(args) {
-        return one_line(d, 120);
+        return (one_line(d, 120), false);
     }
-    const KEYS: &[&str] = &[
-        "command",
-        "path",
-        "file_path",
-        "pattern",
-        "query",
-        "url",
-        "description",
+    /// The fields a summary comes from, in order, and whether each is code.
+    const KEYS: &[(&str, bool)] = &[
+        ("command", true),
+        ("path", false),
+        ("file_path", false),
+        ("pattern", true),
+        ("query", false),
+        ("url", false),
+        ("description", false),
     ];
-    let s = match args {
+    let (s, code) = match args {
         Value::Object(o) => KEYS
             .iter()
-            .find_map(|k| o.get(*k).and_then(Value::as_str))
-            .or_else(|| o.values().find_map(Value::as_str))
-            .map(str::to_owned)
-            .unwrap_or_else(|| args.to_string()),
-        Value::Null => stream.to_owned(),
-        other => other.to_string(),
+            .find_map(|(k, code)| o.get(*k).and_then(Value::as_str).map(|v| (v, *code)))
+            .or_else(|| o.values().find_map(Value::as_str).map(|v| (v, true)))
+            .map(|(v, code)| (v.to_owned(), code))
+            .unwrap_or_else(|| (args.to_string(), true)),
+        Value::Null => (stream.to_owned(), true),
+        other => (other.to_string(), true),
     };
-    one_line(&s, 120)
+    (one_line(&s, 120), code)
 }
 
 pub(super) fn format_duration(ms: u64) -> String {

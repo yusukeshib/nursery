@@ -805,7 +805,7 @@ fn one_tool_link_is_the_summary(cx: &mut TestAppContext) {
         .clone();
     let block = format!("transcript-{key}-tool-block");
     let toggle = format!("{block}-toggle");
-    let summary = format!("transcript-{key}-tool-summary-description-text");
+    let summary = format!("transcript-{key}-tool-summary-prose-text");
     let bounds = |cx: &mut VisualTestContext, id: &str| {
         cx.update(|window, _| find(window, &[], &id.to_owned().into()).map(|e| e.bounds()))
     };
