@@ -368,6 +368,26 @@
             ]
           },
           {
+            "id": "process-command-area",
+            "type": "column",
+            "visible": "$.session.is_process",
+            "children": [
+              {
+                "id": "process-command",
+                "type": "column",
+                "separator": ["bottom"],
+                "padding_x": 16,
+                "padding_y": 8,
+                "gap": 2,
+                "visible": "$.session.command",
+                "children": [
+                  { "id": "process-command-text", "type": "text", "text": "{{ $.session.command }}", "style": "code" },
+                  { "id": "process-command-cwd", "type": "text", "text": "{{ $.session.cwd }}", "style": "caption", "truncate": true, "visible": "$.session.cwd" }
+                ]
+              }
+            ]
+          },
+          {
             "id": "log-area",
             "type": "column",
             "grow": true,
