@@ -4,8 +4,9 @@
 //! a child session's row) slides in from the right while the page it
 //! leaves slides a little to the left under it (a push); Back (the button,
 //! ⌘[, the edge swipe) slides the page shown out to the right over the one
-//! it goes back to (a pop). Opening a session from the list (the drawer),
-//! Forward and a wide window switch at once, as before.
+//! it goes back to (a pop); Forward slides it in again (a push). Opening a
+//! session from the list (the drawer) and a wide window switch at once, as
+//! before.
 //!
 //! Only the view animates: the engine opens the session as always and the
 //! history ([`super::history`]) is unchanged. A move is expected when the
