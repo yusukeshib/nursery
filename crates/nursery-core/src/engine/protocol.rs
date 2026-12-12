@@ -180,6 +180,19 @@ pub enum Action {
     ToggleHost {
         host: String,
     },
+    /// Follow `host` besides the transport's own hosts, and ask it for
+    /// more (`babysit hosts`); saved in the state file. Trimmed; where the
+    /// transport has no `local` (iOS), only tailnet hosts, and a bare
+    /// `<name>` means `ts://<name>`. A host followed already is left as
+    /// it is.
+    AddHost {
+        host: String,
+    },
+    /// Stop following a host added with [`Action::AddHost`]. Its rows go,
+    /// unless `babysit hosts` of another host still lists it.
+    RemoveHost {
+        host: String,
+    },
     /// Set a session's color tag to `color` (red, orange, yellow, green,
     /// blue, purple, gray), replacing another; its current color clears it.
     /// Persisted by nursery.
@@ -226,6 +239,8 @@ impl Action {
             | Action::ToggleFilter { .. }
             | Action::ResetFilter
             | Action::ToggleHost { .. }
+            | Action::AddHost { .. }
+            | Action::RemoveHost { .. }
             | Action::SetTag { .. }
             | Action::SetView { .. }
             | Action::LoadEarlier { .. } => false,

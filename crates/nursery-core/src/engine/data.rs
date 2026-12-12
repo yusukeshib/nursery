@@ -360,6 +360,9 @@ pub struct DeckData<'a> {
     /// `babysit hosts` failed (the last hosts are kept; at first only
     /// `local`).
     hosts_error: Option<&'a str>,
+    /// Hosts the user added (`add_host`, removed with `remove_host`),
+    /// saved in the state file.
+    configured_hosts: &'a [String],
     /// Every known host (`local` and `babysit hosts`) has reported its list
     /// or an error at least once.
     list_loaded: bool,
@@ -626,7 +629,7 @@ impl Engine {
         to_value(
             self.list
                 .filter
-                .data(&self.list.sessions, &self.list.hosts, shown.len()),
+                .data(&self.list.sessions, &self.list.host_options(), shown.len()),
         )
     }
 
@@ -661,6 +664,7 @@ impl Engine {
         to_value(DeckData {
             list_error: self.list.list_error.as_deref(),
             hosts_error: self.list.hosts_error.as_deref(),
+            configured_hosts: &self.list.configured_hosts,
             list_loaded: self.list.list_loaded,
             busy: self.busy.as_deref(),
             notice: self.notice.as_ref().map(|n| NoticeData {

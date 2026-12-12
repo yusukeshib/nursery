@@ -162,8 +162,15 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   - `process`: anything else. Read-only Log and Screen views.
 - **The list** follows one `babysit events` stream per host (`hello`, a
   snapshot, then changes). The list watcher is the one owner of the host
-  set: `local` starts at once; the other hosts once `babysit hosts`
-  answers (re-read every 60 s, every 5 s while it fails). Hosts that
+  set. The fixed hosts start at once: the transport's own
+  (`Transport::base_hosts`: `local` for the CLI, none for the tailnet
+  transport), then the hosts the user added (`add_host` / `remove_host`,
+  saved in `state.json`; without `local`, only `ts://<name>`). The other
+  hosts follow once `babysit hosts` answers (re-read every 60 s, every 5 s
+  while it fails, and at once when the fixed hosts change; an answer to a
+  call made before that change is dropped). After a host is removed, the
+  next call asks only the remaining fixed hosts, so hosts found through it
+  go unless they still report them. Hosts that
   appear get a watcher; hosts that go take their watcher and rows along;
   `$.hosts` follows. Each host's first snapshot is shown at once; later
   changes are applied every 0.5 s. The list counts as loaded
@@ -321,7 +328,7 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   from the system) open the session they name, with `local` meaning the
   host of the session that shows the link. Any web page or document can
   open one, so a link to a host nursery does not read sessions from (not
-  `local`, not in `babysit hosts`, without listed rows) is refused with a
+  a fixed host, not in `babysit hosts`, without listed rows) is refused with a
   notice: babysit is never asked to connect to it. Until `babysit hosts`
   (or, for a `ts://` host, this machine's tailnet name) is known, the
   link waits for its row as any open does and is refused then.

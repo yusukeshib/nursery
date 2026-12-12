@@ -242,14 +242,15 @@ impl Filter {
 
     /// `$.filter`: the criteria, one flag per kind, the host choice for a
     /// host select (`all`, or the one host chosen) and its options (`all`,
-    /// `local`, known hosts, hosts seen in the list), and the counts.
+    /// `hosts`: the known hosts, `local` first where there is one; then
+    /// hosts seen in the list), and the counts.
     pub fn data<S: Borrow<SessionInfo>>(
         &self,
         list: &[S],
         hosts: &[String],
         shown: usize,
     ) -> FilterData<'_> {
-        let mut choices = vec![ALL_HOSTS.to_owned(), "local".to_owned()];
+        let mut choices = vec![ALL_HOSTS.to_owned()];
         for h in hosts
             .iter()
             .chain(list.iter().map(|s| &s.borrow().host))
@@ -353,6 +354,10 @@ pub struct SavedState {
     /// Color tags (one per session) by `host/id` (see [`crate::tags`]).
     #[serde(skip_serializing_if = "Tags::is_empty")]
     pub tags: Tags,
+    /// Hosts the user added (`add_host`), followed besides the transport's
+    /// own (see [`crate::transport::Transport::base_hosts`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 /// A session as saved in the state file.
@@ -375,7 +380,7 @@ impl SavedState {
         };
         let mut dropped = unknown_keys(
             &fields,
-            &["filter", "collapsed_hosts", "last_session", "tags"],
+            &["filter", "collapsed_hosts", "last_session", "tags", "hosts"],
             "",
         );
         let state = Self {
@@ -396,6 +401,7 @@ impl SavedState {
                 .get("tags")
                 .map(|v| Tags::from_value_lenient(v, &mut dropped))
                 .unwrap_or_default(),
+            hosts: field(&fields, "hosts", "hosts", &mut dropped).unwrap_or_default(),
         };
         Ok((state, dropped))
     }
@@ -666,7 +672,11 @@ mod tests {
         let list = rows();
         let f = Filter::default();
         let shown = f.apply(&list, &Tags::default()).len();
-        let v = f.to_value(&list, &["ts://a".into(), "ts://c".into()], shown);
+        let v = f.to_value(
+            &list,
+            &["local".into(), "ts://a".into(), "ts://c".into()],
+            shown,
+        );
         assert_eq!(v["kind_deck"], true);
         assert_eq!(v["kind_pi_rpc"], true);
         assert_eq!(v["kind_process"], false);

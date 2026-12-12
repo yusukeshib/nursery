@@ -415,6 +415,13 @@ pub trait Transport: Send + Sync + 'static {
     }
     /// Every session of `host`, any namespace (rows have `host` set).
     fn list(&self, host: &str) -> impl Future<Output = Result<Vec<SessionInfo>>> + Send;
+    /// The hosts this transport always reaches, before and whatever
+    /// [`Self::hosts`] says: `local` for one that runs babysit on this
+    /// machine, none for one that cannot (such as `TailnetTransport`,
+    /// whose hosts the user adds).
+    fn base_hosts(&self) -> Vec<String> {
+        vec!["local".to_owned()]
+    }
     /// Remote hosts, as `--host` values (`local` is not included).
     /// `known` are the hosts known so far, which a transport that cannot
     /// list hosts on its own asks (and includes).
@@ -452,6 +459,7 @@ trait DynTransport: Send + Sync + 'static {
     fn dyn_events(&self, host: &str) -> Result<LogStream>;
     fn dyn_screenshot<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, Screen>;
     fn dyn_list<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Vec<SessionInfo>>;
+    fn dyn_base_hosts(&self) -> Vec<String>;
     fn dyn_hosts<'a>(&'a self, known: &'a [String]) -> BoxFuture<'a, Vec<String>>;
     fn dyn_self_host(&self) -> BoxFuture<'_, Option<String>>;
     fn dyn_run<'a>(&'a self, spec: &'a RunSpec) -> BoxFuture<'a, SessionRef>;
@@ -478,6 +486,9 @@ impl<T: Transport> DynTransport for T {
     }
     fn dyn_screenshot<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, Screen> {
         Box::pin(self.screenshot(session))
+    }
+    fn dyn_base_hosts(&self) -> Vec<String> {
+        self.base_hosts()
     }
     fn dyn_list<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Vec<SessionInfo>> {
         Box::pin(self.list(host))
@@ -537,6 +548,9 @@ impl Transport for SharedTransport {
     }
     async fn list(&self, host: &str) -> Result<Vec<SessionInfo>> {
         self.0.dyn_list(host).await
+    }
+    fn base_hosts(&self) -> Vec<String> {
+        self.0.dyn_base_hosts()
     }
     async fn hosts(&self, known: &[String]) -> Result<Vec<String>> {
         self.0.dyn_hosts(known).await

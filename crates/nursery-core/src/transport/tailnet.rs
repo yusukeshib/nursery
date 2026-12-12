@@ -691,6 +691,11 @@ impl Transport for TailnetTransport {
         parse_host_list(&self.output(host, args::list()).await?, host)
     }
 
+    /// None: no babysit runs on this machine; the user configures hosts.
+    fn base_hosts(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The tailnet hosts of `known` and those the first of them that
     /// answers reports (`babysit hosts --json` there). No `local`.
     async fn hosts(&self, known: &[String]) -> Result<Vec<String>> {
