@@ -25,7 +25,11 @@ check with `ui check` and `ui render`, which renders recorded data or, with
 - **`crates/nursery-core`**: everything that is not drawing.
   - `transport`: the `Transport` trait and its babysit CLI implementation.
     Every remote operation is a `babysit` command, so local, SSH and tailnet
-    hosts work the same.
+    hosts work the same. Each `babysit` process leads its own process
+    group and is stopped with it (SIGTERM, then SIGKILL after 0.5 s), so
+    the helper babysit starts for a tailnet host does not outlive it. A
+    stream (`attach`, `log`, `events`) reports at its end whether its
+    process failed, with the end of its stderr.
   - `engine`: owns the session list, the open session, its transcript,
     filters, notices and the actions, and builds the data model (`$`). It
     runs on its own thread with a single-threaded executor. By concern:
@@ -140,30 +144,41 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   `$.hosts` follows. Each host's first snapshot is shown at once; later
   changes are applied every 0.5 s. The list counts as loaded
   (`$.deck.list_loaded`) once every known host has reported its snapshot
-  or an error. A host whose stream ends before `hello` while `babysit
-  list` works there has no `events` (an older babysit): its list is
-  polled every 5 s instead. `babysit events` ends when its stdin closes,
+  or an error. A host whose babysit rejects the `events` command line (an
+  older babysit: clap's usage error) has its list polled every 5 s
+  instead, and `events` tried again every 60 s; any other end of a stream
+  is a disconnect, retried with backoff. `babysit events` ends when its stdin closes,
   so nursery keeps that pipe open. Rows are shared (`Arc`) between the
   host watchers and the engine, not copied. Each row's `status` from
   babysit is shown as is (`dead` when the owner died without recording an
   exit); for older babysit it is derived from `state` and `alive`.
 - **Liveness** comes from the list row, never from `babysit status`, which
   says `running` for a dead session (whose `babysit log --follow` never
-  ends). A session whose row does not run is read to the end of its
-  output and shown as exited; when the row of a session being followed
-  stops running, its driver reads the rest and stops. A deck session is
+  ends). A row that says `starting` runs. A session whose row does not
+  run is read to the end of its output and shown as exited; when the row
+  of a session being followed stops running, or `status` says it stopped
+  after its stream ended, its driver reads the rest of the output (`babysit
+  log`, which the stream may not have delivered yet) and stops. A deck session is
   `$.session.writable` only while it runs (not exited, its row not
   ended): an ended one has no composer, and `connected` and `can_abort`
   are false.
 - **Opening a deck session that runs**: `status` gives the output size O,
   `attach --since O` streams from there, then `get_state` and
   `get_messages` give the snapshot (sent again on every attach until it
-  arrives). A watchdog guards the sync: when none of the sync commands is
-  answered within 1.5 s (input to the attach can get lost), they are
-  written again on the same attach, and after a second miss the driver
-  attaches again through the reconnect path. After a disconnect it re-attaches from the exact byte offset it
+  arrives). An answer to `get_messages` without messages does not sync:
+  it is asked again, and after three such answers the driver fails. Every
+  later attach starts with `get_state` as a probe (a resumed transcript
+  with `get_state` and `get_session_stats`). A watchdog guards every
+  attach: when none of the commands it started with is answered within
+  1.5 s (input to the attach can get lost), they are written again on the
+  same attach, and after a second miss the driver attaches again through
+  the reconnect path. An attach counts as working only once it read
+  something (pi answers the probe); until then the session stays
+  connecting or reconnecting. After a disconnect it re-attaches from the exact byte offset it
   has read, so nothing is lost or duplicated; attaches that read nothing
-  back off up to 10 s. Commands are written only while attached and live:
+  back off up to 10 s. An outage adds one `reconnecting` notice (and the
+  first failed `status` of it), however many attaches it takes; the attach
+  that works ends it with `reconnected`. Commands are written only while attached and live:
   one sent while connecting, reconnecting or after the end is refused with
   a transcript notice, never queued, and a prompt is answered only once it
   is written (the composer keeps the text otherwise). Command ids have a
@@ -223,18 +238,27 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   the last 256 KiB (`--follow` while it runs), so even multi-megabyte
   subagents open in about a second. Scrolling to the top reads the
   previous 256 KiB (without `--follow`, so it ends even when no line
-  starts after what is shown) and keeps the position; the transcript is
+  starts after what is shown, and stops reading at the first line that
+  starts after it, or once a long line it skips runs past it) and keeps
+  the position; the transcript is
   rebuilt from what it was built from: the raw lines read so far, which
   the engine keeps as bytes (not parsed), and the notices and the
   session's end. Items are keyed by the offset of the line that made
   them, so they keep their keys (and expanded blocks) across the rebuild,
   and `$.current.prepended` says exactly how far the shown items moved. A
   process's Log view reads the last 1 MiB and keeps at most 64 KiB of a
-  line. Nothing is ever written to a read-only session.
+  line. A `babysit log` that failed is an error, not the end of the
+  output. After a disconnect the stream follows again from one byte before
+  its offset (that byte is dropped), so a stream that works shows it at
+  once, even without new output; outages are reported as for a deck
+  session. Nothing is ever written to a read-only session.
 - **Status line**: the deck driver sends `get_state`, `get_messages` and
   `get_session_stats` when it syncs, `get_session_stats` after each
   assistant `message_end`, and `get_state` and `get_session_stats` after
-  each `agent_settled`; never on a timer. The reducer keeps the last
+  each `agent_settled`; never on a timer. At most one of each is
+  unanswered at a time: what more lines ask for meanwhile is sent once it
+  is answered, so catching up on a backlog asks once, not once per
+  message. The reducer keeps the last
   stats and state and what the transcript tells (`pi::stats::Observed`:
   the latest assistant `usage`, the context tokens of the latest one that
   counts, unknown after a compaction, and its model), and `pi::stats`

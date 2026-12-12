@@ -198,8 +198,8 @@ pub fn command_text(cmd: &[String]) -> String {
 }
 
 /// How often a host without `babysit events` has its list polled (see
-/// [`crate::watch`]), and how often `babysit hosts` is retried until it
-/// first succeeds.
+/// [`crate::watch`]), and how soon `babysit hosts` is read again after a
+/// call that failed (also after earlier ones succeeded).
 pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The command a new session runs.

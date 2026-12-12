@@ -5,20 +5,20 @@
 //! `babysit events` prints `hello`, a `snapshot` of the host's sessions,
 //! then `changed` (a whole session row) and `removed` (an id) as the
 //! registry changes. [`HostSessions`] applies those lines; [`watch_host`]
-//! follows one host and reconnects when its stream ends. A host whose stream
-//! ends before `hello` while `babysit list` works there has no `events` (an
-//! older babysit): its list is polled instead.
+//! follows one host and reconnects when its stream ends. A host whose
+//! babysit rejects the `events` command line (an older babysit) has its
+//! list polled instead, and `events` tried again from time to time.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::AsyncReadExt as _;
 use futures::channel::mpsc::UnboundedSender;
 use serde_json::Value;
 
 use crate::framing::Framer;
-use crate::transport::{SessionInfo, Transport};
+use crate::transport::{ProcessFailed, SessionInfo, Transport};
 
 /// How often a host without `babysit events` has its list polled. (Short in
 /// tests.)
@@ -35,6 +35,13 @@ const RETRY: Duration = if cfg!(test) {
 };
 /// The longest pause before a host's stream (or poll) is tried again.
 const MAX_RETRY: Duration = Duration::from_secs(60);
+/// How long a host without `babysit events` is polled before `events` is
+/// tried again (its babysit may have been upgraded). (Short in tests.)
+const EVENTS_RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(60)
+};
 
 /// What a host's event stream said.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,8 +60,11 @@ pub enum HostEvent {
 /// (`synced`, unknown types) give `None`.
 pub fn parse_event(host: &str, line: &[u8]) -> Option<HostEvent> {
     let mut v: Value = serde_json::from_slice(line).ok()?;
+    // Indexing sets `host` on an object only: on any other value it would
+    // panic.
     let row = |mut r: Value| {
-        r["host"] = Value::String(host.to_owned());
+        let fields = r.as_object_mut()?;
+        fields.insert("host".to_owned(), Value::String(host.to_owned()));
         SessionInfo::from_value(r).ok()
     };
     // Rows are taken out of the parsed line, not copied.
@@ -155,11 +165,24 @@ impl HostSessions {
     }
 }
 
+/// How one `babysit events` stream of a host ended.
+enum StreamEnd {
+    /// The receiver went away.
+    Closed,
+    /// The stream ended, after `hello` or not, for `why`.
+    Ended { hello: bool, why: String },
+    /// The host's babysit rejected the command line: it has no `events`
+    /// (or not its arguments). Or the transport has no events.
+    Unsupported,
+}
+
 /// Follows `host`'s `babysit events` until the receiver goes away,
 /// reconnecting after a pause whenever the stream ends (backing off while
-/// it ends before `hello`). When a stream ends before `hello` and `babysit
-/// list` works on the host, the host has no `events`: its list is polled
-/// every [`LIST_POLL_INTERVAL`] from then on.
+/// it ends before `hello`). A stream that fails before `hello` is a host
+/// that is down or unreachable, unless babysit there rejected the command
+/// line (or the transport has no events): such a host has no `events`, and
+/// its list is polled every [`LIST_POLL_INTERVAL`], with `events` tried
+/// again every [`EVENTS_RETRY`].
 pub async fn watch_host<T: Transport>(
     transport: &T,
     host: String,
@@ -168,68 +191,90 @@ pub async fn watch_host<T: Transport>(
     let send = |e: HostEvent| events.unbounded_send((host.clone(), e)).is_ok();
     let mut delay = RETRY;
     loop {
-        let mut hello = false;
-        let why = match transport.events(&host) {
-            Err(e) => format!("{e:#}"),
-            Ok(mut stream) => {
-                let mut framer = Framer::new(0);
-                let mut buf = vec![0u8; 64 * 1024];
-                loop {
-                    match stream.reader.read(&mut buf).await {
-                        Ok(0) => break "event stream ended".to_owned(),
-                        Err(e) => break format!("event stream failed: {e}"),
-                        Ok(n) => {
-                            for frame in framer.push(&buf[..n]) {
-                                match parse_event(&host, &frame.bytes) {
-                                    Some(HostEvent::Hello) => hello = true,
-                                    Some(e) => {
-                                        if !send(e) {
-                                            return;
-                                        }
-                                    }
-                                    None => {}
-                                }
-                            }
-                        }
-                    }
+        match follow_events(transport, &host, &send).await {
+            StreamEnd::Closed => return,
+            StreamEnd::Ended { hello, why } => {
+                if hello {
+                    delay = RETRY;
                 }
-            }
-        };
-        if hello {
-            delay = RETRY;
-        } else {
-            // No `hello`: the host has no events, or it is down.
-            match transport.list(&host).await {
-                Ok(rows) => {
-                    if send(HostEvent::Snapshot(rows)) {
-                        poll_host(transport, &host, &send).await;
-                    }
+                if !send(HostEvent::Disconnected(why)) {
                     return;
                 }
-                Err(e) => {
-                    let why = format!("{why}; list failed: {e:#}");
-                    if !send(HostEvent::Disconnected(why)) {
-                        return;
-                    }
-                    async_io::Timer::after(delay).await;
+                async_io::Timer::after(delay).await;
+                if !hello {
                     delay = (delay * 2).min(MAX_RETRY);
-                    continue;
+                }
+            }
+            StreamEnd::Unsupported => {
+                if !poll_host(transport, &host, &send).await {
+                    return;
                 }
             }
         }
-        if !send(HostEvent::Disconnected(why)) {
-            return;
-        }
-        async_io::Timer::after(delay).await;
     }
 }
 
-/// Polls `babysit list` of `host` until the receiver goes away, backing off
-/// while it fails.
-async fn poll_host<T: Transport>(transport: &T, host: &str, send: &impl Fn(HostEvent) -> bool) {
+/// Reads one `babysit events` stream of `host` until it ends, sending what
+/// it says.
+async fn follow_events<T: Transport>(
+    transport: &T,
+    host: &str,
+    send: &impl Fn(HostEvent) -> bool,
+) -> StreamEnd {
+    // A transport without events says so here.
+    let mut stream = match transport.events(host) {
+        Ok(stream) => stream,
+        Err(_) => return StreamEnd::Unsupported,
+    };
+    let mut hello = false;
+    let mut framer = Framer::new(0);
+    let mut buf = vec![0u8; 64 * 1024];
+    let why = loop {
+        match stream.reader.read(&mut buf).await {
+            Ok(0) => break "event stream ended".to_owned(),
+            Err(e) => break format!("event stream failed: {e}"),
+            Ok(n) => {
+                for frame in framer.push(&buf[..n]) {
+                    match parse_event(host, &frame.bytes) {
+                        Some(HostEvent::Hello) => hello = true,
+                        Some(e) => {
+                            if !send(e) {
+                                return StreamEnd::Closed;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    };
+    match stream.guard.finish().await {
+        Ok(()) => StreamEnd::Ended { hello, why },
+        Err(e)
+            if !hello
+                && e.downcast_ref::<ProcessFailed>()
+                    .is_some_and(ProcessFailed::is_usage_error) =>
+        {
+            StreamEnd::Unsupported
+        }
+        Err(e) => StreamEnd::Ended {
+            hello,
+            why: format!("{why}: {e:#}"),
+        },
+    }
+}
+
+/// Polls `babysit list` of `host`, at once and then every
+/// [`LIST_POLL_INTERVAL`] (backing off while it fails), for
+/// [`EVENTS_RETRY`]; false when the receiver went away.
+async fn poll_host<T: Transport>(
+    transport: &T,
+    host: &str,
+    send: &impl Fn(HostEvent) -> bool,
+) -> bool {
+    let until = Instant::now() + EVENTS_RETRY;
     let mut delay = LIST_POLL_INTERVAL;
     loop {
-        async_io::Timer::after(delay).await;
         let event = match transport.list(host).await {
             Ok(rows) => {
                 delay = LIST_POLL_INTERVAL;
@@ -241,8 +286,13 @@ async fn poll_host<T: Transport>(transport: &T, host: &str, send: &impl Fn(HostE
             }
         };
         if !send(event) {
-            return;
+            return false;
         }
+        if Instant::now() + delay > until {
+            async_io::Timer::at(until).await;
+            return true;
+        }
+        async_io::Timer::after(delay).await;
     }
 }
 
@@ -283,5 +333,219 @@ mod tests {
         assert!(s.rows().is_empty());
         assert!(s.errors.is_empty());
         assert!(!s.remove_host("ts://h"));
+    }
+
+    /// Rows that are not objects are dropped, never a panic.
+    #[test]
+    fn rows_that_are_not_objects_are_dropped() {
+        let snap =
+            br#"{"type":"snapshot","sessions":["abc",42,null,{"id":"a","state":"running"}]}"#;
+        let Some(HostEvent::Snapshot(rows)) = parse_event("ts://h", snap) else {
+            panic!("a snapshot");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "a");
+        assert_eq!(rows[0].host, "ts://h");
+        for changed in [
+            &br#"{"type":"changed","session":42}"#[..],
+            br#"{"type":"changed","session":"abc"}"#,
+            br#"{"type":"changed","session":[1]}"#,
+        ] {
+            assert_eq!(parse_event("ts://h", changed), None);
+        }
+    }
+
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use anyhow::Result;
+    use futures::future::{Either, FutureExt as _, select};
+
+    use crate::transport::{
+        Attachment, LogStream, RunSpec, SessionRef, SessionStatus, StreamGuard,
+    };
+
+    /// What one `babysit events` of [`Host`] does.
+    #[derive(Clone)]
+    enum Stream {
+        /// Ends at once with this failure.
+        Fails(ProcessFailed),
+        /// Says `hello` and a snapshot, then stays open.
+        Works,
+    }
+
+    /// A host whose `events` streams do what `streams` says, in order (the
+    /// last one again and again).
+    struct Host {
+        streams: Mutex<VecDeque<Stream>>,
+        events: AtomicUsize,
+        lists: AtomicUsize,
+    }
+
+    impl Host {
+        fn new(streams: impl IntoIterator<Item = Stream>) -> Self {
+            Self {
+                streams: Mutex::new(streams.into_iter().collect()),
+                events: AtomicUsize::new(0),
+                lists: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    struct Fails(ProcessFailed);
+
+    impl StreamGuard for Fails {
+        fn finish(
+            &mut self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+            let e = self.0.clone();
+            Box::pin(async move { Err(e.into()) })
+        }
+    }
+
+    /// Bytes once, then nothing (open, never ending).
+    struct Open(Vec<u8>);
+
+    impl futures::io::AsyncRead for Open {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.0.is_empty() {
+                return std::task::Poll::Pending;
+            }
+            let n = self.0.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0.drain(..n);
+            std::task::Poll::Ready(Ok(n))
+        }
+    }
+
+    impl Transport for Host {
+        async fn status(&self, _: &SessionRef) -> Result<SessionStatus> {
+            anyhow::bail!("not here")
+        }
+        fn attach(&self, _: &SessionRef, _: u64) -> Result<Attachment> {
+            anyhow::bail!("not here")
+        }
+        fn log(&self, _: &SessionRef, _: u64, _: bool) -> Result<LogStream> {
+            anyhow::bail!("not here")
+        }
+        async fn screenshot(&self, _: &SessionRef) -> Result<crate::screen::Screen> {
+            anyhow::bail!("not here")
+        }
+        fn events(&self, _: &str) -> Result<LogStream> {
+            self.events.fetch_add(1, Ordering::SeqCst);
+            let stream = {
+                let mut s = self.streams.lock().unwrap();
+                if s.len() > 1 {
+                    s.pop_front().unwrap()
+                } else {
+                    s.front().unwrap().clone()
+                }
+            };
+            Ok(match stream {
+                Stream::Fails(f) => LogStream {
+                    reader: Box::pin(futures::io::Cursor::new(Vec::new())),
+                    guard: Box::new(Fails(f)),
+                },
+                Stream::Works => LogStream {
+                    reader: Box::pin(Open(
+                        b"{\"type\":\"hello\",\"protocol\":1}\n{\"type\":\"snapshot\",\"sessions\":[]}\n"
+                            .to_vec(),
+                    )),
+                    guard: Box::new(()),
+                },
+            })
+        }
+        async fn list(&self, _: &str) -> Result<Vec<SessionInfo>> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+        async fn hosts(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn run(&self, _: &RunSpec) -> Result<SessionRef> {
+            anyhow::bail!("not here")
+        }
+        async fn kill(&self, _: &SessionRef) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs `watch_host` on `host` until `done` holds (checked every 20 ms,
+    /// for at most 5 s); returns the events it sent.
+    fn watch_until(host: &Host, mut done: impl FnMut(&Host) -> bool) -> Vec<HostEvent> {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let watch = watch_host(host, "ts://h".into(), tx).boxed_local();
+        let check = async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done(host) {
+                assert!(Instant::now() < deadline, "timed out");
+                async_io::Timer::after(Duration::from_millis(20)).await;
+            }
+        }
+        .boxed_local();
+        match futures::executor::block_on(select(watch, check)) {
+            Either::Left(_) => panic!("the watcher ended"),
+            Either::Right(_) => {}
+        }
+        let mut seen = Vec::new();
+        while let Ok((_, e)) = rx.try_recv() {
+            seen.push(e);
+        }
+        seen
+    }
+
+    /// A stream that fails before `hello` for any reason but a rejected
+    /// command line is a host that is down: `events` is tried again, the
+    /// list is not polled.
+    #[test]
+    fn a_failing_event_stream_is_retried_not_polled() {
+        let host = Host::new([Stream::Fails(ProcessFailed {
+            command: "babysit events".into(),
+            code: Some(255),
+            stderr: "ssh: Could not resolve hostname h".into(),
+        })]);
+        let seen = watch_until(&host, |h| h.events.load(Ordering::SeqCst) >= 3);
+        assert_eq!(host.lists.load(Ordering::SeqCst), 0);
+        assert!(
+            seen.iter().any(
+                |e| matches!(e, HostEvent::Disconnected(why) if why.contains("Could not resolve"))
+            ),
+            "{seen:?}"
+        );
+    }
+
+    /// A babysit without `events` (a usage error) has its list polled, and
+    /// `events` tried again later: once it says `hello`, polling stops.
+    #[test]
+    fn a_polled_host_goes_back_to_events() {
+        let host = Host::new([
+            Stream::Fails(ProcessFailed {
+                command: "babysit events".into(),
+                code: Some(2),
+                stderr:
+                    "error: unrecognized subcommand 'events'\n\nUsage: babysit [OPTIONS] <COMMAND>"
+                        .into(),
+            }),
+            Stream::Works,
+        ]);
+        // Once `events` works again, for twice the retry interval.
+        let mut back: Option<(Instant, usize)> = None;
+        watch_until(&host, |h| {
+            if h.events.load(Ordering::SeqCst) < 2 {
+                return false;
+            }
+            let (at, _) =
+                *back.get_or_insert_with(|| (Instant::now(), h.lists.load(Ordering::SeqCst)));
+            at.elapsed() >= EVENTS_RETRY * 2
+        });
+        let (_, lists) = back.unwrap();
+        assert!(lists >= 2, "polled: {lists}");
+        assert_eq!(host.lists.load(Ordering::SeqCst), lists, "polling stopped");
+        assert_eq!(host.events.load(Ordering::SeqCst), 2);
     }
 }

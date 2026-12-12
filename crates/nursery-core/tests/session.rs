@@ -31,13 +31,17 @@ use nursery_core::transport::{
 struct CuttingTransport {
     inner: CliTransport,
     armed: Arc<AtomicBool>,
+    /// The armed attach was cut.
+    cut: Arc<AtomicBool>,
     needle: &'static [u8],
 }
 
 struct CutReader {
     inner: Pin<Box<dyn AsyncRead + Send>>,
     needle: &'static [u8],
-    cut: bool,
+    /// The end of what was delivered, to find a needle split across reads.
+    carry: Vec<u8>,
+    cut: Arc<AtomicBool>,
 }
 
 impl AsyncRead for CutReader {
@@ -46,17 +50,24 @@ impl AsyncRead for CutReader {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<std::io::Result<usize>> {
-        if self.cut {
+        if self.cut.load(Ordering::SeqCst) {
             return Poll::Ready(Ok(0));
         }
         let needle = self.needle;
         match self.inner.as_mut().poll_read(cx, buf) {
             Poll::Ready(Ok(n)) => {
-                if let Some(p) = buf[..n].windows(needle.len()).position(|w| w == needle) {
-                    self.cut = true;
-                    // Deliver a partial line: up to the middle of the needle.
-                    return Poll::Ready(Ok(p + needle.len() / 2));
+                let mut seen = std::mem::take(&mut self.carry);
+                let carried = seen.len();
+                seen.extend_from_slice(&buf[..n]);
+                if let Some(p) = seen.windows(needle.len()).position(|w| w == needle) {
+                    self.cut.store(true, Ordering::SeqCst);
+                    // Deliver a partial line: up to the middle of the needle
+                    // (nothing more when that was delivered already).
+                    let middle = p + needle.len() / 2;
+                    return Poll::Ready(Ok(middle.saturating_sub(carried)));
                 }
+                let keep = seen.len().saturating_sub(needle.len() - 1);
+                self.carry = seen.split_off(keep);
                 Poll::Ready(Ok(n))
             }
             other => other,
@@ -74,7 +85,8 @@ impl Transport for CuttingTransport {
             a.reader = Box::pin(CutReader {
                 inner: a.reader,
                 needle: self.needle,
-                cut: false,
+                carry: Vec::new(),
+                cut: self.cut.clone(),
             });
         }
         Ok(a)
@@ -550,12 +562,13 @@ fn open_sync_and_resume_by_offset() {
             let cutting = CuttingTransport {
                 inner: CliTransport::new(),
                 armed: Arc::new(AtomicBool::new(true)),
+                cut: Arc::new(AtomicBool::new(false)),
                 needle: b"text_delta",
             };
             let second = open_and_prompt(&cutting, session.clone(), "second").await;
             assert!(
-                !cutting.armed.load(Ordering::SeqCst),
-                "the cutting attach was used"
+                cutting.cut.load(Ordering::SeqCst),
+                "the cutting attach was cut"
             );
             let reset = second
                 .updates
@@ -566,14 +579,22 @@ fn open_sync_and_resume_by_offset() {
                 })
                 .expect("synced from get_messages");
             assert_eq!(reset, 2, "snapshot has the first exchange");
-            assert!(
-                second
-                    .updates
-                    .iter()
-                    .any(|u| matches!(u, Update::State(ConnState::Reconnecting { .. }))),
-                "reconnected: {:#?}",
-                second.updates
-            );
+            // It reconnected from the middle of a line: the byte before
+            // the offset is not a line's end.
+            let cut_at = second
+                .updates
+                .iter()
+                .find_map(|u| match u {
+                    Update::State(ConnState::Reconnecting { offset }) => Some(*offset),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("reconnected: {:#?}", second.updates));
+            let mut before = Vec::new();
+            let mut log = cli.log(&session, cut_at - 1, false).unwrap();
+            futures::AsyncReadExt::read_to_end(&mut log.reader, &mut before)
+                .await
+                .unwrap();
+            assert_ne!(before.first(), Some(&b'\n'), "cut at a line boundary");
             // Nothing lost or duplicated across the reconnect.
             assert_eq!(user_texts(&second.transcript), vec!["first", "second"]);
             assert_eq!(

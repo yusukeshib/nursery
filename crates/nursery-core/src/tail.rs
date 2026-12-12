@@ -20,7 +20,6 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use futures::AsyncReadExt as _;
@@ -32,9 +31,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::framing::{Frame, Framer};
-use crate::pi::reducer::NoticeLevel;
 use crate::pi::sync::{
-    ConnState, EndSignal, RETRY_MIN, Update, ended, next_delay, status_with_retries,
+    ConnState, EndSignal, Link, Pause, Timing, Update, ended, exited, pause, read_rest,
+    rest_unread, status_with_retries,
 };
 use crate::transport::{SessionRef, SessionStatus, Transport};
 use crate::ui::data::const_str;
@@ -54,7 +53,9 @@ pub const TRANSCRIPT_STEP_BYTES: u64 = 256 * 1024;
 /// Where a read-only view starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TailStart {
-    /// S = max(0, output_bytes - [`TAIL_BYTES`]): the first byte shown.
+    /// S = max(0, output_bytes - window): the first byte shown. The window
+    /// is [`TAIL_BYTES`] for a Log view and [`TRANSCRIPT_STEP_BYTES`] for a
+    /// transcript.
     pub start: u64,
     /// The offset to read from: S - 1 when S > 0 (see [`TailReader`]),
     /// else 0.
@@ -112,6 +113,17 @@ impl TailReader {
     /// Offset after every byte pushed so far; resume reading here.
     pub fn offset(&self) -> u64 {
         self.framer.offset()
+    }
+
+    /// Offset after the last complete line: where the line being read
+    /// starts.
+    pub fn committed(&self) -> u64 {
+        self.framer.committed()
+    }
+
+    /// The partial first line is still being dropped (no LF read yet).
+    pub fn is_skipping(&self) -> bool {
+        self.skip
     }
 
     /// Feeds bytes; returns the complete lines to show.
@@ -329,6 +341,22 @@ pub async fn fetch_earlier<T: Transport>(
     from: u64,
     until: u64,
 ) -> Result<Vec<Frame>> {
+    Ok(read_earlier(transport, session, from, until).await?.0)
+}
+
+/// [`fetch_earlier`], and how many bytes of output it read.
+///
+/// Reading stops as soon as no line can start before `until` any more:
+/// when the partial first line it skips runs past `until`, or the line it
+/// reads starts at or after `until`. Neither line is returned, and either
+/// can be megabytes (a `get_messages` response): reading it whole would
+/// cost a transfer the answer does not need.
+pub(crate) async fn read_earlier<T: Transport>(
+    transport: &T,
+    session: &SessionRef,
+    from: u64,
+    until: u64,
+) -> Result<(Vec<Frame>, u64)> {
     let start = TailStart {
         start: from,
         since: from.saturating_sub(1),
@@ -341,13 +369,24 @@ pub async fn fetch_earlier<T: Transport>(
     let mut buf = vec![0u8; 64 * 1024];
     let mut out = Vec::new();
     loop {
+        let next_line = if reader.is_skipping() {
+            reader.offset()
+        } else {
+            reader.committed()
+        };
+        if next_line >= until {
+            return Ok((out, reader.offset() - start.since));
+        }
         match log.reader.read(&mut buf).await {
-            Ok(0) => return Ok(out),
+            Ok(0) => {
+                log.guard.finish().await.context("reading earlier output")?;
+                return Ok((out, reader.offset() - start.since));
+            }
             Err(e) => return Err(e).context("reading earlier output"),
             Ok(n) => {
                 for frame in reader.push(&buf[..n]) {
                     if frame.start >= until {
-                        return Ok(out);
+                        return Ok((out, reader.offset() - start.since));
                     }
                     out.push(frame);
                 }
@@ -369,8 +408,9 @@ pub enum TailMode {
 /// away): a running session until it exits, one that `end` already says
 /// has ended only to the current end of its output. Reports
 /// [`Update::Tail`] once reading starts, then lines, offsets and connection
-/// states, as [`crate::pi::sync::run_session`] does. When `end` fires while
-/// following, the rest of the output is read and the session reported as
+/// states, as [`crate::pi::sync::run_session`] does. When the session ends
+/// while it is followed (`end` fires, or `status` says so after the stream
+/// ended), the rest of the output is read and the session reported as
 /// exited with that status. Never writes to the session.
 pub async fn run_tail<T: Transport>(
     transport: &T,
@@ -379,31 +419,12 @@ pub async fn run_tail<T: Transport>(
     end: EndSignal,
     updates: UnboundedSender<Update>,
 ) -> Result<()> {
-    let result = drive_tail(transport, session, mode, end, &updates).await;
+    let timing = Timing::real();
+    let result = drive_tail(transport, session, mode, end, &updates, &timing).await;
     if let Err(e) = &result {
         let _ = updates.unbounded_send(Update::State(ConnState::Error(format!("{e:#}"))));
     }
     result
-}
-
-/// Reads `log` into updates until it ends; false when the view went away.
-async fn read_all(
-    log: &mut crate::transport::LogStream,
-    reader: &mut TailReader,
-    mode: TailMode,
-    buf: &mut [u8],
-    send: &impl Fn(Update) -> bool,
-) -> bool {
-    loop {
-        match log.reader.read(buf).await {
-            Ok(0) | Err(_) => return true,
-            Ok(n) => {
-                if !push(reader, mode, &buf[..n], send) {
-                    return false;
-                }
-            }
-        }
-    }
 }
 
 /// Turns bytes into updates; false when the view went away.
@@ -425,18 +446,44 @@ fn push(
     send(Update::Offset(reader.offset()))
 }
 
+/// The session ended with status `s`: reads the rest of its output
+/// ([`read_rest`]), then reports the end with the offset read.
+async fn end_tail<T: Transport>(
+    transport: &T,
+    session: &SessionRef,
+    s: SessionStatus,
+    reader: &mut TailReader,
+    mode: TailMode,
+    send: &impl Fn(Update) -> bool,
+) -> Result<()> {
+    match read_rest(transport, session, reader.offset(), |b| {
+        push(reader, mode, b, send)
+    })
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => return Ok(()), // the view went away
+        Err(e) => {
+            send(rest_unread(&e));
+        }
+    }
+    send(exited(s, reader.offset()));
+    Ok(())
+}
+
 async fn drive_tail<T: Transport>(
     transport: &T,
     session: SessionRef,
     mode: TailMode,
     mut end: EndSignal,
     updates: &UnboundedSender<Update>,
+    timing: &Timing,
 ) -> Result<()> {
     let send = |u: Update| updates.unbounded_send(u).is_ok();
     send(Update::State(ConnState::Connecting));
     // Known to have ended (its list row): never follow it.
     let known_end = end.try_recv().ok().flatten();
-    let status = status_with_retries(transport, &session, updates).await?;
+    let status = status_with_retries(transport, &session, updates, timing).await?;
     let start = match mode {
         TailMode::Transcript => tail_start_within(status.output_bytes, TRANSCRIPT_STEP_BYTES),
         TailMode::Log => tail_start(status.output_bytes),
@@ -446,22 +493,19 @@ async fn drive_tail<T: Transport>(
         TailMode::Log => TailReader::with_max_line(start, MAX_LOG_LINE_BYTES),
     };
     let mut buf = vec![0u8; 64 * 1024];
-    let exited = |s: SessionStatus, offset: u64| {
-        Update::State(ConnState::Exited(SessionStatus {
-            output_bytes: offset,
-            ..s
-        }))
-    };
     let tail = Update::Tail {
         start: start.start,
         output_bytes: status.output_bytes,
     };
     if let Some(s) = known_end.or_else(|| (!status.is_running()).then(|| status.clone())) {
-        // Not running: read what there is, without following.
-        let mut log = transport
-            .log(&session, reader.offset(), false)
-            .context("babysit log failed")?;
-        if send(tail) && read_all(&mut log, &mut reader, mode, &mut buf, &send).await {
+        // Not running: read what there is, without following. A log that
+        // failed part way is an error, not the whole output.
+        if send(tail)
+            && read_rest(transport, &session, reader.offset(), |b| {
+                push(&mut reader, mode, b, &send)
+            })
+            .await?
+        {
             send(exited(s, reader.offset()));
         }
         return Ok(());
@@ -469,19 +513,25 @@ async fn drive_tail<T: Transport>(
     let end = ended(end).fuse();
     pin_mut!(end);
     let mut first = Some(tail);
-    let mut reconnecting = false;
-    let mut delay = RETRY_MIN;
+    let mut link = Link::new(false);
     loop {
+        // A later stream starts one byte early and drops that byte: one
+        // that works delivers at least it, so it proves itself even when
+        // the session prints nothing new.
+        let early = u64::from(first.is_none() && reader.offset() > 0);
         let mut log = transport
-            .log(&session, reader.offset(), true)
+            .log(&session, reader.offset() - early, true)
             .context("babysit log failed")?;
+        let mut skip = early as usize;
+        // The first stream counts as working at once: `status` just
+        // answered.
+        let mut proven = false;
         if let Some(tail) = first.take() {
             if !send(tail) {
                 return Ok(());
             }
-        } else if reconnecting {
-            reconnecting = false;
-            send(Update::State(ConnState::Live));
+            link.set_live();
+            proven = true;
         }
         let before = reader.offset();
         let ended = loop {
@@ -493,52 +543,47 @@ async fn drive_tail<T: Transport>(
             match event {
                 Either::Left(Ok(0) | Err(_)) => break None,
                 Either::Left(Ok(n)) => {
-                    if !push(&mut reader, mode, &buf[..n], &send) {
+                    if !proven {
+                        proven = true;
+                        if link.proved() {
+                            link.set_live();
+                            send(Update::State(ConnState::Live));
+                        }
+                    }
+                    let dropped = skip.min(n);
+                    skip -= dropped;
+                    if !push(&mut reader, mode, &buf[dropped..n], &send) {
                         return Ok(()); // the view went away
                     }
                 }
                 Either::Right(s) => break Some(s),
             }
         };
+        if ended.is_none()
+            && let Err(e) = log.guard.finish().await
+        {
+            eprintln!("nursery: following {session:?}: {e:#}");
+        }
         drop(log);
         if let Some(s) = ended {
-            // The list says it ended: read the rest without following.
-            let mut log = transport
-                .log(&session, reader.offset(), false)
-                .context("babysit log failed")?;
-            if read_all(&mut log, &mut reader, mode, &mut buf, &send).await {
-                send(exited(s, reader.offset()));
-            }
-            return Ok(());
+            return end_tail(transport, &session, s, &mut reader, mode, &send).await;
         }
-        delay = next_delay(delay, reader.offset() > before);
         let status = transport.status(&session).await;
         if let Ok(s) = &status
             && !s.is_running()
         {
-            send(Update::State(ConnState::Exited(s.clone())));
-            return Ok(());
+            return end_tail(transport, &session, s.clone(), &mut reader, mode, &send).await;
         }
-        if !reconnecting {
-            reconnecting = true;
-            send(Update::State(ConnState::Reconnecting {
-                offset: reader.offset(),
-            }));
-        }
-        let wait = match status {
-            Ok(_) => delay,
-            Err(e) => {
-                send(Update::Notice {
-                    level: NoticeLevel::Warning,
-                    text: format!("status failed, retrying: {e:#}"),
-                });
-                delay.max(Duration::from_secs(2))
+        let progressed = reader.offset() > before;
+        let wait = link.lost(reader.offset(), progressed, status.as_ref().err(), |u| {
+            send(u);
+        });
+        match pause(wait, timing, None, &mut end).await {
+            Pause::Elapsed => {}
+            Pause::Closed => return Ok(()),
+            Pause::Ended(s) => {
+                return end_tail(transport, &session, s, &mut reader, mode, &send).await;
             }
-        };
-        let timer = async_io::Timer::after(wait);
-        if let Either::Right((s, _)) = select(timer, &mut end).await {
-            send(exited(s, reader.offset()));
-            return Ok(());
         }
     }
 }
@@ -713,5 +758,456 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(v["streaming"], false, "the recording ends settled");
+    }
+
+    // -- The read-only driver, on a fake transport and a fake clock -------
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+    use futures::channel::oneshot;
+    use futures::executor::LocalPool;
+    use futures::task::LocalSpawnExt as _;
+    use futures::{StreamExt as _, TryStreamExt as _};
+
+    use crate::pi::sync::RETRY_MAX;
+    use crate::pi::sync::testing::Clock;
+    use crate::transport::{
+        Attachment, LogStream, RunSpec, SessionInfo, SessionState, StreamGuard,
+    };
+
+    /// One `log` stream of [`Logs`].
+    struct Opened {
+        since: u64,
+        follow: bool,
+        /// A following stream's output (dropped: it ends).
+        out: Option<futures::channel::mpsc::UnboundedSender<Vec<u8>>>,
+    }
+
+    /// A session read with `log`: a stream that follows outputs what a test
+    /// sends it, one that does not reads `output` from its offset.
+    #[derive(Clone, Default)]
+    struct Logs {
+        output: Arc<Mutex<Vec<u8>>>,
+        opened: Arc<Mutex<Vec<Opened>>>,
+        status_fails: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+        /// Following streams end at once, as when the host is unreachable.
+        dead: Arc<AtomicBool>,
+        /// Streams that do not follow fail at their end.
+        failing: Arc<AtomicBool>,
+    }
+
+    /// The end of a `babysit log` that failed.
+    struct Failed;
+
+    impl StreamGuard for Failed {
+        fn finish(
+            &mut self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+            Box::pin(async { anyhow::bail!("babysit log failed (exit status 1): no session") })
+        }
+    }
+
+    impl Transport for Logs {
+        async fn status(&self, _: &SessionRef) -> Result<SessionStatus> {
+            if self.status_fails.load(Ordering::SeqCst) {
+                anyhow::bail!("host unreachable");
+            }
+            let state = if self.stopped.load(Ordering::SeqCst) {
+                SessionState::Stopped("exited".into())
+            } else {
+                SessionState::Running
+            };
+            Ok(SessionStatus {
+                state,
+                output_bytes: self.output.lock().unwrap().len() as u64,
+                exit_code: None,
+            })
+        }
+        fn attach(&self, _: &SessionRef, _: u64) -> Result<Attachment> {
+            anyhow::bail!("read-only")
+        }
+        fn log(&self, _: &SessionRef, since: u64, follow: bool) -> Result<LogStream> {
+            let (tx, rx) = unbounded::<Vec<u8>>();
+            let dead = self.dead.load(Ordering::SeqCst);
+            self.opened.lock().unwrap().push(Opened {
+                since,
+                follow,
+                out: (follow && !dead).then_some(tx),
+            });
+            if follow {
+                return Ok(LogStream {
+                    reader: Box::pin(rx.map(Ok::<_, std::io::Error>).into_async_read()),
+                    guard: Box::new(()),
+                });
+            }
+            let output = self.output.lock().unwrap();
+            let rest = output[(since as usize).min(output.len())..].to_vec();
+            let guard: Box<dyn StreamGuard> = if self.failing.load(Ordering::SeqCst) {
+                Box::new(Failed)
+            } else {
+                Box::new(())
+            };
+            Ok(LogStream {
+                reader: Box::pin(futures::io::Cursor::new(rest)),
+                guard,
+            })
+        }
+        async fn screenshot(&self, _: &SessionRef) -> Result<crate::screen::Screen> {
+            anyhow::bail!("no screen")
+        }
+        async fn list(&self, _: &str) -> Result<Vec<SessionInfo>> {
+            Ok(Vec::new())
+        }
+        async fn hosts(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn run(&self, _: &RunSpec) -> Result<SessionRef> {
+            anyhow::bail!("no run")
+        }
+        async fn kill(&self, _: &SessionRef) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A read-only driver on [`Logs`] and a [`Clock`].
+    struct Tail {
+        pool: LocalPool,
+        logs: Logs,
+        clock: Clock,
+        updates: UnboundedReceiver<Update>,
+        end: Option<oneshot::Sender<SessionStatus>>,
+        seen: Vec<Update>,
+        result: Rc<RefCell<Option<Result<()>>>>,
+    }
+
+    impl Tail {
+        fn start(logs: Logs) -> Self {
+            let pool = LocalPool::new();
+            let clock = Clock::default();
+            let (up_tx, up_rx) = unbounded();
+            let (end_tx, end_rx) = oneshot::channel();
+            let (l, timing) = (logs.clone(), clock.timing(Duration::from_secs(3600)));
+            let result = Rc::new(RefCell::new(None));
+            let done = result.clone();
+            pool.spawner()
+                .spawn_local(async move {
+                    let session = SessionRef::new("local", "s");
+                    let r = drive_tail(&l, session, TailMode::Transcript, end_rx, &up_tx, &timing)
+                        .await;
+                    *done.borrow_mut() = Some(r);
+                })
+                .unwrap();
+            let mut t = Self {
+                pool,
+                logs,
+                clock,
+                updates: up_rx,
+                end: Some(end_tx),
+                seen: Vec::new(),
+                result,
+            };
+            t.run();
+            t
+        }
+
+        fn run(&mut self) {
+            self.pool.run_until_stalled();
+            while let Ok(u) = self.updates.try_recv() {
+                self.seen.push(u);
+            }
+        }
+
+        fn advance(&mut self, d: Duration) {
+            self.clock.advance(d);
+            self.run();
+        }
+
+        /// The following stream `i` outputs `bytes`.
+        fn output(&mut self, i: usize, bytes: &[u8]) {
+            let opened = self.logs.opened.lock().unwrap();
+            opened[i]
+                .out
+                .as_ref()
+                .unwrap()
+                .unbounded_send(bytes.to_vec())
+                .unwrap();
+            drop(opened);
+            self.run();
+        }
+
+        /// The following stream `i` ends.
+        fn cut(&mut self, i: usize) {
+            self.logs.opened.lock().unwrap()[i].out = None;
+            self.run();
+        }
+
+        fn end(&mut self, state: &str) {
+            let _ = self.end.take().unwrap().send(SessionStatus {
+                state: SessionState::Stopped(state.into()),
+                output_bytes: 0,
+                exit_code: None,
+            });
+            self.run();
+        }
+
+        fn opened(&self) -> usize {
+            self.logs.opened.lock().unwrap().len()
+        }
+
+        fn frames(&self) -> Vec<String> {
+            self.seen
+                .iter()
+                .filter_map(|u| match u {
+                    Update::Frame { bytes, .. } => Some(String::from_utf8(bytes.clone()).unwrap()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn count(&self, f: impl Fn(&Update) -> bool) -> usize {
+            self.seen.iter().filter(|u| f(u)).count()
+        }
+
+        fn exited_after_last(&self) -> bool {
+            let last = self
+                .seen
+                .iter()
+                .rposition(|u| matches!(u, Update::Frame { bytes, .. } if bytes == b"last"));
+            let exited = self
+                .seen
+                .iter()
+                .position(|u| matches!(u, Update::State(ConnState::Exited(_))));
+            matches!((last, exited), (Some(l), Some(e)) if l < e)
+        }
+    }
+
+    /// When a followed session ends, its last output (still on its way
+    /// on the stream, or after the stream ended) is read before the end.
+    #[test]
+    fn a_followed_session_reads_its_rest_when_it_ends() {
+        // The end signal fires during the pause after the stream ended.
+        let mut t = Tail::start(Logs::default());
+        assert_eq!(t.opened(), 1);
+        t.output(0, b"first\n");
+        *t.logs.output.lock().unwrap() = b"first\nlast\n".to_vec();
+        t.cut(0);
+        assert!(t.result.borrow().is_none());
+        t.end("dead");
+        assert_eq!(t.frames(), ["first", "last"]);
+        assert!(t.exited_after_last(), "{:?}", t.seen);
+        assert!(
+            t.seen
+                .contains(&Update::State(ConnState::Exited(SessionStatus {
+                    state: SessionState::Stopped("dead".into()),
+                    output_bytes: 11,
+                    exit_code: None,
+                })))
+        );
+        assert!(matches!(*t.result.borrow(), Some(Ok(()))));
+
+        // The stream ends, and `status` says the session stopped with
+        // more output than was read.
+        let mut t = Tail::start(Logs::default());
+        t.output(0, b"first\n");
+        *t.logs.output.lock().unwrap() = b"first\nlast\n".to_vec();
+        t.logs.stopped.store(true, Ordering::SeqCst);
+        t.cut(0);
+        assert_eq!(t.frames(), ["first", "last"]);
+        assert!(t.exited_after_last(), "{:?}", t.seen);
+
+        // The end signal fires while following.
+        let mut t = Tail::start(Logs::default());
+        t.output(0, b"first\n");
+        *t.logs.output.lock().unwrap() = b"first\nlast\n".to_vec();
+        t.end("exited");
+        assert_eq!(t.frames(), ["first", "last"]);
+        assert!(t.exited_after_last(), "{:?}", t.seen);
+    }
+
+    /// While the host cannot be reached, streams end at once and `status`
+    /// fails: the outage is reported once, nothing says it is live. A
+    /// later stream starts a byte early, so it proves itself without new
+    /// output, and that byte is not read twice.
+    #[test]
+    fn an_outage_of_a_followed_session_is_reported_once() {
+        let mut t = Tail::start(Logs::default());
+        t.output(0, b"first\n");
+        t.logs.dead.store(true, Ordering::SeqCst);
+        t.logs.status_fails.store(true, Ordering::SeqCst);
+        t.cut(0);
+        for _ in 0..10 {
+            t.advance(RETRY_MAX);
+        }
+        assert!(t.opened() >= 10, "{}", t.opened());
+        let reconnecting = |u: &Update| matches!(u, Update::State(ConnState::Reconnecting { .. }));
+        let live = |u: &Update| matches!(u, Update::State(ConnState::Live));
+        assert_eq!(t.count(reconnecting), 1);
+        assert_eq!(t.count(live), 0);
+        assert_eq!(
+            t.count(|u| matches!(u, Update::Notice { .. })),
+            1,
+            "{:?}",
+            t.seen
+        );
+
+        t.logs.dead.store(false, Ordering::SeqCst);
+        t.logs.status_fails.store(false, Ordering::SeqCst);
+        *t.logs.output.lock().unwrap() = b"first\n".to_vec();
+        t.advance(RETRY_MAX);
+        let n = t.opened() - 1;
+        let (since, follow) = {
+            let o = &t.logs.opened.lock().unwrap()[n];
+            (o.since, o.follow)
+        };
+        assert!(follow);
+        assert_eq!(since, 5, "one byte early");
+        t.output(n, b"\n");
+        assert_eq!(t.count(live), 1);
+        t.output(n, b"second\n");
+        assert_eq!(t.frames(), ["first", "second"]);
+        assert!(t.seen.contains(&Update::Offset(13)));
+    }
+
+    /// A `babysit log` that fails part way is an error, not the whole
+    /// output of a session that ended.
+    #[test]
+    fn a_failed_log_of_an_ended_session_is_an_error() {
+        let logs = Logs::default();
+        *logs.output.lock().unwrap() = b"first\n".to_vec();
+        logs.stopped.store(true, Ordering::SeqCst);
+        logs.failing.store(true, Ordering::SeqCst);
+        let (up_tx, mut up_rx) = unbounded();
+        let (_end_tx, end_rx) = oneshot::channel();
+        let session = SessionRef::new("local", "s");
+        let r = futures::executor::block_on(run_tail(
+            &logs,
+            session,
+            TailMode::Transcript,
+            end_rx,
+            up_tx,
+        ));
+        assert!(r.is_err());
+        let mut seen = Vec::new();
+        while let Ok(u) = up_rx.try_recv() {
+            seen.push(u);
+        }
+        assert!(
+            seen.iter().any(
+                |u| matches!(u, Update::State(ConnState::Error(e)) if e.contains("no session"))
+            ),
+            "{seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|u| matches!(u, Update::State(ConnState::Exited(_))))
+        );
+    }
+
+    /// A session's output read in small chunks, counting the bytes read.
+    struct Chunked {
+        output: Arc<Vec<u8>>,
+        read: Arc<AtomicUsize>,
+    }
+
+    const CHUNK: usize = 4096;
+
+    struct ChunkReader {
+        output: Arc<Vec<u8>>,
+        pos: usize,
+        read: Arc<AtomicUsize>,
+    }
+
+    impl futures::io::AsyncRead for ChunkReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let rest = &self.output[self.pos..];
+            let n = rest.len().min(buf.len()).min(CHUNK);
+            buf[..n].copy_from_slice(&rest[..n]);
+            self.pos += n;
+            self.read.fetch_add(n, Ordering::SeqCst);
+            std::task::Poll::Ready(Ok(n))
+        }
+    }
+
+    impl Transport for Chunked {
+        async fn status(&self, _: &SessionRef) -> Result<SessionStatus> {
+            anyhow::bail!("not here")
+        }
+        fn attach(&self, _: &SessionRef, _: u64) -> Result<Attachment> {
+            anyhow::bail!("not here")
+        }
+        fn log(&self, _: &SessionRef, since: u64, _: bool) -> Result<LogStream> {
+            Ok(LogStream {
+                reader: Box::pin(ChunkReader {
+                    output: self.output.clone(),
+                    pos: since as usize,
+                    read: self.read.clone(),
+                }),
+                guard: Box::new(()),
+            })
+        }
+        async fn screenshot(&self, _: &SessionRef) -> Result<crate::screen::Screen> {
+            anyhow::bail!("not here")
+        }
+        async fn list(&self, _: &str) -> Result<Vec<SessionInfo>> {
+            Ok(Vec::new())
+        }
+        async fn hosts(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        async fn run(&self, _: &RunSpec) -> Result<SessionRef> {
+            anyhow::bail!("not here")
+        }
+        async fn kill(&self, _: &SessionRef) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Earlier output is read only as far as the answer needs: not to the
+    /// end of a long line that starts before `from`, nor a long line that
+    /// starts at or after `until`.
+    #[test]
+    fn earlier_output_stops_at_long_lines() {
+        let s = SessionRef::new("local", "s");
+        let long = |n: usize| {
+            let mut l = vec![b'x'; n];
+            l.push(b'\n');
+            l
+        };
+        // `from` and `until` inside one 1 MiB line: nothing starts there.
+        let fake = Chunked {
+            output: Arc::new(long(1 << 20)),
+            read: Arc::default(),
+        };
+        let (from, until) = (300_000u64, 600_000u64);
+        let frames = futures::executor::block_on(fetch_earlier(&fake, &s, from, until)).unwrap();
+        assert!(frames.is_empty());
+        let read = fake.read.load(Ordering::SeqCst) as u64;
+        assert!(read <= until - from + CHUNK as u64, "read {read}");
+
+        // A step whose `until` is followed by a 1 MiB line.
+        let mut output = b"one\ntwo\n".to_vec();
+        output.extend(long(1 << 20));
+        let fake = Chunked {
+            output: Arc::new(output),
+            read: Arc::default(),
+        };
+        let frames = futures::executor::block_on(fetch_earlier(&fake, &s, 0, 8)).unwrap();
+        assert_eq!(texts(&frames), ["one", "two"]);
+        let read = fake.read.load(Ordering::SeqCst);
+        assert!(read <= CHUNK, "read {read}");
+        let (frames, counted) = futures::executor::block_on(read_earlier(&fake, &s, 0, 8)).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert!(counted as usize <= CHUNK, "counted {counted}");
     }
 }

@@ -209,7 +209,27 @@ impl AsyncWrite for Recorder {
     }
 }
 
+/// The end of `babysit events` on a host whose babysit is too old for it.
+struct NoEventsCommand;
+
+impl crate::transport::StreamGuard for NoEventsCommand {
+    fn finish(&mut self) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async {
+            Err(crate::transport::ProcessFailed {
+                command: "babysit events".into(),
+                code: Some(2),
+                stderr:
+                    "error: unrecognized subcommand 'events'\n\nUsage: babysit [OPTIONS] <COMMAND>"
+                        .into(),
+            }
+            .into())
+        })
+    }
+}
+
 struct OpenGuard(Arc<AtomicUsize>);
+
+impl crate::transport::StreamGuard for OpenGuard {}
 
 impl Drop for OpenGuard {
     fn drop(&mut self) {
@@ -259,7 +279,7 @@ impl Transport for Fake {
                 bytes: Vec::new(),
                 follow: false,
             }),
-            guard: Box::new(()),
+            guard: Box::new(NoEventsCommand),
         })
     }
     fn attach(&self, session: &SessionRef, since: u64) -> Result<Attachment> {
@@ -1241,9 +1261,11 @@ fn dialogs_left_pending_come_back() {
         assert_eq!(d["session"]["needs_attention"], true);
     }
 
-    // With the kept transcript: shown at once, resumed.
+    // With the kept transcript: shown at once, resumed once its
+    // attachment works (pi answers; the fake's attachment says nothing).
     deck.open("local", "s2");
     deck.open("local", "s1");
+    deck.inject(vec![Update::Resumed]);
     let d = deck.wait_data("the resumed transcript", |d| {
         d["session"]["needs_attention"] == true
     });

@@ -6,11 +6,14 @@
 //!    `get_messages` response are dropped (the snapshot already contains
 //!    them); the transcript is rebuilt from its messages; every later line is
 //!    applied. Until that response arrives, every attach sends the two again
-//!    (the first ones may have been lost with the attachment).
-//!    A watchdog guards the sync: when none of them is answered within
-//!    [`SYNC_TIMEOUT`] (the input can get lost on its way to pi), they are
-//!    sent again on the same attachment; when that goes unanswered too, the
-//!    driver attaches again (step 6).
+//!    (the first ones may have been lost with the attachment). An answer
+//!    without messages does not sync: they are sent again, and the driver
+//!    gives up after [`SYNC_ATTEMPTS`] such answers.
+//!    A watchdog guards every attachment: when none of the commands it
+//!    started with (these, or a later attachment's probe, step 6) is
+//!    answered within [`SYNC_TIMEOUT`] (the input can get lost on its way
+//!    to pi), they are sent again on the same attachment; when that goes
+//!    unanswered too, the driver attaches again (step 6).
 //! 4. The snapshot has no extension dialogs, and pi may still wait for one
 //!    it asked before we synced. Meanwhile the output before O is read
 //!    backwards in growing chunks (`babysit log`, read-only, alongside the
@@ -29,14 +32,18 @@
 //!    (see the reducer).
 //! 6. When the attach ends while the session still runs, attach again from
 //!    the current offset, sooner after progress and backing off while
-//!    attaches end without output. When the session stopped, or the engine
-//!    says it ended ([`EndSignal`]), report it. When its output is shorter
-//!    than the offset (it restarted), sync again from a snapshot.
+//!    attaches end without output. A later attachment starts with a
+//!    `get_state` probe, and counts as working once it read something; an
+//!    outage is reported once ([`Link`]). When the session stopped, or the
+//!    engine says it ended ([`EndSignal`]), read the rest of its output
+//!    ([`read_rest`]) and report it. When its output is shorter than the
+//!    offset (it restarted), sync again from a snapshot.
 //!
 //! A transcript synced before (kept by the engine when it switched away)
 //! resumes instead ([`Start::resume`]): attach from the offset after its
 //! last applied line, without `status` and without a snapshot, and apply
-//! every line from there (its dialogs are in the transcript already). A
+//! every line from there (its dialogs are in the transcript already),
+//! reporting [`Update::Resumed`] once the attachment read something. A
 //! `status` running alongside checks the offset: when the output is shorter
 //! (restarted) or more than [`MAX_CATCH_UP`] bytes longer, the driver syncs
 //! from a snapshot at the end instead, as on a first open (steps 3 and 4).
@@ -59,14 +66,14 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use futures::channel::mpsc::{TryRecvError, UnboundedReceiver, UnboundedSender};
 use futures::channel::oneshot;
-use futures::future::{Either, FutureExt as _, LocalBoxFuture, select};
-use futures::{AsyncWriteExt, StreamExt, pin_mut};
+use futures::future::{FutureExt as _, LocalBoxFuture};
+use futures::{AsyncReadExt as _, AsyncWriteExt, StreamExt, pin_mut};
 use serde_json::Value;
 
 use crate::framing::Framer;
 use crate::pi::reducer::{DialogScan, NoticeLevel, Transcript, apply, dialog_mark, scan_dialogs};
 use crate::pi::rpc::{Kind, Line, command};
-use crate::tail::fetch_earlier;
+use crate::tail::read_earlier;
 use crate::transport::{SessionRef, SessionState, SessionStatus, Transport};
 
 /// The connection to the open session, as reported by the driver.
@@ -74,8 +81,8 @@ use crate::transport::{SessionRef, SessionState, SessionStatus, Transport};
 pub enum ConnState {
     /// Checking the session and attaching, before the snapshot arrived.
     Connecting,
-    /// Attached again after a reconnect (the first sync is reported by
-    /// [`Update::Reset`]).
+    /// Attached again after a reconnect, and the attachment works (the
+    /// first sync is reported by [`Update::Reset`]).
     Live,
     /// The attachment ended while the session runs; attaching again from
     /// `offset`.
@@ -125,8 +132,8 @@ pub enum Update {
     /// A plain-text line of a process's Log view (escapes stripped).
     LogLine(String),
     /// Attached again to resume a transcript synced before (see
-    /// [`Start::resume`]): it continues with the lines from its offset. The
-    /// connection is live from here on.
+    /// [`Start::resume`]), and the attachment works: it continues with the
+    /// lines from its offset. The connection is live from here on.
     Resumed,
 }
 
@@ -250,17 +257,27 @@ pub(crate) fn client_prefix() -> String {
 #[derive(Debug, Clone)]
 pub struct SyncState {
     prefix: String,
+    /// The next generated id is `<prefix>-<next_id>`; every one below it
+    /// was ours (see [`SyncState::is_ours`]).
     next_id: u64,
-    sent: HashSet<String>,
+    /// Ids our callers gave their commands, until answered.
+    given: HashSet<String>,
     /// Ids of the `get_messages` sent before the sync.
     messages_ids: HashSet<String>,
     synced: bool,
-    /// Ids of the sync commands written on the current attachment while
-    /// none of them has been answered (see [`SyncState::sync_answered`]).
+    /// Why a `get_messages` answer brought no snapshot, until the driver
+    /// takes it ([`SyncState::take_sync_failure`]).
+    sync_failure: Option<String>,
+    /// Ids of the commands written when the current attachment started
+    /// while none of them has been answered (see
+    /// [`SyncState::sync_answered`]).
     unanswered: HashSet<String>,
-    /// One of the sync commands written on the current attachment was
-    /// answered: pi reads what this attachment writes.
+    /// One of the commands written when the current attachment started
+    /// was answered: pi reads what this attachment writes.
     answered: bool,
+    /// The status line's `get_session_stats` and `get_state` refreshes.
+    stats_refresh: Refresh,
+    state_refresh: Refresh,
     /// Lines dropped before the snapshot (for diagnostics and tests).
     pub dropped: u64,
     /// Long responses to other clients skipped without parsing them (see
@@ -272,11 +289,31 @@ pub struct SyncState {
     presync: Vec<Line>,
     /// The same of the output before O, once read (see step 4).
     window: Option<Vec<Line>>,
-    /// pi's `isStreaming` in our first `get_state` answer: whether a run
-    /// was active at the snapshot.
+    /// pi's `isStreaming` in the last answer to our `get_state` before the
+    /// sync: whether a run was active at the snapshot.
     streaming: bool,
     /// The open dialogs were reported.
     dialogs_done: bool,
+}
+
+/// One kind of status line refresh (see [`SyncState::take_refresh`]).
+#[derive(Debug, Clone, Default)]
+struct Refresh {
+    /// The id of the command asked and not answered yet.
+    outstanding: Option<String>,
+    /// Something made the status line need it since it was last asked.
+    wanted: bool,
+}
+
+impl Refresh {
+    fn due(&self) -> bool {
+        self.wanted && self.outstanding.is_none()
+    }
+
+    fn sent(&mut self, id: String) {
+        self.wanted = false;
+        self.outstanding = Some(id);
+    }
 }
 
 impl Default for SyncState {
@@ -295,11 +332,14 @@ impl SyncState {
         Self {
             prefix: prefix.into(),
             next_id: 1,
-            sent: HashSet::new(),
+            given: HashSet::new(),
             messages_ids: HashSet::new(),
             synced: false,
+            sync_failure: None,
             unanswered: HashSet::new(),
             answered: false,
+            stats_refresh: Refresh::default(),
+            state_refresh: Refresh::default(),
             dropped: 0,
             skipped: 0,
             presync: Vec::new(),
@@ -352,6 +392,7 @@ impl SyncState {
     /// still open from the output before the new position (step 4).
     pub fn resync(&mut self) {
         self.synced = false;
+        self.sync_failure = None;
         self.presync = Vec::new();
         self.window = None;
         self.streaming = false;
@@ -359,15 +400,36 @@ impl SyncState {
     }
 
     /// A new attachment: what was written on the previous one says nothing
-    /// about this one.
+    /// about this one, and its answers may never come.
     pub fn attached(&mut self) {
         self.unanswered.clear();
         self.answered = false;
+        self.stats_refresh.outstanding = None;
+        self.state_refresh.outstanding = None;
     }
 
-    /// A sync command written on the current attachment was answered.
+    /// A command written when the current attachment started was answered.
     pub fn sync_answered(&self) -> bool {
         self.answered
+    }
+
+    /// Why an answer to our `get_messages` brought no snapshot, once: the
+    /// driver asks again (the sync stays pending).
+    pub fn take_sync_failure(&mut self) -> Option<String> {
+        self.sync_failure.take()
+    }
+
+    /// Whether a response with `id` answers one of our commands: a
+    /// generated `<prefix>-<n>` below the next one, or an id a caller gave
+    /// and that was not answered yet. Generated ids need no record, so
+    /// nothing grows with the commands sent.
+    fn is_ours(&self, id: &str) -> bool {
+        let generated = id
+            .strip_prefix(self.prefix.as_str())
+            .and_then(|rest| rest.strip_prefix('-'))
+            .and_then(|n| n.parse::<u64>().ok())
+            .is_some_and(|n| n >= 1 && n < self.next_id);
+        generated || self.given.contains(id)
     }
 
     /// Assigns an id unless the command has one, records it as ours and
@@ -378,24 +440,47 @@ impl SyncState {
 
     /// [`SyncState::prepare`], and the command's id.
     fn prepare_with_id(&mut self, mut cmd: Value) -> (String, Vec<u8>) {
-        let id = match cmd.get("id").and_then(Value::as_str) {
-            Some(id) => id.to_owned(),
-            None => {
-                let id = format!("{}-{}", self.prefix, self.next_id);
-                self.next_id += 1;
-                if cmd.get("type").and_then(Value::as_str) != Some("extension_ui_response") {
-                    cmd["id"] = Value::String(id.clone());
+        let ty = cmd.get("type").and_then(Value::as_str).map(str::to_owned);
+        let ty = ty.as_deref();
+        let given = cmd.get("id").and_then(Value::as_str).map(str::to_owned);
+        let id = if ty == Some("extension_ui_response") {
+            // Its id is the request's (pi's), and pi does not answer it:
+            // there is nothing of ours to recognise later.
+            debug_assert!(
+                given.is_some(),
+                "extension_ui_response without the request id"
+            );
+            given.unwrap_or_default()
+        } else {
+            match given {
+                Some(id) => {
+                    self.given.insert(id.clone());
+                    id
                 }
-                id
+                None => {
+                    let id = format!("{}-{}", self.prefix, self.next_id);
+                    self.next_id += 1;
+                    cmd["id"] = Value::String(id.clone());
+                    id
+                }
             }
         };
-        if cmd.get("type").and_then(Value::as_str) == Some("get_messages") && !self.synced {
+        if ty == Some("get_messages") && !self.synced {
             self.messages_ids.insert(id.clone());
         }
-        self.sent.insert(id.clone());
         let mut bytes = serde_json::to_vec(&cmd).expect("serializable");
         bytes.push(b'\n');
         (id, bytes)
+    }
+
+    /// `cmd` prepared as one of the commands that start an attachment,
+    /// which the watchdog waits for an answer to.
+    fn prepare_probe(&mut self, cmd: Value) -> Vec<u8> {
+        let (id, bytes) = self.prepare_with_id(cmd);
+        if !self.answered {
+            self.unanswered.insert(id);
+        }
+        bytes
     }
 
     /// Commands to send on every attach until synced (and again when the
@@ -407,13 +492,7 @@ impl SyncState {
             command::get_session_stats(),
         ]
         .into_iter()
-        .map(|cmd| {
-            let (id, bytes) = self.prepare_with_id(cmd);
-            if !self.answered {
-                self.unanswered.insert(id);
-            }
-            bytes
-        })
+        .map(|cmd| self.prepare_probe(cmd))
         .collect()
     }
 
@@ -422,29 +501,53 @@ impl SyncState {
     /// bring. Never `get_messages`.
     pub fn resume_commands(&mut self) -> Vec<Vec<u8>> {
         vec![
-            self.prepare(command::get_state()),
-            self.prepare(command::get_session_stats()),
+            self.prepare_probe(command::get_state()),
+            self.prepare_probe(command::get_session_stats()),
         ]
     }
 
-    /// Commands that refresh the status line after `update` (see
-    /// [`crate::pi::stats`]): the session stats after each assistant message,
-    /// and the state too (model, thinking level) once a run settles. Never
-    /// on a timer.
-    pub fn refresh_after(&mut self, update: &Update) -> Vec<Vec<u8>> {
+    /// The command that checks a later attachment after the sync: pi's
+    /// answer shows that it reads what this attachment writes.
+    pub fn probe_commands(&mut self) -> Vec<Vec<u8>> {
+        vec![self.prepare_probe(command::get_state())]
+    }
+
+    /// Notes what `update` makes the status line need (see
+    /// [`crate::pi::stats`]): the session stats after each assistant
+    /// message, and the state too (model, thinking level) once a run
+    /// settles. Never on a timer. The commands come from
+    /// [`SyncState::take_refresh`].
+    pub fn refresh_after(&mut self, update: &Update) {
         let Update::Line(Line::Json(r)) = update else {
-            return Vec::new();
+            return;
         };
         match &r.kind {
-            Kind::MessageEnd(m) if m.role == "assistant" => {
-                vec![self.prepare(command::get_session_stats())]
+            Kind::MessageEnd(m) if m.role == "assistant" => self.stats_refresh.wanted = true,
+            Kind::AgentSettled { .. } => {
+                self.state_refresh.wanted = true;
+                self.stats_refresh.wanted = true;
             }
-            Kind::AgentSettled { .. } => vec![
-                self.prepare(command::get_state()),
-                self.prepare(command::get_session_stats()),
-            ],
-            _ => Vec::new(),
+            _ => {}
         }
+    }
+
+    /// The status line refreshes to write now: at most one of each kind is
+    /// outstanding, and one asked for while it was is sent once it is
+    /// answered. A catch-up through many assistant messages so asks once
+    /// instead of once per message, as only the last answer matters.
+    pub fn take_refresh(&mut self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if self.state_refresh.due() {
+            let (id, bytes) = self.prepare_with_id(command::get_state());
+            self.state_refresh.sent(id);
+            out.push(bytes);
+        }
+        if self.stats_refresh.due() {
+            let (id, bytes) = self.prepare_with_id(command::get_session_stats());
+            self.stats_refresh.sent(id);
+            out.push(bytes);
+        }
+        out
     }
 
     /// Classifies one framed line read from the session. A long line that
@@ -452,7 +555,7 @@ impl SyncState {
     /// for can be megabytes) is skipped from its first keys, without parsing
     /// it.
     pub fn on_frame(&mut self, bytes: &[u8]) -> Option<Update> {
-        if bytes.len() >= BIG_LINE && response_id(bytes).is_some_and(|id| !self.sent.contains(id)) {
+        if bytes.len() >= BIG_LINE && response_id(bytes).is_some_and(|id| !self.is_ours(id)) {
             self.skipped += 1;
             return None;
         }
@@ -470,28 +573,41 @@ impl SyncState {
                 self.answered = true;
                 self.unanswered.clear();
             }
+            let ours = resp.id.as_deref().is_some_and(|id| self.is_ours(id));
+            if let Some(id) = &resp.id {
+                self.given.remove(id);
+                for refresh in [&mut self.stats_refresh, &mut self.state_refresh] {
+                    if refresh.outstanding.as_ref() == Some(id) {
+                        refresh.outstanding = None;
+                    }
+                }
+            }
             match &resp.id {
-                Some(id) if !self.sent.contains(id) => return None, // another client's
-                // The first answer to any of our get_messages: the stream
-                // position matches its snapshot.
+                Some(_) if !ours => return None, // another client's
+                // The first answer to any of our get_messages that brings
+                // the messages: the stream position matches its snapshot.
                 Some(id) if self.messages_ids.contains(id) && !self.synced => {
-                    self.synced = true;
                     let messages = resp
                         .data
                         .as_ref()
                         .and_then(|d| d.get("messages"))
                         .and_then(Value::as_array)
+                        .filter(|_| resp.success)
                         .cloned();
-                    return Some(match messages {
-                        Some(messages) if resp.success => Update::Reset { messages },
-                        _ => Update::Notice {
-                            level: NoticeLevel::Error,
-                            text: format!(
-                                "get_messages failed: {}",
-                                resp.error.as_deref().unwrap_or("no messages in response")
-                            ),
-                        },
-                    });
+                    let Some(messages) = messages else {
+                        // Not synced: the lines stay dropped, and the
+                        // driver asks again.
+                        self.messages_ids.remove(id);
+                        self.sync_failure = Some(
+                            resp.error
+                                .clone()
+                                .unwrap_or_else(|| "no messages in response".into()),
+                        );
+                        return None;
+                    };
+                    self.synced = true;
+                    self.messages_ids.clear();
+                    return Some(Update::Reset { messages });
                 }
                 // Our own responses (get_state) apply even before sync.
                 Some(_) => {
@@ -540,10 +656,11 @@ const DIALOG_SCAN_CHUNK: u64 = 64 * 1024;
 const DIALOG_SCAN_MAX_CHUNK: u64 = 4 * 1024 * 1024;
 
 /// The [`dialog_mark`]s of the output before `until` (step 4), in order:
-/// read backwards in chunks, each [`fetch_earlier`] reading the whole lines
+/// read backwards in chunks, each [`crate::tail::fetch_earlier`] reading the whole lines
 /// that start in it, until [`DIALOG_SCAN_BYTES`] of lines other than
 /// command responses (`type: "response"`) were read, about
-/// [`DIALOG_SCAN_MAX_BYTES`] in all were, or the output's start.
+/// [`DIALOG_SCAN_MAX_BYTES`] in all were (counting every byte read), or the
+/// output's start.
 pub async fn scan_before<T: Transport>(
     transport: &T,
     session: &SessionRef,
@@ -557,9 +674,8 @@ pub async fn scan_before<T: Transport>(
     let mut step = DIALOG_SCAN_CHUNK;
     while until > 0 && counted < DIALOG_SCAN_BYTES && read < DIALOG_SCAN_MAX_BYTES {
         let from = until.saturating_sub(step);
-        let frames = fetch_earlier(transport, session, from, until).await?;
-        let lengths: u64 = frames.iter().map(|f| f.bytes.len() as u64).sum();
-        read += lengths.max(until - from);
+        let (frames, bytes_read) = read_earlier(transport, session, from, until).await?;
+        read += bytes_read;
         let mut marks = Vec::new();
         for f in &frames {
             // A response is told from its first keys, without parsing it.
@@ -661,8 +777,9 @@ fn response_id(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(id?).ok()
 }
 
-/// How long the sync commands may go unanswered before they are written
-/// again on the same attachment, and then before the driver attaches again.
+/// How long the commands an attachment starts with may go unanswered
+/// before they are written again on it, and then before the driver attaches
+/// again.
 /// (Long in unit tests, whose fake attachments never answer; the watchdog's
 /// own tests set their timing.)
 pub(crate) const SYNC_TIMEOUT: Duration = if cfg!(test) {
@@ -686,7 +803,7 @@ pub(crate) struct Timing {
 }
 
 impl Timing {
-    fn real() -> Self {
+    pub(crate) fn real() -> Self {
         Self {
             sleep: Rc::new(|d| {
                 async move {
@@ -698,7 +815,7 @@ impl Timing {
         }
     }
 
-    fn sleep(&self, d: Duration) -> LocalBoxFuture<'static, ()> {
+    pub(crate) fn sleep(&self, d: Duration) -> LocalBoxFuture<'static, ()> {
         (self.sleep)(d)
     }
 }
@@ -740,6 +857,7 @@ pub(crate) async fn status_with_retries<T: Transport>(
     transport: &T,
     session: &SessionRef,
     updates: &UnboundedSender<Update>,
+    timing: &Timing,
 ) -> Result<SessionStatus> {
     let mut attempt = 0u32;
     loop {
@@ -751,7 +869,7 @@ pub(crate) async fn status_with_retries<T: Transport>(
                     level: NoticeLevel::Warning,
                     text: format!("status failed (attempt {attempt}), retrying: {e:#}"),
                 });
-                async_io::Timer::after(Duration::from_secs(attempt as u64)).await;
+                timing.sleep(Duration::from_secs(attempt as u64)).await;
             }
             Err(e) => return Err(e.context("status failed")),
         }
@@ -805,40 +923,189 @@ fn refuse_waiting(commands: &mut UnboundedReceiver<Command>) -> bool {
     }
 }
 
-/// How a pause between attaches ended.
-enum Pause {
+// -- Step 6, shared by both drivers ------------------------------------
+//
+// The deck driver ([`drive`]) and the read-only one ([`crate::tail`])
+// differ in what they read with and how they apply what they read; how a
+// stream's end is reported, how they pause before the next one and how a
+// session's end is read to its last byte is the same.
+
+/// What the engine was last told about a driver's connection, and the
+/// pause before the next stream.
+pub(crate) struct Link {
+    /// The engine shows the connection as live (after a snapshot, a resume,
+    /// a read-only start or [`ConnState::Live`]), and no outage was
+    /// reported since.
+    live: bool,
+    /// The engine shows [`ConnState::Reconnecting`] (reported, or a kept
+    /// transcript shown before its driver resumed it), and no stream has
+    /// worked since.
+    reconnecting: bool,
+    /// A failed `status` was reported in this outage.
+    status_failed: bool,
+    delay: Duration,
+}
+
+impl Link {
+    /// A connection the engine shows as connecting, or as reconnecting.
+    pub(crate) fn new(reconnecting: bool) -> Self {
+        Self {
+            live: false,
+            reconnecting,
+            status_failed: false,
+            delay: RETRY_MIN,
+        }
+    }
+
+    /// The current stream proved to work: it read something. True when the
+    /// engine shows an outage, which the caller ends with the update that
+    /// fits (and [`Link::set_live`] when that says live).
+    pub(crate) fn proved(&mut self) -> bool {
+        self.status_failed = false;
+        std::mem::take(&mut self.reconnecting)
+    }
+
+    /// The engine was told that the connection is live.
+    pub(crate) fn set_live(&mut self) {
+        self.live = true;
+        self.reconnecting = false;
+    }
+
+    /// The engine was told that the driver syncs again
+    /// ([`ConnState::Connecting`]).
+    fn set_connecting(&mut self) {
+        self.live = false;
+        self.reconnecting = false;
+    }
+
+    /// A stream ended while the session runs (its `status` said so, or
+    /// failed with `status_error`): reports the outage once, when the
+    /// engine showed the connection as live, and the first failed `status`
+    /// of the outage. Returns the pause before the next stream:
+    /// [`RETRY_MIN`] after progress, backing off to [`RETRY_MAX`] while
+    /// streams end without output, at least 2 s after a failed `status`.
+    pub(crate) fn lost(
+        &mut self,
+        offset: u64,
+        progressed: bool,
+        status_error: Option<&anyhow::Error>,
+        send: impl Fn(Update),
+    ) -> Duration {
+        self.delay = next_delay(self.delay, progressed);
+        if self.live {
+            self.live = false;
+            self.reconnecting = true;
+            send(Update::State(ConnState::Reconnecting { offset }));
+        }
+        let Some(e) = status_error else {
+            return self.delay;
+        };
+        if !self.status_failed {
+            self.status_failed = true;
+            send(Update::Notice {
+                level: NoticeLevel::Warning,
+                text: format!("status failed, retrying: {e:#}"),
+            });
+        }
+        self.delay.max(Duration::from_secs(2))
+    }
+}
+
+/// How a pause between streams ended.
+pub(crate) enum Pause {
     Elapsed,
     Closed,
     Ended(SessionStatus),
 }
 
-/// Waits `delay`, refusing commands meanwhile.
-async fn pause(
+/// Waits `delay` or until `end` fires, refusing `commands` meanwhile (and
+/// ending when they close).
+pub(crate) async fn pause(
     delay: Duration,
     timing: &Timing,
-    commands: &mut UnboundedReceiver<Command>,
+    mut commands: Option<&mut UnboundedReceiver<Command>>,
     end: &mut (impl Future<Output = SessionStatus> + Unpin),
 ) -> Pause {
     let mut timer = timing.sleep(delay);
-    loop {
-        let next = commands.next();
-        match select(select(&mut timer, next), &mut *end).await {
-            Either::Left((Either::Left(_), _)) => return Pause::Elapsed,
-            Either::Left((Either::Right((Some(c), _)), _)) => {
-                c.answer(Err("not connected: not sent".into()))
+    futures::future::poll_fn(|cx| {
+        if let Poll::Ready(s) = end.poll_unpin(cx) {
+            return Poll::Ready(Pause::Ended(s));
+        }
+        if timer.poll_unpin(cx).is_ready() {
+            return Poll::Ready(Pause::Elapsed);
+        }
+        if let Some(commands) = commands.as_deref_mut() {
+            while let Poll::Ready(c) = commands.poll_next_unpin(cx) {
+                match c {
+                    Some(c) => c.answer(Err("not connected: not sent".into())),
+                    None => return Poll::Ready(Pause::Closed),
+                }
             }
-            Either::Left((Either::Right((None, _)), _)) => return Pause::Closed,
-            Either::Right((s, _)) => return Pause::Ended(s),
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Reads the session's output from `since` to its current end without
+/// following (`babysit log`, read-only), handing each chunk to `each`;
+/// false from `each` stops reading (the view went away) and is returned.
+/// Fails when the output could not be read whole.
+///
+/// A session that ended may have output that its stream had not delivered
+/// yet: the news of the end (the list row, or `status`) comes on another
+/// stream. The drivers read it with this before they report the end.
+pub(crate) async fn read_rest<T: Transport>(
+    transport: &T,
+    session: &SessionRef,
+    since: u64,
+    mut each: impl FnMut(&[u8]) -> bool,
+) -> Result<bool> {
+    let mut log = transport
+        .log(session, since, false)
+        .context("babysit log failed")?;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match log.reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if !each(&buf[..n]) {
+                    return Ok(false);
+                }
+            }
+            Err(e) => return Err(e).context("reading the output"),
         }
     }
+    log.guard.finish().await?;
+    Ok(true)
 }
+
+/// The session ended with status `s`, after `offset` bytes of its output
+/// were read.
+pub(crate) fn exited(s: SessionStatus, offset: u64) -> Update {
+    Update::State(ConnState::Exited(SessionStatus {
+        output_bytes: offset,
+        ..s
+    }))
+}
+
+/// The notice for output after the end that could not be read.
+pub(crate) fn rest_unread(e: &anyhow::Error) -> Update {
+    Update::Notice {
+        level: NoticeLevel::Warning,
+        text: format!("the rest of the output could not be read: {e:#}"),
+    }
+}
+
+// -- The deck driver ----------------------------------------------------
 
 /// What happened while attached.
 enum Event {
     Read(std::io::Result<usize>),
     Command(Option<Command>),
     Ended(SessionStatus),
-    /// The sync commands went unanswered for [`SYNC_TIMEOUT`].
+    /// The commands an attachment started with went unanswered for
+    /// [`SYNC_TIMEOUT`].
     Unanswered,
     /// The `status` checking a resumed transcript's offset.
     Checked(Result<SessionStatus>),
@@ -846,6 +1113,10 @@ enum Event {
     /// could not be.
     Scanned(Option<Vec<Line>>),
 }
+
+/// Answers to our `get_messages` without a snapshot after which the driver
+/// gives up.
+const SYNC_ATTEMPTS: u32 = 3;
 
 /// Reads the output before `open_at` for the dialogs pi may still wait
 /// for (step 4, [`scan_before`]); `None` when it could not be read.
@@ -871,6 +1142,68 @@ async fn write_lines(writer: &mut crate::transport::BoxWriter, lines: &[Vec<u8>]
         }
     }
     writer.flush().await.is_ok()
+}
+
+/// What an attachment starts with, and the watchdog waits for an answer
+/// to: the sync commands until synced (step 3), the resume commands when a
+/// kept transcript resumes, else the probe.
+fn start_commands(s: &mut SyncState, resuming: bool) -> Vec<Vec<u8>> {
+    if !s.is_synced() {
+        s.sync_commands()
+    } else if resuming {
+        s.resume_commands()
+    } else {
+        s.probe_commands()
+    }
+}
+
+/// Applies output read from the session: every complete line through
+/// `sync`, then the offset the updates cover. True when a snapshot was
+/// among the lines.
+fn apply_output(
+    sync: &mut SyncState,
+    framer: &mut Framer,
+    bytes: &[u8],
+    send: &impl Fn(Update),
+) -> bool {
+    let mut reset = false;
+    for frame in framer.push(bytes) {
+        if let Some(u) = sync.on_frame(&frame.bytes) {
+            sync.refresh_after(&u);
+            let is_reset = matches!(u, Update::Reset { .. });
+            send(u);
+            if is_reset {
+                reset = true;
+                if let Some(d) = sync.open_dialogs() {
+                    send(d);
+                }
+            }
+        }
+    }
+    // After the last complete line: what the updates sent so far cover.
+    send(Update::Offset(framer.committed()));
+    reset
+}
+
+/// The deck session ended with status `s`: applies the output the
+/// attachment had not delivered ([`read_rest`]), then reports the end.
+async fn end_deck<T: Transport>(
+    transport: &T,
+    session: &SessionRef,
+    s: SessionStatus,
+    framer: &mut Framer,
+    sync: &RefCell<SyncState>,
+    send: &impl Fn(Update),
+) {
+    let rest = read_rest(transport, session, framer.offset(), |bytes| {
+        apply_output(&mut sync.borrow_mut(), framer, bytes, send);
+        true
+    })
+    .await;
+    if let Err(e) = rest {
+        send(rest_unread(&e));
+    }
+    send(exited(s, framer.offset()));
 }
 
 /// Why a resumed transcript cannot continue from `offset` with a session
@@ -905,12 +1238,6 @@ async fn drive<T: Transport>(
     };
     let end = ended(end).fuse();
     pin_mut!(end);
-    let exited = |s: SessionStatus, offset: u64| {
-        Update::State(ConnState::Exited(SessionStatus {
-            output_bytes: offset,
-            ..s
-        }))
-    };
     let Start { sync, resume } = start;
     let mut framer = match resume {
         // The engine shows the transcript as it was; the attach says
@@ -923,7 +1250,7 @@ async fn drive<T: Transport>(
             // The header shows the state (`connecting…`), as for a
             // read-only session; the transcript gets no notice for it.
             send(Update::State(ConnState::Connecting));
-            let status = status_with_retries(transport, &session, updates).await?;
+            let status = status_with_retries(transport, &session, updates, timing).await?;
             if !status.is_running() {
                 send(Update::State(ConnState::Exited(status)));
                 return Ok(());
@@ -936,15 +1263,16 @@ async fn drive<T: Transport>(
     let mut scan = resume
         .is_none()
         .then(|| scan_window(transport, &session, framer.offset()).boxed_local());
-    // Resuming until the first attachment is up.
+    // Resuming until an attachment proves to work.
     let mut resuming = resume.is_some();
     // Checks a resumed transcript's offset alongside its first attachment.
     let mut check = resume.map(|offset| (offset, transport.status(&session).boxed_local()));
-    let mut reconnecting = false;
+    // A kept transcript shows as reconnecting until it resumes.
+    let mut link = Link::new(resuming);
     // A write failed part way: the next attachment ends that partial line
     // first, so pi reads it as one bad line and the next command whole.
     let mut torn = false;
-    let mut delay = RETRY_MIN;
+    let mut sync_failures = 0u32;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         // Commands sent while not attached are refused, not queued.
@@ -955,7 +1283,6 @@ async fn drive<T: Transport>(
             .attach(&session, framer.offset())
             .context("attach failed")?;
         let before = framer.offset();
-        let syncing = !sync.borrow().is_synced();
         let mut first = Vec::new();
         if torn {
             first.push(b"\n".to_vec());
@@ -963,35 +1290,21 @@ async fn drive<T: Transport>(
         {
             let mut s = sync.borrow_mut();
             s.attached();
-            if syncing {
-                first.extend(s.sync_commands());
-            } else if resuming {
-                first.extend(s.resume_commands());
-            }
+            first.extend(start_commands(&mut s, resuming));
         }
-        let mut attached = true;
-        if !first.is_empty() {
-            attached = write_lines(&mut att.writer, &first).await;
-            torn = !attached;
-        }
-        // Armed while the sync commands written here go unanswered; fires
-        // once to write them again, then to attach again.
-        let mut watchdog = (attached && syncing).then(|| timing.sleep(timing.sync_timeout));
+        let mut attached = write_lines(&mut att.writer, &first).await;
+        torn = !attached;
+        // Armed while the commands written here go unanswered (input to
+        // the attach can get lost); fires once to write them again, then
+        // to attach again.
+        let mut watchdog = attached.then(|| timing.sleep(timing.sync_timeout));
         let mut resent = false;
-        if attached && resuming {
-            resuming = false;
-            reconnecting = false;
-            send(Update::Resumed);
-        } else if attached && reconnecting {
-            reconnecting = false;
-            send(Update::State(if sync.borrow().is_synced() {
-                ConnState::Live
-            } else {
-                ConnState::Connecting
-            }));
-        }
+        // The attachment read something: it works.
+        let mut proven = false;
         // Where to sync again from a snapshot, and why.
         let mut resync: Option<(u64, String)> = None;
+        // The engine says the session ended.
+        let mut ended = None;
         while attached {
             // The watchdog and the check first (output that never pauses
             // must not hold them off), then output before commands: what
@@ -1029,29 +1342,47 @@ async fn drive<T: Transport>(
             match event {
                 Event::Read(Ok(0)) | Event::Read(Err(_)) => attached = false,
                 Event::Read(Ok(n)) => {
-                    let mut refresh = Vec::new();
-                    {
+                    if !proven {
+                        // Reported before what was read: a resumed
+                        // transcript continues with those lines.
+                        proven = true;
+                        let back = link.proved();
+                        if resuming {
+                            resuming = false;
+                            link.set_live();
+                            send(Update::Resumed);
+                        } else if back && sync.borrow().is_synced() {
+                            link.set_live();
+                            send(Update::State(ConnState::Live));
+                        } else if back {
+                            send(Update::State(ConnState::Connecting));
+                        }
+                    }
+                    let more = {
                         let mut s = sync.borrow_mut();
-                        for frame in framer.push(&buf[..n]) {
-                            if let Some(u) = s.on_frame(&frame.bytes) {
-                                refresh.extend(s.refresh_after(&u));
-                                let reset = matches!(u, Update::Reset { .. });
-                                send(u);
-                                if reset && let Some(d) = s.open_dialogs() {
-                                    send(d);
-                                }
-                            }
+                        if apply_output(&mut s, &mut framer, &buf[..n], &send) {
+                            link.set_live();
                         }
                         if s.sync_answered() {
                             watchdog = None;
                         }
-                    }
-                    // After the last complete line: what the updates sent
-                    // so far cover.
-                    send(Update::Offset(framer.committed()));
+                        let mut more = s.take_refresh();
+                        if let Some(why) = s.take_sync_failure() {
+                            sync_failures += 1;
+                            if sync_failures >= SYNC_ATTEMPTS {
+                                anyhow::bail!("get_messages failed {sync_failures} times: {why}");
+                            }
+                            send(Update::Notice {
+                                level: NoticeLevel::Warning,
+                                text: format!("get_messages failed: {why}; asking again"),
+                            });
+                            more.extend(s.sync_commands());
+                        }
+                        more
+                    };
                     // Best effort: a failed write ends the attachment like
                     // any other, and the next attach reads on.
-                    if !refresh.is_empty() && !write_lines(&mut att.writer, &refresh).await {
+                    if !more.is_empty() && !write_lines(&mut att.writer, &more).await {
                         torn = true;
                         attached = false;
                     }
@@ -1059,20 +1390,20 @@ async fn drive<T: Transport>(
                 Event::Unanswered if resent => {
                     send(Update::Notice {
                         level: NoticeLevel::Warning,
-                        text: "sync commands unanswered again; attaching again".into(),
+                        text: "commands unanswered again; attaching again".into(),
                     });
                     attached = false;
                 }
                 Event::Unanswered => {
                     resent = true;
+                    let again = start_commands(&mut sync.borrow_mut(), resuming);
                     send(Update::Notice {
                         level: NoticeLevel::Warning,
                         text: format!(
-                            "sync commands unanswered after {:.1} s; sending them again",
+                            "commands unanswered after {:.1} s; sending them again",
                             timing.sync_timeout.as_secs_f64()
                         ),
                     });
-                    let again = sync.borrow_mut().sync_commands();
                     if write_lines(&mut att.writer, &again).await {
                         watchdog = Some(timing.sleep(timing.sync_timeout));
                     } else {
@@ -1110,20 +1441,23 @@ async fn drive<T: Transport>(
                 }
                 Event::Command(None) => return Ok(()), // the UI closed the session
                 Event::Ended(s) => {
-                    send(exited(s, framer.offset()));
-                    return Ok(());
+                    ended = Some(s);
+                    attached = false;
                 }
             }
         }
         drop(att);
+        if let Some(s) = ended {
+            end_deck(transport, &session, s, &mut framer, &sync, &send).await;
+            return Ok(());
+        }
         // A check still waiting is answered by the status below.
         let checking = check.take().is_some();
         if resync.is_none() {
-            delay = next_delay(delay, framer.offset() > before);
             let status = transport.status(&session).await;
             if let Ok(s) = &status {
                 if !s.is_running() {
-                    send(Update::State(ConnState::Exited(s.clone())));
+                    end_deck(transport, &session, s.clone(), &mut framer, &sync, &send).await;
                     return Ok(());
                 }
                 // Every byte read is in the output, unless it restarted.
@@ -1133,27 +1467,13 @@ async fn drive<T: Transport>(
                     .map(|why| (s.output_bytes, why));
             }
             if resync.is_none() {
-                if !reconnecting {
-                    reconnecting = true;
-                    send(Update::State(ConnState::Reconnecting {
-                        offset: framer.offset(),
-                    }));
-                }
-                let wait = match status {
-                    Ok(_) => delay,
-                    Err(e) => {
-                        send(Update::Notice {
-                            level: NoticeLevel::Warning,
-                            text: format!("status failed, retrying: {e:#}"),
-                        });
-                        delay.max(Duration::from_secs(2))
-                    }
-                };
-                match pause(wait, timing, &mut commands, &mut end).await {
+                let progressed = framer.offset() > before;
+                let wait = link.lost(framer.offset(), progressed, status.as_ref().err(), send);
+                match pause(wait, timing, Some(&mut commands), &mut end).await {
                     Pause::Elapsed => {}
                     Pause::Closed => return Ok(()),
                     Pause::Ended(s) => {
-                        send(exited(s, framer.offset()));
+                        end_deck(transport, &session, s, &mut framer, &sync, &send).await;
                         return Ok(());
                     }
                 }
@@ -1166,12 +1486,66 @@ async fn drive<T: Transport>(
             framer = Framer::new(at);
             scan = Some(scan_window(transport, &session, at).boxed_local());
             resuming = false;
-            reconnecting = false;
+            link.set_connecting();
             send(Update::State(ConnState::Connecting));
             send(Update::Notice {
                 level: NoticeLevel::Info,
                 text: format!("{why}: loading the transcript again"),
             });
+        }
+    }
+}
+
+/// Test timers shared by the drivers' tests.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// Timers that fire when the test advances the time.
+    #[derive(Clone, Default)]
+    pub(crate) struct Clock(Rc<RefCell<ClockState>>);
+
+    #[derive(Default)]
+    struct ClockState {
+        now: Duration,
+        timers: Vec<(Duration, oneshot::Sender<()>)>,
+    }
+
+    impl Clock {
+        /// The driver timing of this clock, with `sync_timeout` for the
+        /// watchdog.
+        pub(crate) fn timing(&self, sync_timeout: Duration) -> Timing {
+            let clock = self.clone();
+            Timing {
+                sleep: Rc::new(move |d| {
+                    let (tx, rx) = oneshot::channel();
+                    let mut s = clock.0.borrow_mut();
+                    let at = s.now + d;
+                    s.timers.push((at, tx));
+                    async move {
+                        let _ = rx.await;
+                    }
+                    .boxed_local()
+                }),
+                sync_timeout,
+            }
+        }
+
+        /// Moves the time on by `d`, firing the timers due.
+        pub(crate) fn advance(&self, d: Duration) {
+            let due: Vec<_> = {
+                let mut s = self.0.borrow_mut();
+                s.now += d;
+                let now = s.now;
+                let (due, rest) = std::mem::take(&mut s.timers)
+                    .into_iter()
+                    .partition(|(at, _)| *at <= now);
+                s.timers = rest;
+                due
+            };
+            for (_, tx) in due {
+                let _ = tx.send(());
+            }
         }
     }
 }
@@ -1259,15 +1633,116 @@ mod tests {
         let up = |v: Value| Update::Line(line(v));
         let assistant =
             up(json!({"type": "message_end", "message": {"role": "assistant", "content": []}}));
-        assert_eq!(types(s.refresh_after(&assistant)), ["get_session_stats"]);
+        s.refresh_after(&assistant);
+        let stats = s.take_refresh();
+        assert_eq!(types(stats.clone()), ["get_session_stats"]);
         let user = up(json!({"type": "message_end", "message": {"role": "user", "content": "x"}}));
-        assert!(s.refresh_after(&user).is_empty());
+        s.refresh_after(&user);
+        s.refresh_after(&up(json!({"type": "turn_end"})));
+        assert!(s.take_refresh().is_empty());
+        // The stats are still asked: the state goes now, the stats once
+        // answered.
         let settled = up(json!({"type": "agent_settled"}));
-        assert_eq!(
-            types(s.refresh_after(&settled)),
-            ["get_state", "get_session_stats"]
+        s.refresh_after(&settled);
+        assert_eq!(types(s.take_refresh()), ["get_state"]);
+        let id = serde_json::from_slice::<Value>(&stats[0]).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            s.on_line(line(response(&id, "get_session_stats", json!({}))))
+                .is_some()
         );
-        assert!(s.refresh_after(&up(json!({"type": "turn_end"}))).is_empty());
+        assert_eq!(types(s.take_refresh()), ["get_session_stats"]);
+        assert!(s.take_refresh().is_empty());
+    }
+
+    /// A catch-up through many assistant messages asks for the stats once,
+    /// and once more when more came while that was asked; a new attachment
+    /// asks again (the answer on the old one may never come).
+    #[test]
+    fn status_line_refreshes_are_coalesced() {
+        let mut s = SyncState::with_prefix("c");
+        s.resume();
+        let assistant =
+            json!({"type": "message_end", "message": {"role": "assistant", "content": []}});
+        let mut written = Vec::new();
+        for _ in 0..50 {
+            let u = s.on_line(line(assistant.clone())).unwrap();
+            s.refresh_after(&u);
+            written.extend(s.take_refresh());
+        }
+        assert_eq!(written.len(), 1, "one get_session_stats");
+        let id = serde_json::from_slice::<Value>(&written[0]).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.on_line(line(response(&id, "get_session_stats", json!({}))));
+        assert_eq!(s.take_refresh().len(), 1, "asked again for what came since");
+        let u = s.on_line(line(assistant.clone())).unwrap();
+        s.refresh_after(&u);
+        assert!(s.take_refresh().is_empty(), "still outstanding");
+        s.attached();
+        assert_eq!(s.take_refresh().len(), 1, "asked again on a new attachment");
+    }
+
+    /// Our responses are told by id without keeping every id sent.
+    #[test]
+    fn command_ids_are_recognised_without_growing_state() {
+        let mut s = SyncState::with_prefix("c");
+        s.resume();
+        for _ in 0..10_000 {
+            s.prepare(command::get_state());
+        }
+        assert!(s.given.is_empty() && s.messages_ids.is_empty());
+        let answer = |id: &str| line(response(id, "get_state", json!({})));
+        assert_eq!(s.on_line(answer("other-9")), None);
+        assert_eq!(s.on_line(answer("c-10001")), None, "not sent yet");
+        assert_eq!(s.on_line(answer("c-0")), None);
+        assert_eq!(s.on_line(answer("cx-1")), None);
+        assert!(matches!(s.on_line(answer("c-1")), Some(Update::Line(_))));
+        assert!(matches!(
+            s.on_line(answer("c-10000")),
+            Some(Update::Line(_))
+        ));
+        // An id a caller gave is ours until answered.
+        let mut cmd = command::clear_queue();
+        cmd["id"] = json!("mine-clear-queue-1");
+        s.prepare(cmd);
+        assert!(matches!(
+            s.on_line(answer("mine-clear-queue-1")),
+            Some(Update::Line(_))
+        ));
+        assert!(s.given.is_empty());
+        assert_eq!(s.on_line(answer("mine-clear-queue-1")), None);
+    }
+
+    /// An answer to our `get_messages` without messages does not sync: the
+    /// lines stay dropped, the driver learns why, and a later answer syncs.
+    #[test]
+    fn a_failed_snapshot_does_not_sync() {
+        let mut s = SyncState::with_prefix("c");
+        s.sync_commands();
+        let failed = json!({"id": "c-2", "type": "response", "command": "get_messages", "success": false, "error": "boom"});
+        assert_eq!(s.on_line(line(failed)), None);
+        assert!(!s.is_synced());
+        assert_eq!(s.take_sync_failure().as_deref(), Some("boom"));
+        assert_eq!(s.take_sync_failure(), None);
+        assert_eq!(s.on_line(line(json!({"type": "agent_start"}))), None);
+        assert_eq!(s.open_dialogs(), None, "no dialogs before a snapshot");
+        // Success without messages fails too.
+        s.sync_commands();
+        let empty = response("c-5", "get_messages", json!({}));
+        assert_eq!(s.on_line(line(empty)), None);
+        assert!(s.take_sync_failure().is_some());
+        let again = s.sync_commands();
+        let id = serde_json::from_slice::<Value>(&again[1]).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ok = response(&id, "get_messages", json!({"messages": []}));
+        assert!(matches!(s.on_line(line(ok)), Some(Update::Reset { .. })));
+        assert!(s.is_synced());
     }
 
     #[test]
@@ -1392,6 +1867,17 @@ mod tests {
         let v: Value = serde_json::from_slice(&b).unwrap();
         assert_eq!(v["id"], "uuid-1");
         assert_eq!(*b.last().unwrap(), b'\n');
+        // pi never answers it: nothing is kept for it.
+        assert!(s.given.is_empty());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "without the request id")]
+    fn extension_ui_response_without_id_is_a_bug() {
+        let mut cmd = command::extension_ui_cancel("uuid-1");
+        cmd.as_object_mut().unwrap().remove("id");
+        SyncState::new().prepare(cmd);
     }
 
     #[test]
@@ -1417,8 +1903,9 @@ mod tests {
     use futures::task::LocalSpawnExt as _;
     use futures::{AsyncWrite, TryStreamExt as _};
 
+    use super::testing::Clock;
     use crate::transport::{
-        Attachment, LogStream, RunSpec, SessionInfo, SessionState, SessionStatus,
+        Attachment, LogStream, RunSpec, SessionInfo, SessionState, SessionStatus, StreamGuard,
     };
 
     /// One attachment of [`Pipe`].
@@ -1433,13 +1920,21 @@ mod tests {
     }
 
     /// A session whose attachments output what a test sends them. Its
-    /// output cannot be read with `log` (counted).
+    /// output can be read with `log` (counted) once a test sets `output`.
     #[derive(Clone, Default)]
     struct Pipe {
         attaches: Arc<Mutex<Vec<Attached>>>,
         logs: Arc<AtomicUsize>,
         statuses: Arc<AtomicUsize>,
         output_bytes: Arc<AtomicU64>,
+        /// The whole output, for `log`; without it `log` fails.
+        output: Arc<Mutex<Option<Vec<u8>>>>,
+        /// `status` fails.
+        status_fails: Arc<AtomicBool>,
+        /// `status` says the session stopped.
+        stopped: Arc<AtomicBool>,
+        /// New attachments end at once, as when the host is unreachable.
+        dead_attaches: Arc<AtomicBool>,
     }
 
     struct Writes {
@@ -1477,6 +1972,8 @@ mod tests {
 
     struct Closes(Arc<AtomicBool>);
 
+    impl StreamGuard for Closes {}
+
     impl Drop for Closes {
         fn drop(&mut self) {
             self.0.store(false, Ordering::SeqCst);
@@ -1486,8 +1983,16 @@ mod tests {
     impl Transport for Pipe {
         async fn status(&self, _: &SessionRef) -> Result<SessionStatus> {
             self.statuses.fetch_add(1, Ordering::SeqCst);
+            if self.status_fails.load(Ordering::SeqCst) {
+                anyhow::bail!("host unreachable");
+            }
+            let state = if self.stopped.load(Ordering::SeqCst) {
+                SessionState::Stopped("exited".into())
+            } else {
+                SessionState::Running
+            };
             Ok(SessionStatus {
-                state: SessionState::Running,
+                state,
                 output_bytes: self.output_bytes.load(Ordering::SeqCst),
                 exit_code: None,
             })
@@ -1496,10 +2001,11 @@ mod tests {
             let (tx, rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
             let writes = Arc::new(Mutex::new(Vec::new()));
             let open = Arc::new(AtomicBool::new(true));
+            let dead = self.dead_attaches.load(Ordering::SeqCst);
             self.attaches.lock().unwrap().push(Attached {
                 since,
                 writes: writes.clone(),
-                out: Some(tx),
+                out: (!dead).then_some(tx),
                 open: open.clone(),
             });
             Ok(Attachment {
@@ -1511,9 +2017,16 @@ mod tests {
                 guard: Box::new(Closes(open)),
             })
         }
-        fn log(&self, _: &SessionRef, _: u64, _: bool) -> Result<LogStream> {
+        fn log(&self, _: &SessionRef, since: u64, _: bool) -> Result<LogStream> {
             self.logs.fetch_add(1, Ordering::SeqCst);
-            anyhow::bail!("no log")
+            let Some(output) = self.output.lock().unwrap().clone() else {
+                anyhow::bail!("no log")
+            };
+            let rest = output[(since as usize).min(output.len())..].to_vec();
+            Ok(LogStream {
+                reader: Box::pin(futures::io::Cursor::new(rest)),
+                guard: Box::new(()),
+            })
         }
         async fn screenshot(&self, _: &SessionRef) -> Result<crate::screen::Screen> {
             anyhow::bail!("no screen")
@@ -1532,51 +2045,6 @@ mod tests {
         }
     }
 
-    /// Timers that fire when the test advances the time.
-    #[derive(Clone, Default)]
-    struct Clock(Rc<RefCell<ClockState>>);
-
-    #[derive(Default)]
-    struct ClockState {
-        now: Duration,
-        timers: Vec<(Duration, oneshot::Sender<()>)>,
-    }
-
-    impl Clock {
-        fn timing(&self) -> Timing {
-            let clock = self.clone();
-            Timing {
-                sleep: Rc::new(move |d| {
-                    let (tx, rx) = oneshot::channel();
-                    let mut s = clock.0.borrow_mut();
-                    let at = s.now + d;
-                    s.timers.push((at, tx));
-                    async move {
-                        let _ = rx.await;
-                    }
-                    .boxed_local()
-                }),
-                sync_timeout: APP_SYNC_TIMEOUT,
-            }
-        }
-
-        fn advance(&self, d: Duration) {
-            let due: Vec<_> = {
-                let mut s = self.0.borrow_mut();
-                s.now += d;
-                let now = s.now;
-                let (due, rest) = std::mem::take(&mut s.timers)
-                    .into_iter()
-                    .partition(|(at, _)| *at <= now);
-                s.timers = rest;
-                due
-            };
-            for (_, tx) in due {
-                let _ = tx.send(());
-            }
-        }
-    }
-
     /// A driver on a [`Pipe`] and a [`Clock`].
     struct Harness {
         pool: LocalPool,
@@ -1584,27 +2052,34 @@ mod tests {
         clock: Clock,
         _commands: UnboundedSender<Command>,
         updates: UnboundedReceiver<Update>,
-        _end: oneshot::Sender<SessionStatus>,
+        end: Option<oneshot::Sender<SessionStatus>>,
         seen: Vec<Update>,
+        /// What the driver returned, once it did.
+        result: Rc<RefCell<Option<Result<()>>>>,
     }
 
     impl Harness {
         /// Starts a driver on a session with `output_bytes` of output.
         fn start(output_bytes: u64, start: Start) -> Self {
+            Self::start_on(Pipe::default(), output_bytes, start)
+        }
+
+        /// [`Harness::start`] on `pipe`.
+        fn start_on(pipe: Pipe, output_bytes: u64, start: Start) -> Self {
             let pool = LocalPool::new();
-            let pipe = Pipe::default();
             pipe.output_bytes.store(output_bytes, Ordering::SeqCst);
             let clock = Clock::default();
             let (cmd_tx, cmd_rx) = futures::channel::mpsc::unbounded();
             let (up_tx, up_rx) = futures::channel::mpsc::unbounded();
             let (end_tx, end_rx) = oneshot::channel();
-            let (p, timing) = (pipe.clone(), clock.timing());
+            let (p, timing) = (pipe.clone(), clock.timing(APP_SYNC_TIMEOUT));
+            let result = Rc::new(RefCell::new(None));
+            let done = result.clone();
             pool.spawner()
                 .spawn_local(async move {
                     let session = SessionRef::new("local", "s");
-                    drive(&p, session, start, cmd_rx, end_rx, &up_tx, &timing)
-                        .await
-                        .unwrap();
+                    let r = drive(&p, session, start, cmd_rx, end_rx, &up_tx, &timing).await;
+                    *done.borrow_mut() = Some(r);
                 })
                 .unwrap();
             let mut h = Self {
@@ -1613,8 +2088,9 @@ mod tests {
                 clock,
                 _commands: cmd_tx,
                 updates: up_rx,
-                _end: end_tx,
+                end: Some(end_tx),
                 seen: Vec::new(),
+                result,
             };
             h.run();
             h
@@ -1630,6 +2106,16 @@ mod tests {
         fn advance(&mut self, d: Duration) {
             self.clock.advance(d);
             self.run();
+        }
+
+        /// The engine says the session ended.
+        fn end(&mut self, status: SessionStatus) {
+            let _ = self.end.take().unwrap().send(status);
+            self.run();
+        }
+
+        fn finished(&self) -> bool {
+            self.result.borrow().is_some()
         }
 
         fn attaches(&self) -> usize {
@@ -1683,6 +2169,24 @@ mod tests {
             self.run();
         }
 
+        /// Answers the snapshot on attachment 0; the session's output then
+        /// ends where the driver read to. Returns that offset.
+        fn sync(&mut self) -> u64 {
+            let id = self.id_of(0, "get_messages");
+            let answer = response(&id, "get_messages", json!({"messages": []}));
+            let at =
+                self.pipe.output_bytes.load(Ordering::SeqCst) + answer.to_string().len() as u64 + 1;
+            self.output(0, answer);
+            self.pipe.output_bytes.store(at, Ordering::SeqCst);
+            at
+        }
+
+        /// Attachment `i` ends.
+        fn cut(&mut self, i: usize) {
+            self.pipe.attaches.lock().unwrap()[i].out = None;
+            self.run();
+        }
+
         fn notices(&self) -> Vec<String> {
             self.seen
                 .iter()
@@ -1691,6 +2195,10 @@ mod tests {
                     _ => None,
                 })
                 .collect()
+        }
+
+        fn count(&self, f: impl Fn(&Update) -> bool) -> usize {
+            self.seen.iter().filter(|u| f(u)).count()
         }
     }
 
@@ -1719,14 +2227,15 @@ mod tests {
         assert!(h.notices().iter().any(|n| n.contains("sending them again")));
 
         // Unanswered again: the attachment goes, and the driver attaches
-        // again through the reconnect path (status, then a pause).
+        // again through the reconnect path (status, then a pause). It was
+        // never live, so it stays connecting.
         h.advance(APP_SYNC_TIMEOUT);
         assert!(!h.is_open(0));
         assert!(h.notices().iter().any(|n| n.contains("attaching again")));
         assert!(
-            h.seen
+            !h.seen
                 .iter()
-                .any(|u| matches!(u, Update::State(ConnState::Reconnecting { offset: 100 })))
+                .any(|u| matches!(u, Update::State(ConnState::Reconnecting { .. })))
         );
         assert_eq!(h.pipe.statuses.load(Ordering::SeqCst), 2);
         h.advance(RETRY_MAX);
@@ -1765,12 +2274,8 @@ mod tests {
         assert_eq!(h.attaches(), 1);
         assert_eq!(h.since(0), 1000);
         assert_eq!(h.types(0), ["get_state", "get_session_stats"]);
-        assert!(
-            matches!(h.seen.first(), Some(Update::Resumed)),
-            "{:?}",
-            h.seen
-        );
-        assert!(!h.seen.iter().any(|u| matches!(u, Update::State(_))));
+        // Not resumed before the attachment works.
+        assert!(h.seen.is_empty(), "{:?}", h.seen);
         // The check ran alongside, and found the offset fine.
         assert_eq!(h.pipe.statuses.load(Ordering::SeqCst), 1);
         assert!(h.is_open(0));
@@ -1778,6 +2283,12 @@ mod tests {
         let line = json!({"type": "agent_start"});
         let len = line.to_string().len() as u64 + 1;
         h.output(0, line);
+        assert!(
+            matches!(h.seen.first(), Some(Update::Resumed)),
+            "resumed before its first line: {:?}",
+            h.seen
+        );
+        assert!(!h.seen.iter().any(|u| matches!(u, Update::State(_))));
         let id = stats["id"].as_str().unwrap();
         h.output(0, response(id, "get_session_stats", json!({})));
         let lines = h
@@ -1791,10 +2302,209 @@ mod tests {
         // Its dialogs are in it: the output before the offset is not read.
         assert_eq!(h.pipe.logs.load(Ordering::SeqCst), 0);
         assert!(!h.seen.iter().any(|u| matches!(u, Update::Dialogs(_))));
-        // No watchdog without sync commands.
+        // An answer to what the attachment started with stops the watchdog.
+        let state = h.id_of(0, "get_state");
+        h.output(0, response(&state, "get_state", json!({})));
         h.advance(APP_SYNC_TIMEOUT * 4);
         assert_eq!(h.attaches(), 1);
         assert_eq!(h.writes(0).len(), 2);
+    }
+
+    /// Input to a resumed transcript's attachment can get lost too: what it
+    /// started with is written again, then the driver attaches again; it
+    /// stays reconnecting meanwhile.
+    #[test]
+    fn a_resumed_attachment_that_never_answers_is_replaced() {
+        let start = Start {
+            sync: Rc::new(RefCell::new(SyncState::with_prefix("c"))),
+            resume: Some(1000),
+        };
+        let mut h = Harness::start(1000, start);
+        assert_eq!(h.types(0), ["get_state", "get_session_stats"]);
+        h.advance(APP_SYNC_TIMEOUT);
+        assert_eq!(h.attaches(), 1);
+        assert_eq!(
+            h.types(0)[2..],
+            ["get_state", "get_session_stats"],
+            "written again"
+        );
+        h.advance(APP_SYNC_TIMEOUT);
+        assert!(!h.is_open(0));
+        h.advance(RETRY_MAX);
+        assert_eq!(h.attaches(), 2);
+        assert_eq!(h.since(1), 1000);
+        assert_eq!(h.types(1), ["get_state", "get_session_stats"]);
+        assert!(!h.seen.iter().any(|u| matches!(
+            u,
+            Update::Resumed | Update::State(ConnState::Live | ConnState::Reconnecting { .. })
+        )));
+        // Its answer resumes it.
+        let state = h.id_of(1, "get_state");
+        h.output(1, response(&state, "get_state", json!({})));
+        assert_eq!(h.count(|u| matches!(u, Update::Resumed)), 1);
+    }
+
+    /// A later attachment of a synced transcript is probed as well: it is
+    /// live once it reads something, and replaced when its probe goes
+    /// unanswered twice.
+    #[test]
+    fn later_attachments_are_probed() {
+        let mut h = Harness::start(100, Start::default());
+        h.sync();
+        h.cut(0);
+        assert_eq!(
+            h.count(|u| matches!(u, Update::State(ConnState::Reconnecting { .. }))),
+            1
+        );
+        h.advance(RETRY_MAX);
+        assert_eq!(h.attaches(), 2);
+        assert_eq!(h.types(1), ["get_state"], "the probe");
+        assert_eq!(h.count(|u| matches!(u, Update::State(ConnState::Live))), 0);
+        h.advance(APP_SYNC_TIMEOUT);
+        assert_eq!(h.types(1), ["get_state", "get_state"], "written again");
+        h.advance(APP_SYNC_TIMEOUT);
+        assert!(!h.is_open(1));
+        h.advance(RETRY_MAX);
+        assert_eq!(h.attaches(), 3);
+        let probe = h.id_of(2, "get_state");
+        h.output(2, response(&probe, "get_state", json!({})));
+        assert_eq!(h.count(|u| matches!(u, Update::State(ConnState::Live))), 1);
+        assert_eq!(
+            h.count(|u| matches!(u, Update::State(ConnState::Reconnecting { .. }))),
+            1,
+            "one outage, one notice"
+        );
+    }
+
+    /// While the host cannot be reached, attaches end at once and `status`
+    /// fails: the outage is reported once, nothing says it is live, and the
+    /// transcript gains a bounded number of notices.
+    #[test]
+    fn an_outage_is_reported_once() {
+        let mut h = Harness::start(100, Start::default());
+        h.sync();
+        h.pipe.dead_attaches.store(true, Ordering::SeqCst);
+        h.pipe.status_fails.store(true, Ordering::SeqCst);
+        h.cut(0);
+        for _ in 0..10 {
+            h.advance(RETRY_MAX);
+        }
+        assert!(h.attaches() >= 10, "{}", h.attaches());
+        assert_eq!(
+            h.count(|u| matches!(u, Update::State(ConnState::Reconnecting { .. }))),
+            1
+        );
+        assert_eq!(h.count(|u| matches!(u, Update::State(ConnState::Live))), 0);
+        assert_eq!(h.notices().len(), 1, "{:?}", h.notices());
+        // The host is back: live once, and a later outage is reported again.
+        h.pipe.dead_attaches.store(false, Ordering::SeqCst);
+        h.pipe.status_fails.store(false, Ordering::SeqCst);
+        h.advance(RETRY_MAX);
+        let n = h.attaches() - 1;
+        let probe = h.id_of(n, "get_state");
+        h.output(n, response(&probe, "get_state", json!({})));
+        assert_eq!(h.count(|u| matches!(u, Update::State(ConnState::Live))), 1);
+        h.pipe.status_fails.store(true, Ordering::SeqCst);
+        h.cut(n);
+        assert_eq!(
+            h.count(|u| matches!(u, Update::State(ConnState::Reconnecting { .. }))),
+            2
+        );
+        assert_eq!(h.notices().len(), 2, "{:?}", h.notices());
+    }
+
+    /// A `get_messages` answer without a snapshot is asked again, and the
+    /// driver gives up after [`SYNC_ATTEMPTS`] such answers.
+    #[test]
+    fn failed_snapshots_are_asked_again_then_the_driver_fails() {
+        let mut h = Harness::start(100, Start::default());
+        let failed = |id: &str| json!({"id": id, "type": "response", "command": "get_messages", "success": false, "error": "boom"});
+        for attempt in 1..SYNC_ATTEMPTS {
+            let id = h.id_of(0, "get_messages");
+            h.output(0, failed(&id));
+            assert_eq!(h.types(0).len(), 3 * (attempt as usize + 1), "asked again");
+            assert!(!h.finished());
+        }
+        assert!(!h.seen.iter().any(|u| matches!(u, Update::Reset { .. })));
+        let id = h.id_of(0, "get_messages");
+        h.output(0, failed(&id));
+        let result = h.result.borrow_mut().take().expect("the driver ended");
+        let e = result.unwrap_err();
+        assert!(format!("{e:#}").contains("boom"), "{e:#}");
+    }
+
+    /// The end can come before the attachment delivered the session's last
+    /// lines: they are read from the log and applied before the end.
+    #[test]
+    fn the_last_output_is_read_before_the_end() {
+        let settled = json!({"type": "agent_settled"});
+        let tail = format!("{settled}\n");
+        let lines = |h: &Harness| {
+            h.seen.iter().position(|u| {
+                matches!(u, Update::Line(Line::Json(r)) if matches!(r.kind, Kind::AgentSettled { .. }))
+            })
+        };
+        let exited = |h: &Harness| {
+            h.seen
+                .iter()
+                .position(|u| matches!(u, Update::State(ConnState::Exited(_))))
+        };
+        let read_before_the_end = |h: &Harness| {
+            let l = lines(h).unwrap_or_else(|| panic!("the last line: {:?}", h.seen));
+            assert!(l < exited(h).unwrap(), "{:?}", h.seen);
+            assert!(h.finished());
+        };
+        let output = |at: u64| {
+            let mut output = vec![b' '; at as usize];
+            output.extend_from_slice(tail.as_bytes());
+            output
+        };
+
+        // The engine's end signal while attached.
+        let mut h = Harness::start(100, Start::default());
+        let at = h.sync();
+        let out = output(at);
+        *h.pipe.output.lock().unwrap() = Some(out.clone());
+        h.end(SessionStatus {
+            state: SessionState::Stopped("exited".into()),
+            output_bytes: 0,
+            exit_code: Some(0),
+        });
+        read_before_the_end(&h);
+        assert!(
+            h.seen
+                .contains(&Update::State(ConnState::Exited(SessionStatus {
+                    state: SessionState::Stopped("exited".into()),
+                    output_bytes: out.len() as u64,
+                    exit_code: Some(0),
+                })))
+        );
+
+        // The attach ends, and `status` says the session stopped with more
+        // output than was read.
+        let mut h = Harness::start(100, Start::default());
+        let at = h.sync();
+        let out = output(at);
+        *h.pipe.output.lock().unwrap() = Some(out.clone());
+        h.pipe.stopped.store(true, Ordering::SeqCst);
+        h.pipe
+            .output_bytes
+            .store(out.len() as u64, Ordering::SeqCst);
+        h.cut(0);
+        read_before_the_end(&h);
+
+        // The end signal during the pause before attaching again.
+        let mut h = Harness::start(100, Start::default());
+        let at = h.sync();
+        *h.pipe.output.lock().unwrap() = Some(output(at));
+        h.cut(0);
+        assert!(!h.finished());
+        h.end(SessionStatus {
+            state: SessionState::Stopped("dead".into()),
+            output_bytes: 0,
+            exit_code: None,
+        });
+        read_before_the_end(&h);
     }
 
     /// Falls back to a snapshot at the end of the output when a resumed
