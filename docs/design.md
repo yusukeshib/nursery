@@ -151,8 +151,12 @@ skipped.
   arguments and result are in the body. Images in a
   result (e.g. `read` of a screenshot) show below the header even while it
   is collapsed, as in pi's TUI. Clicking an image opens a preview sheet
-  with the image as large as fits the window (its aspect kept); Esc, a
-  click outside the image or the close button closes it.
+  with the image as large as fits the window (its aspect kept). A pinch
+  (a trackpad's, or two fingers on iOS) zooms it about the fingers, up to
+  8x; a double click or double tap toggles 2.5x at that point; a scroll
+  (one finger on a touch screen) moves it while zoomed in, never past its
+  edges. Esc or the close button closes it, and so does a click outside
+  the image unless it is zoomed in.
 - **Read-only sessions look like the ones the app controls**: a pi
   subagent (driven by its parent) has the same header (its kind reads
   `pi`), transcript, extension widgets, status line and dialog cards, each

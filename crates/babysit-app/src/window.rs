@@ -21,8 +21,8 @@
 //! - [`actions`]: running the definition's actions (resolving them, sending
 //!   engine actions, carrying out window-only ones) and handling the
 //!   answers;
-//! - [`overlays`]: the new-session and rename sheets, the image preview and
-//!   the context menu;
+//! - [`overlays`]: the new-session and rename sheets and the context menu;
+//! - [`preview`]: the image preview sheet, its zoom and pan;
 //! - [`keys`]: the app's key bindings and menus, and the keys a definition
 //!   binds;
 //! - [`focus`]: keeping keyboard focus on the composer;
@@ -42,6 +42,7 @@ mod keys;
 mod layout;
 mod lists;
 mod overlays;
+mod preview;
 mod update_offer;
 mod widgets;
 
@@ -71,7 +72,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use history::{History, Step};
 use keys::{MenuConfirm, MenuDown, MenuUp, NewSessionSheet, RestartToUpdate, bind_definition_keys};
 use lists::ListEntry;
-use overlays::Preview;
+use preview::Preview;
 use update_offer::{UpdateCheck, UpdateOffer, UpdateState};
 
 pub use keys::{CheckForUpdates, Quit, bind_keys, set_menus};
