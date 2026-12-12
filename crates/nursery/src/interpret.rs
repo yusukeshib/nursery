@@ -1391,7 +1391,9 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             // with the section's icon at any text size.
             .gap(px(p.gap.unwrap_or(6.) * env.scale))
             .px(px(p.padding_x.unwrap_or(8.)))
-            .pl(px(p.padding_x.unwrap_or(8.) + p.indent.unwrap_or(0.) * env.scale))
+            .pl(px(
+                p.padding_x.unwrap_or(8.) + p.indent.unwrap_or(0.) * env.scale
+            ))
             .min_w_0()
             .rounded(px(RADIUS));
             d = match p.align {
