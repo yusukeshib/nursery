@@ -197,8 +197,8 @@ refused.
   focused one is empty, and moves the caret while it has text. ⌘[ and ⌘]
   (indenting in GPUI Kit's code editors) are a definition's always, in a
   text field too.
-  The default definition binds ⌘N (`shortcuts`), ⌘F (the Filter), ⌘. (the
-  Interrupt button, shown only while `$.session.can_abort`), in the
+  The default definition binds ⌘N (`shortcuts`), ⌘F (the Filter), ⌘. (`abort` in
+  `shortcuts`, while `$.session.can_abort`), in the
   composer Esc (`abort` while `$.session.can_abort`) and ⌥↑ (`dequeue`),
   and in `shortcuts` ⌘[ / ⌘← (`go_back`), ⌘] / ⌘→ (`go_forward`) and
   ⌘↑ / ⌘↓ (`open_adjacent_session`, `previous` / `next`); File > New
@@ -424,8 +424,8 @@ refused.
   as pi's Esc does (`clear_queue`, then `abort`) and `dequeue` only
   takes the queue (`clear_queue`); the texts taken go back to the textarea that ran the action (one of whose `keys`
   it is), else to the composer (the first `autofocus` textarea), before
-  its text. The default definition runs `abort` from the Interrupt button
-  (and its `shortcut` ⌘.), and from the composer's `keys` Esc (while
+  its text. The default definition runs `abort` from ⌘. (in `shortcuts`,
+  while `$.session.can_abort`), and from the composer's `keys` Esc (while
   `$.session.can_abort`) and ⌥↑ (`dequeue`). A confirming
   `stop_session` less than 500 ms after the first is ignored (the second
   click of a double-click); the Stop stays pending.

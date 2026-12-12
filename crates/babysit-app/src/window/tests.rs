@@ -1307,7 +1307,7 @@ fn abort_key_follows_can_abort(cx: &mut TestAppContext) {
 }
 
 /// Esc in the composer (when there is nothing to dismiss; the composer's
-/// `keys`), ⌘. (the button's `shortcut`) and the Interrupt button
+/// `keys`), ⌘. (`shortcuts`) and the `abort` action
 /// interrupt the run as pi does: `clear_queue`, then
 /// `abort`, and the queued texts go back to the composer before its text,
 /// the cursor at the end. ⌥↑ takes them back without aborting.
@@ -1413,13 +1413,13 @@ fn interrupt_puts_the_queue_back_in_the_composer(cx: &mut TestAppContext) {
     });
     assert_eq!(input_text(cx, &view, "input"), "three");
 
-    // The Interrupt button and ⌘. do the same as Esc.
+    // The `abort` action and ⌘. do the same as Esc.
     action(cx, &view, json!("abort"), None);
-    settle(cx, &view, "the button's interrupt", |_, _| {
+    settle(cx, &view, "the action's interrupt", |_, _| {
         count("clear_queue") == 4 && count("abort") == 2
     });
     answer(json!(["four"]), json!([]));
-    settle(cx, &view, "the button's texts", |v, cx| {
+    settle(cx, &view, "the action's texts", |v, cx| {
         v.inputs["input"].read(cx).value() == "four\n\nthree"
     });
     cx.simulate_keystrokes("cmd-.");
@@ -1518,7 +1518,7 @@ fn an_ended_deck_session_has_no_composer(cx: &mut TestAppContext) {
         v.data()["session"]["can_abort"] == true
     });
     redraw(cx, &view);
-    assert!(shown(cx, "input") && shown(cx, "abort"));
+    assert!(shown(cx, "input"));
     assert!(!shown(cx, "read-only-note"));
 
     // s1 dies during the run.
@@ -1537,7 +1537,7 @@ fn an_ended_deck_session_has_no_composer(cx: &mut TestAppContext) {
     let d = data(cx, &view);
     assert_eq!(d["session"]["writable"], false);
     assert_eq!(d["session"]["can_abort"], false);
-    assert!(!shown(cx, "input") && !shown(cx, "abort"));
+    assert!(!shown(cx, "input"));
     assert!(shown(cx, "session-ended") && !shown(cx, "read-only-pi"));
     let writes = fake.log(|l| l.writes.len());
     for key in ["cmd-.", "escape", "alt-up"] {
@@ -2973,7 +2973,7 @@ fn keys_do_not_reach_behind_a_sheet(cx: &mut TestAppContext) {
     );
     redraw(cx, &view);
     assert_eq!(data(cx, &view)["view"]["rename"]["id"], "s1");
-    // ⌘. (the Interrupt button's), ⌘N and ⌘[ (`shortcuts`).
+    // ⌘., ⌘N and ⌘[ (`shortcuts`).
     cx.simulate_keystrokes("cmd-. cmd-n cmd-[");
     idle(cx);
     let d = data(cx, &view);
