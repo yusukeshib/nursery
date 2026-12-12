@@ -3187,6 +3187,133 @@ fn a_narrow_touch_window_shows_the_list_in_a_drawer(cx: &mut TestAppContext) {
     assert_eq!(pages(cx, &view), (false, false, false, false), "wide: both");
 }
 
+/// The push or pop sliding, if any.
+fn sliding(cx: &mut VisualTestContext, view: &Entity<WindowView>) -> Option<super::stack::Move> {
+    view.read_with(cx, |v, _| v.stack.slide.as_ref().map(|s| s.kind))
+}
+
+/// Stack navigation in a compact window: a session opened from within the
+/// one shown (a child's row, a `babysit://open` link) slides in as a push,
+/// Back slides it out as a pop, each for [`super::stack::SLIDE`]; opening
+/// from the list in the drawer, Forward and a wide window switch at once.
+/// The pages draw while they slide.
+#[gpui_kit::test]
+fn a_compact_window_pushes_and_pops_sessions(cx: &mut TestAppContext) {
+    use super::stack::Move;
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(390.), gpui_kit::px(844.)));
+    view.update(cx, |v, _| v.touch = true);
+    redraw(cx, &view);
+    let open = |id: &str| json!({"name": "open_session", "host": "local", "session": id});
+    // The x of each Back button drawn (one per page), left to right.
+    let back_buttons = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| {
+            let mut xs: Vec<f32> =
+                gpui_kit::base::test_support::find_all(window, &[], &"nav-go-back".into())
+                    .iter()
+                    .map(|e| f32::from(e.bounds().origin.x))
+                    .collect();
+            xs.sort_by(f32::total_cmp);
+            xs
+        })
+    };
+    let slid = |cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(super::stack::SLIDE);
+        cx.run_until_parked();
+        redraw(cx, &view);
+    };
+
+    // From the list (the drawer shows while no session does): at once.
+    action(cx, &view, open("s1"), None);
+    settle(cx, &view, "s1", |v, _| v.data()["session"]["id"] == "s1");
+    assert_eq!(sliding(cx, &view), None, "from the drawer");
+
+    // A child's row in the session: a push, drawn while it slides.
+    action(cx, &view, open("s2"), None);
+    settle(cx, &view, "s2", |v, _| v.data()["session"]["id"] == "s2");
+    assert_eq!(sliding(cx, &view), Some(Move::Push));
+    redraw(cx, &view);
+    // Both pages draw: the one left where it was, the new one at the
+    // right edge (the clock has not moved).
+    let backs = back_buttons(cx);
+    assert_eq!(backs.len(), 2, "two pages: {backs:?}");
+    assert!(
+        backs[1] - backs[0] >= 380.,
+        "the new page at the right: {backs:?}"
+    );
+    slid(cx);
+    assert_eq!(sliding(cx, &view), None, "the push ended");
+    assert_eq!(back_buttons(cx).len(), 1, "one page");
+
+    // Back: a pop.
+    action(cx, &view, json!("go_back"), None);
+    settle(cx, &view, "back to s1", |v, _| {
+        v.data()["session"]["id"] == "s1"
+    });
+    assert_eq!(sliding(cx, &view), Some(Move::Pop));
+    redraw(cx, &view);
+    // The page left on top where it was, the one gone back to under it,
+    // shifted to the left.
+    let backs = back_buttons(cx);
+    assert_eq!(backs.len(), 2, "two pages: {backs:?}");
+    assert!(backs[0] < 0., "the page under it to the left: {backs:?}");
+    slid(cx);
+    assert_eq!(sliding(cx, &view), None, "the pop ended");
+
+    // Forward: at once.
+    action(cx, &view, json!("go_forward"), None);
+    settle(cx, &view, "s2 again", |v, _| {
+        v.data()["session"]["id"] == "s2"
+    });
+    assert_eq!(sliding(cx, &view), None, "forward");
+
+    // A link in the transcript: a push.
+    view.update(cx, |v, cx| {
+        v.open_link(SessionRef::new("local", "s1"), true, cx)
+    });
+    settle(cx, &view, "s1 by its link", |v, _| {
+        v.data()["session"]["id"] == "s1"
+    });
+    assert_eq!(sliding(cx, &view), Some(Move::Push));
+    slid(cx);
+
+    // From the drawer, opened over the session: at once.
+    action(cx, &view, json!("show_list"), None);
+    action(cx, &view, open("s2"), None);
+    settle(cx, &view, "s2 from the drawer", |v, _| {
+        v.data()["session"]["id"] == "s2"
+    });
+    assert_eq!(sliding(cx, &view), None, "from the drawer over a session");
+
+    // An open that shows no session (a link to one not found) leaves no
+    // move behind for the next open from the list.
+    view.update(cx, |v, cx| {
+        v.open_link(SessionRef::new("local", "gone"), true, cx)
+    });
+    idle(cx);
+    action(cx, &view, json!("show_list"), None);
+    action(cx, &view, open("s1"), None);
+    settle(cx, &view, "s1 from the drawer", |v, _| {
+        v.data()["session"]["id"] == "s1"
+    });
+    assert_eq!(sliding(cx, &view), None, "no stale push");
+
+    // A wide window: at once.
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1024.), gpui_kit::px(768.)));
+    redraw(cx, &view);
+    action(cx, &view, open("s2"), None);
+    settle(cx, &view, "s2 wide", |v, _| {
+        v.data()["session"]["id"] == "s2"
+    });
+    assert_eq!(sliding(cx, &view), None, "wide");
+    action(cx, &view, json!("go_back"), None);
+    settle(cx, &view, "back wide", |v, _| {
+        v.data()["session"]["id"] == "s1"
+    });
+    assert_eq!(sliding(cx, &view), None, "wide back");
+}
+
 /// The Hosts sheet: `add_host` closes it once the engine took the host
 /// (an empty one keeps it open), and the host is followed.
 #[gpui_kit::test]

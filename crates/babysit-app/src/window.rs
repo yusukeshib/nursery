@@ -30,6 +30,8 @@
 //! - [`update_offer`]: the app update offered in `$.view.update`;
 //! - [`history`]: the sessions shown, for Back and Forward
 //!   (`$.view.history`);
+//! - [`stack`]: a compact window's stack navigation (a session opened
+//!   from within the one shown slides in, Back slides it out);
 //! - [`layout`]: queries over the definition's layout (its widgets, what is
 //!   shown, sheets).
 
@@ -43,6 +45,7 @@ mod layout;
 mod lists;
 mod overlays;
 mod preview;
+mod stack;
 mod update_offer;
 mod widgets;
 
@@ -73,6 +76,7 @@ use history::{History, Step};
 use keys::{MenuConfirm, MenuDown, MenuUp, NewSessionSheet, RestartToUpdate, bind_definition_keys};
 use lists::ListEntry;
 use preview::Preview;
+use stack::{Move, Page, Stack};
 use update_offer::{UpdateCheck, UpdateOffer, UpdateState};
 
 pub use keys::{CheckForUpdates, Quit, bind_keys, set_menus};
@@ -133,6 +137,8 @@ pub struct WindowView {
     /// (`show_list` opens it; opening a session, a tap beside it, a swipe
     /// to the left or the back gesture closes it).
     drawer: Drawer,
+    /// In a compact window, the push or pop expected or sliding.
+    stack: Stack,
     /// The Hosts sheet is open.
     hosts_sheet: bool,
     /// The sheets shown at the last check (see `focus_shown_sheets`).
@@ -254,6 +260,7 @@ impl WindowView {
             touch: cfg!(target_os = "ios"),
             compact: false,
             drawer: Drawer::default(),
+            stack: Stack::default(),
             hosts_sheet: false,
             shown_sheets: Vec::new(),
             update: None,
@@ -427,6 +434,13 @@ impl WindowView {
         let session_before = self.current_session();
         let prepended_before = self.header.prepended;
         let notice_before = self.header.notice.clone();
+        // A push or pop to the session these events show slides from the
+        // page shown now: keep what it shows.
+        let coming = events.last().and_then(|e| {
+            let (Event::Snapshot { header, .. } | Event::Patch { header, .. }) = e;
+            self.coming_move(header.session.clone().as_ref())
+        });
+        let page_before = coming.map(|_| (self.data.clone(), self.expanded.clone()));
         let mut full = false;
         let mut diverged = false;
         let mut ops: Vec<Op> = Vec::new();
@@ -463,6 +477,15 @@ impl WindowView {
         // Another session: its own collapsibles and focus, and a visit.
         let session = self.current_session();
         if session != session_before {
+            if let (Some(kind), Some((data, expanded))) = (coming, page_before) {
+                let lists = self.frozen_lists();
+                let from = Page {
+                    data,
+                    lists,
+                    expanded,
+                };
+                self.start_slide(kind, from, cx);
+            }
             self.expanded = Rc::new(HashMap::new());
             self.focus_pending = true;
             if let Some(s) = &session {
@@ -554,6 +577,9 @@ impl WindowView {
             .history
             .go(step, shown.as_ref(), |s| listed.contains(s))
         {
+            if step == Step::Back {
+                self.arm_move(Move::Pop);
+            }
             self.open_session(s, cx);
         }
         self.compose();
@@ -728,6 +754,7 @@ impl WindowView {
             scale: TextSize::global(cx).scale(),
             touch: self.touch,
             selectable: true,
+            inert: false,
         }
     }
 }
@@ -841,7 +868,10 @@ impl Render for WindowView {
             .font_family(UI_FONT)
             .text_size(px(style::base_text_size(env.scale)))
             .text_color(p.label)
-            .child(render_node(&self.definition.layout, &env, cx))
+            .child({
+                let page = render_node(&self.definition.layout, &env, cx);
+                self.render_page(page, &env, window, cx)
+            })
             .children(self.render_drawer(&env, bottom, window, cx))
             .children(
                 self.preview

@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use super::WindowView;
 use super::history::Step;
+use super::stack::Move;
 
 /// What to do when the engine answers an action.
 pub(super) enum Then {
@@ -72,6 +73,10 @@ impl WindowView {
         } else {
             None
         };
+        // Opened from within the session shown: a push.
+        if in_view && !self.drawer_shown() {
+            self.arm_move(Move::Push);
+        }
         self.send_action(
             Action::OpenLink {
                 host: session.host,
@@ -96,6 +101,7 @@ impl WindowView {
 
     /// Sends a resolved action; `then` runs with the answer.
     pub(super) fn send_action(&mut self, action: Action, then: Then, cx: &mut Context<Self>) {
+        self.expect_move(&action);
         // Opening a session closes the drawer.
         if matches!(
             action,
@@ -237,6 +243,14 @@ impl WindowView {
                 Then::Nothing
             }
             Action::AddHost { .. } => Then::HostAdded,
+            // A session opened from within the one shown (a child's row),
+            // not from the list in the drawer: a push.
+            Action::OpenSession { .. } => {
+                if !self.drawer_shown() {
+                    self.arm_move(Move::Push);
+                }
+                Then::Nothing
+            }
             // Controls that show the filter take its values again.
             Action::ResetFilter => Then::ReapplyWidgets,
             // The queued messages go back to the textarea that ran it, or

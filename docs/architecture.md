@@ -119,7 +119,9 @@ check with `ui check` and `ui render`, which renders recorded data or, with
   processes; `ios_pinch` adds UIKit's pinch recognizer, whose steps reach
   GPUI as `PinchEvent`s, which its iOS platform does not report). The desktop parts stay compiled on iOS, unused. On iOS the
   window sets `$.view.touch` (and `compact`, `hide_list` for narrow
-  windows, whose list is a drawer), pads its content by the window's safe-area and
+  windows, whose list is a drawer, and where a session opened from within
+  the one shown slides in as a push and Back slides it out as a pop: view
+  state only, from the page left's data and copies of its lists), pads its content by the window's safe-area and
   keyboard insets, and sends `reconnect` when the app comes back to the
   foreground (iOS drops a suspended app's connections). The window holds only view state
   (scroll, expanded blocks, focus, hover, draft text, the New Session and
