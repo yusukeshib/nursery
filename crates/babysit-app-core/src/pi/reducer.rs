@@ -51,7 +51,14 @@ pub struct Transcript {
     pub extension: ExtensionState,
     /// Pending steering and follow-up messages (`queue_update`).
     pub queue: Queue,
-    /// Index of the message between its `message_start` and `message_end`.
+    /// Index of the assistant message between its `message_start` (or the
+    /// first `message_update` of a stream joined mid-message) and its
+    /// `message_end`.
+    open_assistant: Option<usize>,
+    /// Index of the message of another role between its `message_start`
+    /// and `message_end`. Kept apart from `open_assistant`, so a message of
+    /// another role that starts while the assistant streams does not make
+    /// the assistant message lose track of its item.
     in_flight: Option<usize>,
     /// What new items' keys derive from (see [`Transcript::set_source`]).
     source: u64,
@@ -390,6 +397,7 @@ impl Transcript {
         self.items
             .retain(|i| matches!(i.body, ItemBody::Notice { .. }));
         self.in_flight = None;
+        self.open_assistant = None;
         self.observed = Default::default();
         for m in messages {
             let record = Record::from_value(json!({"type": "message_end", "message": m}));
@@ -432,6 +440,7 @@ impl Transcript {
     pub fn settle(&mut self) {
         self.streaming = false;
         self.in_flight = None;
+        self.open_assistant = None;
         for item in &mut self.items {
             match &mut item.body {
                 ItemBody::Tool(t) if !t.phase.is_finished() => {
@@ -676,8 +685,38 @@ impl Transcript {
 
     fn message_start(&mut self, msg: &Message, raw: &Value) {
         let body = message_body(msg, raw, true);
+        if msg.role != "assistant" {
+            let idx = self.push(body);
+            self.in_flight = Some(idx);
+            return;
+        }
+        if let Some(i) = self.open_assistant {
+            if let ItemBody::Assistant {
+                placeholder: placeholder @ true,
+                ..
+            } = &mut self.items[i].body
+            {
+                // Its updates came first: the placeholder is this message.
+                *placeholder = false;
+                self.touch(i);
+                return;
+            }
+            // The previous assistant message never ended: it streams no
+            // more.
+            self.stop_streaming(i);
+        }
         let idx = self.push(body);
-        self.in_flight = Some(idx);
+        self.open_assistant = Some(idx);
+    }
+
+    /// The assistant item at `idx` no longer streams.
+    fn stop_streaming(&mut self, idx: usize) {
+        if let ItemBody::Assistant { streaming, .. } = &mut self.items[idx].body
+            && *streaming
+        {
+            *streaming = false;
+            self.touch(idx);
+        }
     }
 
     fn message_end(&mut self, msg: &Message, raw: &Value) {
@@ -707,19 +746,18 @@ impl Transcript {
             return;
         }
         let body = message_body(msg, raw, false);
-        let target = match self.in_flight.take() {
-            Some(i) if item_role(&self.items[i].body) == Some(msg.role.as_str()) => Some(i),
-            // Synced mid-run: the open assistant placeholder is this message.
-            _ if msg.role == "assistant" => self.items.iter().rposition(|i| {
-                matches!(
-                    i.body,
-                    ItemBody::Assistant {
-                        streaming: true,
-                        ..
-                    }
-                )
-            }),
-            _ => None,
+        // The open item of this role is this message (for an assistant
+        // message synced mid-run, its placeholder). A message of another
+        // role that is open stays open.
+        let target = if msg.role == "assistant" {
+            self.open_assistant.take()
+        } else {
+            match self.in_flight {
+                Some(i) if item_role(&self.items[i].body) == Some(msg.role.as_str()) => {
+                    self.in_flight.take()
+                }
+                _ => None,
+            }
         };
         let idx = match target {
             Some(i) => {
@@ -756,9 +794,7 @@ impl Transcript {
     /// The assistant message currently streaming, creating a placeholder if
     /// the run was already streaming when we synced.
     fn streaming_assistant(&mut self) -> usize {
-        if let Some(i) = self.in_flight
-            && matches!(self.items[i].body, ItemBody::Assistant { .. })
-        {
+        if let Some(i) = self.open_assistant {
             return i;
         }
         let idx = self.push(ItemBody::Assistant {
@@ -768,7 +804,7 @@ impl Transcript {
             stop_reason: None,
             error: None,
         });
-        self.in_flight = Some(idx);
+        self.open_assistant = Some(idx);
         idx
     }
 
