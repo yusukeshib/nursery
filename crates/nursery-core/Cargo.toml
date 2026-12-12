@@ -10,8 +10,13 @@ version.workspace = true
 anyhow.workspace = true
 async-executor.workspace = true
 async-io.workspace = true
+# TailnetTransport: TCP to `babysit serve`, the pipes of its streams and the
+# exec protocol's zstd output frames.
+async-net = "2"
 async-process.workspace = true
 futures.workspace = true
+piper = "0.2"
+zstd = { version = "0.14.5", default-features = false }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

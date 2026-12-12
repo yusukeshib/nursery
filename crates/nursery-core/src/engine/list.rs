@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -465,6 +465,9 @@ struct Watch {
     /// `local` and the hosts of `babysit hosts`, once it has answered (only
     /// `local` while it has only failed).
     known: Option<Vec<String>>,
+    /// The hosts known so far, for the next `babysit hosts` (see
+    /// [`crate::transport::Transport::hosts`]).
+    seeds: Rc<RefCell<Vec<String>>>,
     /// A `babysit hosts` result for `$.hosts` not given to the engine yet.
     hosts: Option<anyhow::Result<Vec<String>>>,
     changed: bool,
@@ -511,6 +514,7 @@ impl Watch {
                 let first = self.known.as_ref() != Some(&known);
                 let recovered = matches!(self.hosts, Some(Err(_)));
                 self.hosts = Some(Ok(known[1..].to_vec()));
+                self.seeds.replace(known.clone());
                 self.known = Some(known);
                 first || recovered || !gone.is_empty()
             }
@@ -551,12 +555,14 @@ impl Watch {
 async fn watch_sessions(weak: Weak<RefCell<Engine>>, transport: SharedTransport) {
     let (tx, rx) = mpsc::unbounded::<(String, HostEvent)>();
     let (hosts_tx, hosts_rx) = mpsc::unbounded::<anyhow::Result<Vec<String>>>();
+    let seeds = Rc::new(RefCell::new(vec!["local".to_owned()]));
     let mut w = Watch {
         transport: transport.clone(),
         tx,
         watchers: HashMap::new(),
         state: HostSessions::default(),
         known: None,
+        seeds: seeds.clone(),
         hosts: None,
         changed: false,
     };
@@ -568,7 +574,8 @@ async fn watch_sessions(weak: Weak<RefCell<Engine>>, transport: SharedTransport)
     // A slow `hosts` call does not hold up the host events.
     let _hosts = ex.spawn(async move {
         loop {
-            let r = transport.hosts().await;
+            let known = seeds.borrow().clone();
+            let r = transport.hosts(&known).await;
             let ok = r.is_ok();
             if hosts_tx.unbounded_send(r).is_err() {
                 return;

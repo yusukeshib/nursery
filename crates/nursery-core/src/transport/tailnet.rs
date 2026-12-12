@@ -1,0 +1,748 @@
+//! [`TailnetTransport`]: babysit hosts on the tailnet (`ts://<name>`),
+//! reached over plain TCP through the operating system's Tailscale (the iOS
+//! Tailscale app), without the `babysit` CLI.
+//!
+//! Every operation is babysit's exec protocol to the host's `babysit serve`
+//! on [`PORT`]: the client sends one JSON header line naming the `babysit`
+//! arguments, then both directions carry frames `[kind u8][len u32 BE]
+//! [payload]` (babysit `src/tailnet/frame.rs` and `exec.rs`). The server runs
+//! `babysit <args>` and relays its stdin, stdout, stderr and exit code, so
+//! each [`Transport`] method sends the same arguments [`super::CliTransport`]
+//! runs. serve accepts connections only from nodes of the same Tailscale
+//! user that are not tagged.
+//!
+//! The client asks for zstd-compressed output, pings every
+//! [`KEEPALIVE_INTERVAL`] and gives up after [`KEEPALIVE_TIMEOUT`] without a
+//! frame (the server drops silent peers as well). A host is dialed at the
+//! IPv4 address `babysit hosts --json` last reported for it, else by its
+//! MagicDNS name `babysit-<name>`.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use async_net::TcpStream;
+use futures::channel::{mpsc, oneshot};
+use futures::future::{Either, select};
+use futures::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use futures::{FutureExt as _, SinkExt as _, StreamExt as _};
+use serde::Serialize;
+use serde_json::Value;
+use zstd::stream::raw::{Decoder, InBuffer, Operation, OutBuffer};
+
+use super::{
+    Attachment, CALL_TIMEOUT, LogStream, ProcessFailed, RunSpec, SessionInfo, SessionRef,
+    SessionStatus, StreamGuard, Transport, args, parse_host_list, parse_status,
+};
+use crate::screen::{Screen, parse_screenshot};
+
+/// TCP port of `babysit serve`, on its tailnet address.
+pub const PORT: u16 = 7447;
+/// The `--host` prefix of tailnet hosts.
+pub const HOST_SCHEME: &str = "ts://";
+/// Prefix of babysit's tailnet node names: `babysit-<name>` serves
+/// `ts://<name>`.
+const NODE_PREFIX: &str = "babysit-";
+/// Exec protocol version (babysit `PROTOCOL_VERSION`).
+const PROTOCOL_VERSION: u32 = 1;
+
+// Frame kinds (babysit `src/tailnet/frame.rs`).
+const STDIN: u8 = 1;
+const STDIN_EOF: u8 = 2;
+const PING: u8 = 3;
+const STDOUT: u8 = 10;
+const STDERR: u8 = 11;
+const EXIT: u8 = 12;
+const ERROR: u8 = 13;
+const STDOUT_ZSTD: u8 = 14;
+const STDERR_ZSTD: u8 = 15;
+/// Upper bound of one frame's payload; anything larger is a protocol error.
+const MAX_PAYLOAD: usize = 1 << 20;
+/// What one compressed frame may expand to (the server compresses at most
+/// one 32 KiB read per frame).
+const MAX_DECOMPRESSED: usize = 16 << 20;
+
+/// How often the client pings (babysit's `Keepalive`, as its ssh options).
+/// (Short in tests.)
+pub const KEEPALIVE_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(3)
+};
+/// How long the client waits for any frame before it gives up.
+pub const KEEPALIVE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(400)
+} else {
+    Duration::from_secs(10)
+};
+/// How long connecting to a host may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How much of the end of a command's stderr is kept for its error
+/// message (as the CLI transport keeps).
+const STDERR_TAIL: usize = 4096;
+/// Size of one read from a stream's stdin.
+const STDIN_CHUNK: usize = 32 * 1024;
+
+/// The first line the client sends (babysit `ExecHeader`).
+#[derive(Serialize)]
+struct Header<'a> {
+    version: u32,
+    args: &'a [String],
+    term: Option<&'a str>,
+    compress: &'a [&'a str],
+}
+
+/// Babysit hosts on the tailnet, through the OS's Tailscale. Hosts other
+/// than `ts://<name>` are refused. Clones share the learned addresses.
+#[derive(Debug, Clone, Default)]
+pub struct TailnetTransport {
+    /// Where to dial each host (`ts://<name>`): learned from `babysit hosts
+    /// --json`, or set by tests.
+    addrs: Arc<Mutex<HashMap<String, SocketAddr>>>,
+}
+
+impl TailnetTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Dials `host` at `addr` instead of resolving it (tests).
+    pub fn set_address(&self, host: impl Into<String>, addr: SocketAddr) {
+        if let Ok(mut a) = self.addrs.lock() {
+            a.insert(host.into(), addr);
+        }
+    }
+
+    /// Where `host` is dialed, when known.
+    pub fn address(&self, host: &str) -> Option<SocketAddr> {
+        self.addrs.lock().ok().and_then(|a| a.get(host).copied())
+    }
+
+    /// The `babysit-<name>` node of `host` (`ts://<name>`).
+    fn node(host: &str) -> Result<String> {
+        match host.strip_prefix(HOST_SCHEME) {
+            Some(name) if !name.is_empty() => Ok(format!("{NODE_PREFIX}{name}")),
+            _ => bail!("{host}: only tailnet hosts (ts://<name>) can be reached here"),
+        }
+    }
+
+    async fn connect(&self, host: &str) -> Result<TcpStream> {
+        let node = Self::node(host)?;
+        let known = self.address(host);
+        let connecting = async {
+            match known {
+                Some(addr) => TcpStream::connect(addr).await,
+                None => TcpStream::connect((node.as_str(), PORT)).await,
+            }
+        };
+        let target = known.map_or_else(|| format!("{node}:{PORT}"), |a| a.to_string());
+        let stream = with_timeout(connecting, CONNECT_TIMEOUT)
+            .await
+            .ok_or_else(|| anyhow!("{host}: timed out connecting to {target}"))?
+            .with_context(|| format!("{host}: connecting to {target}"))?;
+        // Small frames (pings, prompts) go out at once.
+        let _ = stream.set_nodelay(true);
+        Ok(stream)
+    }
+
+    /// Runs `babysit <args>` on `host` and returns its stdout, failing with
+    /// its stderr when it exits non-zero. Gives up after [`CALL_TIMEOUT`].
+    async fn output(&self, host: &str, args: Vec<String>) -> Result<Vec<u8>> {
+        let run = async {
+            let stream = self.connect(host).await?;
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let (_cancel, cancelled) = oneshot::channel::<()>();
+            // `_cancel` lives as long as this call: never cancelled.
+            let code = exec(
+                stream,
+                &args,
+                Stdin::<futures::io::Empty>::Closed,
+                &mut stdout,
+                &mut stderr,
+                cancelled,
+            )
+            .await?
+            .ok_or_else(|| anyhow!("cancelled"))?;
+            if code != 0 {
+                bail!(
+                    "babysit {} on {host} failed (exit {code}): {}",
+                    args.first().map(String::as_str).unwrap_or_default(),
+                    String::from_utf8_lossy(&stderr).trim()
+                );
+            }
+            Ok(stdout)
+        };
+        with_timeout(run, CALL_TIMEOUT).await.unwrap_or_else(|| {
+            bail!(
+                "babysit {} on {host} timed out after {}s",
+                args.first().map(String::as_str).unwrap_or_default(),
+                CALL_TIMEOUT.as_secs()
+            )
+        })
+    }
+
+    /// Runs `babysit <args>` on `host` on a thread of its own, its stdout
+    /// streamed into the returned reader. With `stdin`, the returned writer
+    /// feeds the remote stdin. The connection ends when the command exits
+    /// (the reader then ends), when it fails, or when the guard is dropped;
+    /// the guard's [`StreamGuard::finish`] says how it ended.
+    fn stream(&self, host: &str, args: Vec<String>, mode: StreamStdin) -> Result<Stream> {
+        Self::node(host)?;
+        let (out_reader, out_writer) = piper::pipe(256 * 1024);
+        let (in_reader, in_writer) = match mode {
+            StreamStdin::Piped => {
+                let (r, w) = piper::pipe(64 * 1024);
+                (Some(r), Some(w))
+            }
+            StreamStdin::Open | StreamStdin::Closed => (None, None),
+        };
+        let (cancel, cancelled) = oneshot::channel::<()>();
+        let (outcome_tx, outcome_rx) = oneshot::channel::<Result<()>>();
+        let this = self.clone();
+        let host = host.to_owned();
+        std::thread::Builder::new()
+            .name(format!(
+                "babysit {}",
+                args.first().map(String::as_str).unwrap_or("exec")
+            ))
+            .spawn(move || {
+                async_io::block_on(async move {
+                    let stdin = match (mode, in_reader) {
+                        (StreamStdin::Piped, Some(r)) => Stdin::Piped(r),
+                        (StreamStdin::Open, _) => Stdin::Open,
+                        _ => Stdin::Closed,
+                    };
+                    let mut out_writer = out_writer;
+                    let mut stderr = Vec::new();
+                    let result = async {
+                        let stream = this.connect(&host).await?;
+                        exec(
+                            stream,
+                            &args,
+                            stdin,
+                            &mut out_writer,
+                            &mut stderr,
+                            cancelled,
+                        )
+                        .await
+                    }
+                    .await;
+                    let command = format!(
+                        "babysit {}",
+                        args.first().map(String::as_str).unwrap_or_default()
+                    );
+                    let outcome = match result {
+                        // Exited cleanly, or the guard was dropped (the
+                        // usual end of a followed stream).
+                        Ok(Some(0) | None) => Ok(()),
+                        Ok(Some(code)) => Err(ProcessFailed {
+                            command,
+                            code: Some(code),
+                            stderr: String::from_utf8_lossy(&stderr).trim().to_owned(),
+                        }
+                        .into()),
+                        Err(e) => Err(e.context(format!("{command} on {host}"))),
+                    };
+                    let _ = outcome_tx.send(outcome);
+                    // The reader sees the end once the writer is dropped
+                    // (after the outcome is there), as when the CLI
+                    // process ends.
+                    drop(out_writer);
+                })
+            })
+            .context("starting a connection thread")?;
+        Ok(Stream {
+            reader: out_reader,
+            writer: in_writer,
+            guard: TailnetGuard {
+                _cancel: cancel,
+                outcome: Some(outcome_rx),
+            },
+        })
+    }
+
+    /// Asks `host` for the babysit hosts it reaches, and learns their
+    /// addresses.
+    async fn hosts_via(&self, host: &str) -> Result<Vec<String>> {
+        let out = self.output(host, args::hosts()).await?;
+        let rows = parse_host_rows(&out)?;
+        if let Ok(mut a) = self.addrs.lock() {
+            for r in &rows {
+                if let Some(ip) = r.ipv4 {
+                    a.insert(r.host.clone(), SocketAddr::from((ip, PORT)));
+                }
+            }
+        }
+        Ok(rows.into_iter().map(|r| r.host).collect())
+    }
+}
+
+/// How a streamed command's stdin is set up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamStdin {
+    /// Fed through the returned writer.
+    Piped,
+    /// Kept open and never written (`babysit events` ends when it closes).
+    Open,
+    /// Closed at once, like `ssh -n`.
+    Closed,
+}
+
+/// A streamed command (see [`TailnetTransport::stream`]).
+struct Stream {
+    reader: piper::Reader,
+    writer: Option<piper::Writer>,
+    guard: TailnetGuard,
+}
+
+/// Keeps a streamed command's connection open; dropping it ends the
+/// connection (the remote command is then stopped by serve).
+struct TailnetGuard {
+    _cancel: oneshot::Sender<()>,
+    /// How the connection ended, once it has.
+    outcome: Option<oneshot::Receiver<Result<()>>>,
+}
+
+impl StreamGuard for TailnetGuard {
+    /// The remote command exited with 0: `Ok`. Another exit code: a
+    /// [`ProcessFailed`] with the end of its stderr. The connection failed
+    /// (refused, lost, silent peer): that error.
+    fn finish(&mut self) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            match self.outcome.take() {
+                Some(rx) => rx
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow!("the connection thread ended"))),
+                None => Ok(()),
+            }
+        })
+    }
+}
+
+/// The remote command's stdin, as [`exec`] relays it.
+enum Stdin<R> {
+    /// Closed at once.
+    Closed,
+    /// Open, never written.
+    Open,
+    /// Relayed from this reader; closed when it ends.
+    Piped(R),
+}
+
+/// A `babysit hosts --json` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostRow {
+    /// `ts://<name>`.
+    host: String,
+    ipv4: Option<std::net::Ipv4Addr>,
+}
+
+/// Parses `babysit hosts --json` with the addresses of its rows (babysit
+/// 0.24 prints `host`, `name`, `node`, `ipv4`, `online`, `reachable`).
+fn parse_host_rows(json: &[u8]) -> Result<Vec<HostRow>> {
+    let v: Value = serde_json::from_slice(json).context("hosts JSON")?;
+    let rows = v
+        .as_array()
+        .ok_or_else(|| anyhow!("hosts output is not an array"))?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| {
+            let host = r
+                .get("host")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    r.get("name")
+                        .and_then(Value::as_str)
+                        .map(|n| format!("{HOST_SCHEME}{n}"))
+                })?;
+            let ipv4 = r
+                .get("ipv4")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok());
+            Some(HostRow { host, ipv4 })
+        })
+        .collect())
+}
+
+/// Awaits `f` for at most `limit`; `None` when the time ran out first.
+async fn with_timeout<T>(f: impl Future<Output = T>, limit: Duration) -> Option<T> {
+    let f = std::pin::pin!(f);
+    let timer = std::pin::pin!(async_io::Timer::after(limit));
+    match select(f, timer).await {
+        Either::Left((v, _)) => Some(v),
+        Either::Right(_) => None,
+    }
+}
+
+/// One frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Frame {
+    kind: u8,
+    payload: Vec<u8>,
+}
+
+async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, kind: u8, payload: &[u8]) -> Result<()> {
+    if payload.len() > MAX_PAYLOAD {
+        bail!("frame payload too large: {} bytes", payload.len());
+    }
+    let mut buf = Vec::with_capacity(5 + payload.len());
+    buf.push(kind);
+    buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    buf.extend_from_slice(payload);
+    w.write_all(&buf).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+/// Reads one frame; `None` when the stream ended cleanly between frames.
+async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Frame>> {
+    let mut kind = [0u8; 1];
+    if r.read(&mut kind).await? == 0 {
+        return Ok(None);
+    }
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len).await?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_PAYLOAD {
+        bail!("frame payload too large: {len} bytes");
+    }
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload).await?;
+    Ok(Some(Frame {
+        kind: kind[0],
+        payload,
+    }))
+}
+
+/// One zstd stream of an output, decoded chunk by chunk (each frame is a
+/// flushed chunk that decodes completely on its own, given the earlier
+/// ones).
+struct Decompressor(Decoder<'static>);
+
+impl Decompressor {
+    fn new() -> std::io::Result<Self> {
+        Decoder::new().map(Self)
+    }
+
+    fn decompress(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
+        const CHUNK: usize = 16 * 1024;
+        let mut out = Vec::new();
+        let mut input = InBuffer::around(data);
+        loop {
+            out.reserve(CHUNK);
+            let pos = out.len();
+            let mut output = OutBuffer::around_pos(&mut out, pos);
+            self.0.run(&mut input, &mut output)?;
+            let drained = output.pos() < output.capacity();
+            if input.pos() == data.len() && drained {
+                return Ok(out);
+            }
+            if out.len() > MAX_DECOMPRESSED {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "compressed frame expands beyond the frame limit",
+                ));
+            }
+        }
+    }
+}
+
+/// What ended the frame reader.
+enum ReadEnd {
+    Exit(i32),
+    Error(String),
+}
+
+/// Runs one exec request on `stream`: sends the header and the stdin,
+/// writes the remote stdout to `stdout` and keeps the last
+/// [`STDERR_TAIL`] bytes of its stderr in `stderr`, pings, and returns the
+/// remote exit code, or
+/// `None` once `cancelled` resolves (its sender was dropped). Errors: the
+/// connection failed or was refused (babysit's exit 255), or the peer went
+/// silent.
+async fn exec<R, O>(
+    stream: TcpStream,
+    args: &[String],
+    stdin: Stdin<R>,
+    stdout: &mut O,
+    stderr: &mut Vec<u8>,
+    cancelled: oneshot::Receiver<()>,
+) -> Result<Option<i32>>
+where
+    R: AsyncRead + Unpin,
+    O: AsyncWrite + Unpin,
+{
+    let mut writer = stream.clone();
+    let mut reader = futures::io::BufReader::new(stream.clone());
+    let mut header = serde_json::to_vec(&Header {
+        version: PROTOCOL_VERSION,
+        args,
+        term: None,
+        compress: &["zstd"],
+    })?;
+    header.push(b'\n');
+    writer.write_all(&header).await?;
+    writer.flush().await?;
+
+    // Frames to send (stdin, pings) go through one writer.
+    let (out_tx, mut out_rx) = mpsc::channel::<(u8, Vec<u8>)>(16);
+    let mut stdin_src = match stdin {
+        Stdin::Closed => {
+            write_frame(&mut writer, STDIN_EOF, &[]).await?;
+            None
+        }
+        Stdin::Open => None,
+        Stdin::Piped(r) => Some(r),
+    };
+    let last_seen = Arc::new(Mutex::new(Instant::now()));
+    let seen_now = |at: &Mutex<Instant>| {
+        if let Ok(mut t) = at.lock() {
+            *t = Instant::now();
+        }
+    };
+
+    // Reads frames until the exit, an error frame or the end. Output is
+    // written here, so a slow consumer of stdout never holds up the pings.
+    let reading = {
+        let last_seen = last_seen.clone();
+        async move {
+            let mut out_zstd: Option<Decompressor> = None;
+            let mut err_zstd: Option<Decompressor> = None;
+            loop {
+                let frame = match read_frame(&mut reader).await {
+                    Ok(Some(f)) => f,
+                    Ok(None) => bail!("connection to the remote babysit was lost"),
+                    Err(e) => return Err(e.context("reading from the remote babysit")),
+                };
+                seen_now(&last_seen);
+                match frame.kind {
+                    STDOUT => stdout_write(stdout, &frame.payload).await?,
+                    STDOUT_ZSTD => {
+                        let d = match &mut out_zstd {
+                            Some(d) => d,
+                            None => out_zstd.insert(Decompressor::new()?),
+                        };
+                        let bytes = d.decompress(&frame.payload).context("corrupt stdout")?;
+                        stdout_write(stdout, &bytes).await?;
+                    }
+                    STDERR | STDERR_ZSTD => {
+                        let bytes = if frame.kind == STDERR {
+                            frame.payload
+                        } else {
+                            let d = match &mut err_zstd {
+                                Some(d) => d,
+                                None => err_zstd.insert(Decompressor::new()?),
+                            };
+                            d.decompress(&frame.payload).context("corrupt stderr")?
+                        };
+                        stderr.extend_from_slice(&bytes);
+                        let excess = stderr.len().saturating_sub(STDERR_TAIL);
+                        stderr.drain(..excess);
+                    }
+                    EXIT => {
+                        let code = <[u8; 4]>::try_from(frame.payload.as_slice())
+                            .map(i32::from_be_bytes)
+                            .map_err(|_| anyhow!("malformed exit frame"))?;
+                        return Ok(ReadEnd::Exit(code));
+                    }
+                    ERROR => {
+                        return Ok(ReadEnd::Error(
+                            String::from_utf8_lossy(&frame.payload).into_owned(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+
+    // Sends what the stdin source and the keepalive queue.
+    let writing = async move {
+        loop {
+            match out_rx.next().await {
+                Some((kind, payload)) => write_frame(&mut writer, kind, &payload).await?,
+                None => return anyhow::Ok(()),
+            }
+        }
+    };
+
+    // Relays the stdin source, then its end.
+    let stdin_pump = {
+        let mut tx = out_tx.clone();
+        async move {
+            let Some(src) = stdin_src.as_mut() else {
+                return futures::future::pending::<()>().await;
+            };
+            let mut buf = vec![0u8; STDIN_CHUNK];
+            loop {
+                match src.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send((STDIN, buf[..n].to_vec())).await.is_err() {
+                            return futures::future::pending::<()>().await;
+                        }
+                    }
+                }
+            }
+            let _ = tx.send((STDIN_EOF, Vec::new())).await;
+            futures::future::pending::<()>().await
+        }
+    };
+
+    // Pings, and gives up on a silent peer.
+    let keepalive = {
+        let mut tx = out_tx;
+        async move {
+            loop {
+                async_io::Timer::after(KEEPALIVE_INTERVAL).await;
+                let silent = last_seen.lock().map(|t| t.elapsed()).unwrap_or_default();
+                if silent > KEEPALIVE_TIMEOUT {
+                    return anyhow!("the remote babysit stopped responding");
+                }
+                let _ = tx.send((PING, Vec::new())).await;
+            }
+        }
+    };
+
+    let mut reading = std::pin::pin!(reading.fuse());
+    let mut writing = std::pin::pin!(writing.fuse());
+    let mut stdin_pump = std::pin::pin!(stdin_pump.fuse());
+    let mut keepalive = std::pin::pin!(keepalive.fuse());
+    let mut cancelled = cancelled.fuse();
+    let end = futures::select! {
+        r = reading => r?,
+        w = writing => {
+            w.context("writing to the remote babysit")?;
+            bail!("connection to the remote babysit was lost")
+        }
+        () = stdin_pump => unreachable!("the stdin pump never ends"),
+        e = keepalive => return Err(e),
+        _ = cancelled => return Ok(None),
+    };
+    match end {
+        ReadEnd::Exit(code) => Ok(Some(code)),
+        ReadEnd::Error(message) => bail!("the remote babysit refused: {message}"),
+    }
+}
+
+async fn stdout_write<O: AsyncWrite + Unpin>(stdout: &mut O, bytes: &[u8]) -> Result<()> {
+    stdout
+        .write_all(bytes)
+        .await
+        .context("the reader of the output went away")?;
+    stdout.flush().await?;
+    Ok(())
+}
+
+impl Transport for TailnetTransport {
+    async fn status(&self, session: &SessionRef) -> Result<SessionStatus> {
+        parse_status(&self.output(&session.host, args::status(session)).await?)
+    }
+
+    fn attach(&self, session: &SessionRef, since: u64) -> Result<Attachment> {
+        let s = self.stream(
+            &session.host,
+            args::attach(session, since),
+            StreamStdin::Piped,
+        )?;
+        Ok(Attachment {
+            reader: Box::pin(s.reader),
+            writer: Box::pin(s.writer.expect("piped stdin")),
+            guard: Box::new(s.guard),
+        })
+    }
+
+    fn log(&self, session: &SessionRef, since: u64, follow: bool) -> Result<LogStream> {
+        // Stdin closed at once: this connection cannot write to the session.
+        let s = self.stream(
+            &session.host,
+            args::log(session, since, follow),
+            StreamStdin::Closed,
+        )?;
+        Ok(LogStream {
+            reader: Box::pin(s.reader),
+            guard: Box::new(s.guard),
+        })
+    }
+
+    fn events(&self, host: &str) -> Result<LogStream> {
+        // `babysit events` ends when its stdin closes: keep it open.
+        let s = self.stream(host, args::events(), StreamStdin::Open)?;
+        Ok(LogStream {
+            reader: Box::pin(s.reader),
+            guard: Box::new(s.guard),
+        })
+    }
+
+    async fn screenshot(&self, session: &SessionRef) -> Result<Screen> {
+        parse_screenshot(
+            &self
+                .output(&session.host, args::screenshot(session))
+                .await?,
+        )
+    }
+
+    async fn list(&self, host: &str) -> Result<Vec<SessionInfo>> {
+        parse_host_list(&self.output(host, args::list()).await?, host)
+    }
+
+    /// The tailnet hosts of `known` and those the first of them that
+    /// answers reports (`babysit hosts --json` there). No `local`.
+    async fn hosts(&self, known: &[String]) -> Result<Vec<String>> {
+        let seeds: Vec<&String> = known
+            .iter()
+            .filter(|h| h.starts_with(HOST_SCHEME))
+            .collect();
+        let mut out: Vec<String> = seeds.iter().map(|h| (*h).clone()).collect();
+        let mut last_error = None;
+        for seed in &seeds {
+            match self.hosts_via(seed).await {
+                Ok(found) => {
+                    for h in found {
+                        if !out.contains(&h) {
+                            out.push(h);
+                        }
+                    }
+                    return Ok(out);
+                }
+                Err(e) => last_error = Some(e),
+            }
+        }
+        match last_error {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
+    }
+
+    async fn run(&self, spec: &RunSpec) -> Result<SessionRef> {
+        let out = self
+            .output(&spec.host, args::run(spec, spec.cwd.as_deref()))
+            .await?;
+        let v: Value = serde_json::from_slice(&out)?;
+        let id = v
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("run without id: {v}"))?;
+        Ok(SessionRef::new(spec.host.clone(), id))
+    }
+
+    async fn kill(&self, session: &SessionRef) -> Result<()> {
+        self.output(&session.host, args::kill(session))
+            .await
+            .map(|_| ())
+    }
+
+    async fn set_title(&self, session: &SessionRef, title: Option<&str>) -> Result<()> {
+        self.output(&session.host, args::title(session, title))
+            .await
+            .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests;

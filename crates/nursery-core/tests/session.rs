@@ -100,8 +100,8 @@ impl Transport for CuttingTransport {
     async fn list(&self, host: &str) -> Result<Vec<SessionInfo>> {
         self.inner.list(host).await
     }
-    async fn hosts(&self) -> Result<Vec<String>> {
-        self.inner.hosts().await
+    async fn hosts(&self, known: &[String]) -> Result<Vec<String>> {
+        self.inner.hosts(known).await
     }
     async fn run(&self, spec: &RunSpec) -> Result<SessionRef> {
         self.inner.run(spec).await

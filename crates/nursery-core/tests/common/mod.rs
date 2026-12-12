@@ -112,7 +112,7 @@ impl Transport for Fake {
             .cloned()
             .collect())
     }
-    async fn hosts(&self) -> Result<Vec<String>> {
+    async fn hosts(&self, _known: &[String]) -> Result<Vec<String>> {
         let mut hosts: Vec<String> = self
             .rows
             .iter()

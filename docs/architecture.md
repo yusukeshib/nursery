@@ -23,13 +23,30 @@ check with `ui check` and `ui render`, which renders recorded data or, with
 [ui-definition.md](ui-definition.md)).
 
 - **`crates/nursery-core`**: everything that is not drawing.
-  - `transport`: the `Transport` trait and its babysit CLI implementation.
-    Every remote operation is a `babysit` command, so local, SSH and tailnet
-    hosts work the same. Each `babysit` process leads its own process
-    group and is stopped with it (SIGTERM, then SIGKILL after 0.5 s), so
-    the helper babysit starts for a tailnet host does not outlive it. A
-    stream (`attach`, `log`, `events`) reports at its end whether its
-    process failed, with the end of its stderr.
+  - `transport`: the `Transport` trait and its two implementations, which
+    send the same `babysit` arguments (`transport::args`). Every remote
+    operation is a `babysit` command, so local, SSH and tailnet hosts work
+    the same. `CliTransport` (macOS) runs the `babysit` CLI. Each
+    `babysit` process leads its own process group and is stopped with it
+    (SIGTERM, then SIGKILL after 0.5 s), so the helper babysit starts for
+    a tailnet host does not outlive it. A stream (`attach`, `log`,
+    `events`) reports at its end whether it failed
+    (`StreamGuard::finish`): for the CLI, whether its process failed, with
+    the end of its stderr.
+    `TailnetTransport` (for iOS, where no process can be started) speaks
+    babysit's exec protocol to `babysit serve` on tailnet hosts
+    (`ts://<name>`, TCP port 7447) over the operating system's Tailscale:
+    a JSON header line with the arguments, then length-prefixed frames for
+    stdin, stdout, stderr (zstd-compressed when asked), the exit code and
+    pings (every 3 s; it gives up after 10 s of silence). Short calls run
+    on the caller's executor; `attach`, `log` and `events` run their
+    connection on a thread of their own, streamed through pipes, and end
+    when their guard is dropped. It cannot list hosts by itself:
+    `Transport::hosts` gets the hosts known so far and asks the first that
+    answers (`babysit hosts --json`), learning their addresses; until then
+    a host is dialed by its MagicDNS name `babysit-<name>`.
+    `tests/tailnet_live.rs` checks it read-only against a real host when
+    `NURSERY_TAILNET_HOST` is set.
   - `engine`: owns the session list, the open session, its transcript,
     filters, notices and the actions, and builds the data model (`$`). It
     runs on its own thread with a single-threaded executor. By concern:

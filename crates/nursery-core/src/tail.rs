@@ -864,7 +864,7 @@ mod tests {
         async fn list(&self, _: &str) -> Result<Vec<SessionInfo>> {
             Ok(Vec::new())
         }
-        async fn hosts(&self) -> Result<Vec<String>> {
+        async fn hosts(&self, _known: &[String]) -> Result<Vec<String>> {
             Ok(Vec::new())
         }
         async fn run(&self, _: &RunSpec) -> Result<SessionRef> {
@@ -1162,7 +1162,7 @@ mod tests {
         async fn list(&self, _: &str) -> Result<Vec<SessionInfo>> {
             Ok(Vec::new())
         }
-        async fn hosts(&self) -> Result<Vec<String>> {
+        async fn hosts(&self, _known: &[String]) -> Result<Vec<String>> {
             Ok(Vec::new())
         }
         async fn run(&self, _: &RunSpec) -> Result<SessionRef> {
