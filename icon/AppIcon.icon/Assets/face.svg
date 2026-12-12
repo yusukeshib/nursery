@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- The eyes, with the body's tilt. icon.json sets their navy gradient. -->
+  <g transform="rotate(-6 512 600)" fill="#0B1A5C">
+    <ellipse cx="408" cy="650" rx="58" ry="86"/>
+    <ellipse cx="616" cy="650" rx="58" ry="86"/>
+  </g>
+</svg>

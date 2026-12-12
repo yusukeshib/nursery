@@ -1,0 +1,66 @@
+{
+  "fill" : "automatic",
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "fill" : {
+            "linear-gradient" : [
+              "display-p3:0.04000,0.08000,0.36000,1.00000",
+              "display-p3:0.03000,0.06000,0.28000,0.70000"
+            ],
+            "orientation" : {
+              "start" : { "x" : 0, "y" : 0 },
+              "stop" : { "x" : 0.5, "y" : 1 }
+            }
+          },
+          "image-name" : "face.svg",
+          "name" : "face"
+        }
+      ],
+      "name" : "Face",
+      "shadow" : { "kind" : "neutral", "opacity" : 0.5 },
+      "specular" : true,
+      "translucency" : { "enabled" : false, "value" : 0.5 }
+    },
+    {
+      "layers" : [
+        {
+          "fill" : {
+            "linear-gradient" : [
+              "srgb:1.00000,1.00000,1.00000,1.00000",
+              "srgb:1.00000,1.00000,1.00000,0.30000"
+            ],
+            "orientation" : {
+              "start" : { "x" : 0.901, "y" : 0 },
+              "stop" : { "x" : 0.117, "y" : 0.964 }
+            }
+          },
+          "glass" : true,
+          "image-name" : "body.svg",
+          "name" : "body"
+        }
+      ],
+      "name" : "Bot",
+      "shadow" : { "kind" : "neutral", "opacity" : 0.5 },
+      "specular" : true,
+      "translucency" : { "enabled" : true, "value" : 0.4 }
+    },
+    {
+      "layers" : [
+        {
+          "glass" : false,
+          "image-name" : "background.png",
+          "name" : "background"
+        }
+      ],
+      "name" : "Background",
+      "shadow" : { "kind" : "none", "opacity" : 0.5 },
+      "specular" : false,
+      "translucency" : { "enabled" : false, "value" : 0.5 }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : "shared"
+  }
+}
