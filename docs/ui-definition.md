@@ -372,8 +372,8 @@ refused.
   taken), `begin_new_session` / `cancel_new_session` (the New
   Session sheet) and `begin_rename` / `cancel_rename` (the Rename sheet,
   `title`: the session's title, by default the item's), `apply_update`
-  (install the update in `$.view.update` and restart; see the README's
-  Updates) and `dismiss_update` (close the result of Check for Updates…
+  (install the update in `$.view.update` and restart; see Updates in
+  [development.md](development.md)) and `dismiss_update` (close the result of Check for Updates…
   when `$.view.update_check` shows one, else hide the update toast for
   that version: `$.view.update.toast` turns false until a newer version is
   offered, the app restarts or Check for Updates… finds it again; the
