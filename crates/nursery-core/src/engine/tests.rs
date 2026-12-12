@@ -77,6 +77,9 @@ struct Fake {
     /// `babysit events` starts and ends at once, before `hello` (an older
     /// babysit), instead of failing to start.
     events_eof: Arc<AtomicBool>,
+    /// `babysit log` without `--follow` (reading earlier output) waits
+    /// forever instead of reading.
+    hold_reads: Arc<AtomicBool>,
 }
 
 impl Fake {
@@ -111,6 +114,7 @@ impl Fake {
             this_host: Arc::default(),
             fail_writes: Arc::default(),
             events_eof: Arc::default(),
+            hold_reads: Arc::default(),
         }
     }
     /// Adds (or replaces) a row.
@@ -299,6 +303,11 @@ impl Transport for Fake {
         let bytes = output
             .map(|o| o.get(since as usize..).unwrap_or_default().to_vec())
             .unwrap_or_default();
+        let (bytes, follow) = if !follow && self.hold_reads.load(Ordering::SeqCst) {
+            (Vec::new(), true)
+        } else {
+            (bytes, follow)
+        };
         Ok(LogStream {
             reader: Box::pin(Output { bytes, follow }),
             guard: Box::new(OpenGuard(self.open.clone())),
@@ -3017,7 +3026,8 @@ fn only_pi_rpc_commands_in_the_namespace_are_controlled() {
 }
 
 /// Actions on the open session name it; one that names another session is
-/// refused (the window may not know yet that another one was opened).
+/// refused (the window may not know yet that another one was opened),
+/// without a notice: it belongs to a session that is no longer shown.
 #[test]
 fn session_actions_must_name_the_open_session() {
     let fake = Fake::new();
@@ -3036,7 +3046,7 @@ fn session_actions_must_name_the_open_session() {
     ] {
         let e = deck.act(a.clone()).unwrap_err();
         assert!(e.contains("is not the open session"), "{a}: {e}");
-        assert_eq!(deck.data()["deck"]["notice"]["text"], e.as_str());
+        assert_eq!(deck.data()["deck"]["notice"], Value::Null, "{a}");
     }
     assert!(writes_of(&fake, "abort").is_empty());
     assert!(writes_of(&fake, "prompt").is_empty());
@@ -3390,6 +3400,65 @@ fn load_earlier_ends_without_a_later_line() {
     );
     // The earlier output was read to its end, not followed.
     assert_eq!(fake.log(|l| l.follows.last().copied()), Some(false));
+}
+
+/// Loading earlier output belongs to the session it was asked for: after
+/// another session is opened, neither the load in flight nor a request
+/// that names the old session (the old transcript's `earlier` row drawn
+/// before the window saw the switch) shows an error or changes the open
+/// session's transcript.
+#[test]
+fn load_earlier_of_a_session_no_longer_open_is_dropped_silently() {
+    let fake = Fake::new();
+    fake.put_row(row_json("long", "pi/parent", PI, "running", "running"));
+    fake.put_row(row_json("short", "pi/parent", PI, "running", "running"));
+    let long = SessionRef::new("local", "long");
+    let step = crate::tail::TRANSCRIPT_STEP_BYTES as usize;
+    let mut out = Vec::new();
+    let mut n = 0;
+    while out.len() < step * 3 {
+        out.extend(user_rec(&format!("early {n} {}", "x".repeat(200))));
+        n += 1;
+    }
+    out.extend(user_rec("late question"));
+    fake.set_output(&long, out);
+    fake.set_output(
+        &SessionRef::new("local", "short"),
+        user_rec("short question"),
+    );
+    let deck = Deck::new(&fake);
+    deck.open("local", "long");
+    deck.wait_data("the tail of long", |d| {
+        has_text(d, "late question")
+            && items(d)
+                .first()
+                .is_some_and(|i| i["kind"] == "earlier" && i["loading"] == false)
+    });
+    let load_long = || -> Action {
+        serde_json::from_value(json!({"name": "load_earlier", "host": "local", "id": "long"}))
+            .unwrap()
+    };
+
+    // A load in flight when another session opens.
+    fake.hold_reads.store(true, Ordering::SeqCst);
+    let reads = || fake.log(|l| l.follows.iter().filter(|f| !**f).count());
+    let in_flight = deck.h.action(load_long());
+    deck.wait("the earlier read", |_| reads() == 1);
+    deck.open("local", "short");
+    let before = deck.wait_data("the tail of short", |d| has_text(d, "short question"));
+    assert_eq!(before["session"]["id"], "short");
+    // Its answer, if any, is not an error notice.
+    let _ = futures::executor::block_on(in_flight);
+    assert_eq!(deck.data()["deck"]["notice"], Value::Null);
+
+    // A request for the old session that arrives after the switch.
+    let e = futures::executor::block_on(deck.h.action(load_long())).unwrap_err();
+    assert!(e.contains("is not the open session"), "{e}");
+    let after = deck.data();
+    assert_eq!(after["deck"]["notice"], Value::Null, "no error is shown");
+    assert_eq!(after["current"], before["current"], "short is unchanged");
+    assert_eq!(after["session"], before["session"]);
+    assert_eq!(reads(), 1, "nothing more was read");
 }
 
 /// A host whose `babysit events` ends before `hello` (an older babysit) has

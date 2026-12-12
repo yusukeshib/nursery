@@ -51,9 +51,11 @@ pub enum Method {
 /// ones).
 ///
 /// Actions on the open session (`send_prompt`, `abort`, `dequeue`,
-/// `send_rpc`, `answer_dialog`, `set_view`, `load_earlier`) name it with `host` and `id`; the engine
-/// refuses them when another session is open (the client's view of the open
-/// session can lag behind the engine's).
+/// `send_rpc`, `answer_dialog`, `set_view`, `load_earlier`) name it with
+/// `host` and `id`; the engine refuses them when another session is open
+/// (the client's view of the open session can lag behind the engine's).
+/// That refusal is the action's error only, without a notice: it belongs to
+/// a session that is no longer shown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "name", rename_all = "snake_case")]
 pub enum Action {

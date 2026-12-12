@@ -258,6 +258,9 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
 - **Actions on the open session** (`send_prompt`, `abort`, `dequeue`,
   `send_rpc`, `answer_dialog`, `set_view`, `load_earlier`) name the session the window
   shows; the engine refuses them when another session is open by then.
+  That refusal is only the action's error, without a notice: it belongs
+  to a session the window no longer shows (e.g. the old transcript's
+  `earlier` row drawn before the window saw the switch).
 - **Interrupt** (`abort`) is pi's Esc: the engine sends `clear_queue`,
   then `abort` (also when `clear_queue` fails, since `abort` alone goes on
   with the queued messages), and answers with the texts `clear_queue`

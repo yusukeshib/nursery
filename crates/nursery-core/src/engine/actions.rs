@@ -5,7 +5,9 @@
 //! error) and answers with it ([`Engine::fail`]); an outcome worth telling
 //! is an info notice ([`Engine::notify`]). What happens in the open
 //! session (its connection, its exit, a command it refused) is a notice in
-//! its transcript instead (see [`Engine::send`]).
+//! its transcript instead (see [`Engine::send`]). An action for a session
+//! that is no longer open is refused without a notice (see
+//! [`super::Action::open_session_target`]).
 
 use std::time::{Duration, Instant};
 

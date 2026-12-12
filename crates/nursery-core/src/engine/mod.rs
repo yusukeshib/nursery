@@ -301,7 +301,11 @@ impl Engine {
             return self.fail_reply(reply, "this engine only observes sessions: refused");
         }
         // Actions on the open session name it: the client may not know yet
-        // that another one was opened.
+        // that another one was opened. One for a session that is no longer
+        // open (a list of its transcript that reached its start, a click
+        // that raced the switch) is refused without a notice: it is not a
+        // failure of the open session, and the window shows the session it
+        // opened, not the one the action was for.
         if let Some((host, id)) = action.open_session_target()
             && !self
                 .open
@@ -313,7 +317,7 @@ impl Engine {
                 None => "no session is open".to_owned(),
             };
             let text = format!("{id} on {host} is not the open session ({open})");
-            return self.fail_reply(reply, text);
+            return self.done(reply, Err(text));
         }
         let result = match action {
             Action::SendPrompt { text, .. } => return self.send_prompt(&text, reply),
