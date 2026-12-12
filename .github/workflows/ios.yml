@@ -1,0 +1,66 @@
+name: iOS
+
+# The iOS app builds only on macOS (Xcode's iOS SDK), so it is checked here,
+# apart from the Linux CI, and only when something it builds from changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "patches/**"
+      - "scripts/patch-deps.sh"
+      - "scripts/ios-bundle.sh"
+      - "ios/**"
+      - ".github/workflows/ios.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "patches/**"
+      - "scripts/patch-deps.sh"
+      - "scripts/ios-bundle.sh"
+      - "ios/**"
+      - ".github/workflows/ios.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml selects the toolchain; the iOS targets are added
+      # here only, so other builds do not download them.
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+
+      - name: Patched dependencies
+        run: scripts/patch-deps.sh
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('.github/workflows/ios.yml') }}
+          cache-workspace-crates: true
+          cache-directories: patches/gpui-component-macros
+
+      - name: Patched dependencies (after cache restore)
+        run: scripts/patch-deps.sh
+
+      # The device target, with the app's lints.
+      - name: Clippy (aarch64-apple-ios)
+        run: cargo clippy -p nursery --target aarch64-apple-ios -- -D warnings
+
+      # The simulator app, as scripts/ios-bundle.sh packages it (Info.plist,
+      # ad-hoc signature).
+      - name: Simulator bundle
+        run: scripts/ios-bundle.sh sim

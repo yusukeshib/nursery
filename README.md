@@ -174,6 +174,8 @@ scripts/ios-bundle.sh device "Apple Development: …" path/to/profile.mobileprov
 xcrun devicectl device install app --device <id> target/ios/device/nursery.app
 ```
 
+CI (`.github/workflows/ios.yml`, macOS) runs clippy for `aarch64-apple-ios` and builds the simulator bundle when the app's sources change.
+
 The simulator uses this Mac's network, so the Mac's Tailscale reaches the
 hosts. At first the app has no host: add one with Add Host… (or the globe
 button), as `ts://<name>` or `<name>`. One host is enough: the others it
