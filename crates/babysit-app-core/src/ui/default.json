@@ -439,7 +439,7 @@
                           { "id": "child-subagent", "type": "icon", "symbol": "subagent", "style": "secondary", "visible": "item.pi_rpc" },
                           { "id": "child-process", "type": "icon", "symbol": "terminal", "style": "secondary", "visible": "item.process" },
                           { "id": "child-label", "type": "text", "text": "{{ item.label }}", "style": "body", "truncate": true, "grow": true },
-                          { "id": "child-id", "type": "text", "text": "{{ item.id }}", "style": "caption", "url": "{{ item.url }}" },
+                          { "id": "child-id", "type": "text", "text": "{{ item.short_id }}", "style": "caption", "url": "{{ item.url }}" },
                           { "id": "child-host", "type": "text", "text": "{{ item.host_label }}", "style": "tertiary", "visible": "item.host_label" },
                           { "id": "child-duration", "type": "text", "text": "{{ item.duration }}", "style": "tertiary" }
                         ]
