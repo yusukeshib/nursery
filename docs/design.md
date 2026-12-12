@@ -91,9 +91,12 @@ skipped.
   id, and right after it the session's color tag as a small dot, as
   Finder shows tags after a file name (a long title is cut before the
   dot). Finished sessions are dimmed. A `+` appears when the pointer is over a
-  host header and opens the New Session sheet for that host. A session
-  row has no buttons: a click opens the session, a double click opens it
-  and then the Rename sheet (as Finder renames an item), and a right click (or Control-click) on it opens its
+  host header and opens the New Session sheet for that host. The New
+  Session sheet (Mac and iOS) chooses the host in a drop-down: the
+  header's host, else the open session's (⌘N), else none (Create is
+  disabled until one is chosen). A session
+  row has no buttons: a click opens the session (a double click
+  does the same, once), and a right click (or Control-click) on it opens its
   context menu: Rename… (the Rename sheet), Stop (while the session runs),
   a separator and Finder's row of color dots (Red,
   Orange, Yellow, Green, Blue, Purple, Gray). A session has at most one
@@ -338,20 +341,28 @@ the same on both. The UI definition names the differing ones by role
 
 ### Components
 
-- **Layout**: iPhone (compact width) shows one page at a time: the list,
-  or a session. iPad in a regular width shows both side by side, as the
-  Mac does, with iOS values.
-- **List page (iPhone)**: under the status bar a Large Title "Sessions"
-  with a `+` (tint) at the top right; `+` opens a menu: New Session… (asks
-  for the host) and Hosts…. One section per host: its name as a section
+- **Layout**: on iPhone (compact width) the session fills the screen and
+  the list is a drawer: the list button slides it in from the left over
+  the whole screen (280 ms). Opening a session, a swipe to the left on
+  it or the edge swipe closes it. While no session is shown, the drawer is open. iPad in
+  a regular width shows both side by side, as the Mac does, with iOS
+  values.
+- **List (the drawer on iPhone)**: a bar with the close button (the list
+  symbol, where the list button is; only while a session is shown) and
+  `+` (tint) at the right, then a Large Title "Sessions"; `+` opens a
+  menu: New Session… and Hosts…. One section per host: its name as a section
   header (Footnote, semibold, secondary) with the collapse chevron; no
   button on the header. Rows: the kind icon (20, secondary), the title
   (Body) and the attention dot at the trailing edge. A tap opens
   the session; a pressed row turns `systemFill`. Finished sessions are
   dimmed. A row has no menu. At the bottom, the search field of iOS
   (36 high, rounded, magnifier, "Filter") and the filter menu button.
-- **Navigation bar (session page, iPhone)**: 44 high. Leading: the back
-  button, a chevron and "Sessions" in tint (Body). Center: the title
+- **Navigation bar (session page, iPhone)**: 44 high. Leading, in tint:
+  the list button (opens the drawer), Back and Forward through the
+  window's history, as on the Mac (⌘[ / ⌘]); disabled at either end.
+  Links between sessions (a babysit tool's session ids) make this the
+  main way around. The edge swipe goes back, as Safari's does (it closes
+  the drawer when that is open). Center: the title
   (Headline, one line) over the subtitle (host · status; Caption 1,
   secondary). Nothing trailing. A process's views (Log, Screen) are a
   row of buttons under the bar.

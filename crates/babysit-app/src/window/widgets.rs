@@ -9,6 +9,7 @@ use std::rc::Rc;
 use babysit_app_core::ui::path::{self, Scope};
 use babysit_app_core::ui::{TextareaProps, select_template};
 use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::*;
 use serde_json::{Value, json};
@@ -18,8 +19,27 @@ use super::layout::{collect, shown_textareas};
 use super::lists::ListEntry;
 use crate::interpret::item_key;
 
-/// State of a `select` node: its options are strings.
-pub type OptionSelect = SelectState<Vec<String>>;
+/// State of a `select` node.
+pub type OptionSelect = SelectState<Vec<SelectOption>>;
+
+/// An option of a `select` node: its value (`$.input.<id>`) and its label.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectOption {
+    value: String,
+    label: SharedString,
+}
+
+impl SearchableListItem for SelectOption {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &String {
+        &self.value
+    }
+}
 
 /// The text field of a textarea inside a template, for one list item; by
 /// its element id (`<list>-<item key>-<node id>`).
@@ -342,7 +362,7 @@ impl WindowView {
             let subscription = cx.subscribe_in(
                 &state,
                 window,
-                move |view, _, event: &SelectEvent<Vec<String>>, window, cx| {
+                move |view, _, event: &SelectEvent<Vec<SelectOption>>, window, cx| {
                     let SelectEvent::Confirm(_) = event;
                     view.select_changed(&select_id, window, cx);
                     cx.notify();
@@ -375,13 +395,28 @@ impl WindowView {
                 continue;
             };
             let scope = Scope::new(&self.data);
-            let options: Vec<String> = path::eval(&props.options, scope)
+            let text = |v: &Value| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let options: Vec<SelectOption> = path::eval(&props.options, scope)
                 .as_array()
                 .map(|a| {
                     a.iter()
-                        .map(|v| match v {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
+                        .map(|v| {
+                            let item = scope.with_item(v);
+                            let value = props
+                                .option_value
+                                .as_deref()
+                                .map_or_else(|| text(v), |t| path::interpolate(t, item));
+                            let label = props
+                                .option_label
+                                .as_deref()
+                                .map_or_else(|| value.clone(), |t| path::interpolate(t, item));
+                            SelectOption {
+                                value,
+                                label: label.into(),
+                            }
                         })
                         .collect()
                 })
@@ -397,7 +432,7 @@ impl WindowView {
                 .map(|d| path::interpolate(d, scope));
             if let Some(default) = default
                 && state.read(cx).selected_value().is_none()
-                && options.contains(&default)
+                && options.iter().any(|o| o.value == default)
             {
                 state.update(cx, |s, cx| s.set_selected_value(&default, window, cx));
             }

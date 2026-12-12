@@ -206,10 +206,13 @@ pub enum ActionSpec {
     /// (`$.view.history.can_go_forward`). Showing another session drops
     /// the sessions ahead.
     GoForward {},
-    /// Show the session list where it and the session share no window
-    /// (`$.view.compact`: the list page, see `$.view.hide_list`). Elsewhere
-    /// both are shown and it does nothing.
+    /// Open the session list drawer where the list and the session share
+    /// no window (`$.view.compact`, see `$.view.hide_list`). Elsewhere both
+    /// are shown and it does nothing.
     ShowList {},
+    /// Close the session list drawer (back to the session shown; nothing
+    /// while none is).
+    HideList {},
     /// Open the Hosts sheet (`$.view.hosts_sheet`): the hosts added with
     /// `add_host`, in `$.deck.configured_hosts`.
     BeginHosts {},
@@ -229,8 +232,9 @@ pub enum ActionSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<Text>,
     },
-    /// Open the new-session sheet for `host` (default: the open session's
-    /// host, else local); `$.view.new_session` is set while it is open.
+    /// Open the new-session sheet with `host` chosen (default: the open
+    /// session's host, else none); `$.view.new_session` is set while it is
+    /// open.
     BeginNewSession {
         /// babysit host (`local`, `ts://<name>`, ...).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -780,6 +784,7 @@ impl ActionSpec {
             ActionSpec::GoBack { .. } => "go_back",
             ActionSpec::GoForward { .. } => "go_forward",
             ActionSpec::ShowList { .. } => "show_list",
+            ActionSpec::HideList { .. } => "hide_list",
             ActionSpec::BeginHosts { .. } => "begin_hosts",
             ActionSpec::CancelHosts { .. } => "cancel_hosts",
             ActionSpec::Reconnect { .. } => "reconnect",
@@ -938,8 +943,9 @@ pub enum LocalAction {
     /// sends [`Action::SendPrompt`] and clears the textarea once it is
     /// written.
     SendPrompt { input: String },
-    /// Ask where to start a new session on `host` (opens the sheet).
-    BeginNewSession { host: String },
+    /// Ask where to start a new session, `host` chosen first (opens the
+    /// sheet).
+    BeginNewSession { host: Option<String> },
     /// Close the new-session sheet.
     CancelNewSession,
     /// Ask for a new title of a session, which has `title` now (opens the
@@ -959,8 +965,10 @@ pub enum LocalAction {
     GoBack,
     /// Show the session Back left.
     GoForward,
-    /// Show the session list (compact windows).
+    /// Open the session list drawer (compact windows).
     ShowList,
+    /// Close the session list drawer.
+    HideList,
     /// Open the Hosts sheet.
     BeginHosts,
     /// Close the Hosts sheet.
@@ -1118,6 +1126,7 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
         ActionSpec::GoBack {} => Local(LocalAction::GoBack),
         ActionSpec::GoForward {} => Local(LocalAction::GoForward),
         ActionSpec::ShowList {} => Local(LocalAction::ShowList),
+        ActionSpec::HideList {} => Local(LocalAction::HideList),
         ActionSpec::BeginHosts {} => Local(LocalAction::BeginHosts),
         ActionSpec::CancelHosts {} => Local(LocalAction::CancelHosts),
         ActionSpec::Reconnect {} => Engine(Action::Reconnect),
@@ -1126,9 +1135,7 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
             cwd: text(cwd),
         }),
         ActionSpec::BeginNewSession { host } => Local(LocalAction::BeginNewSession {
-            host: text(host)
-                .or_else(|| current.map(|s| s.host.clone()))
-                .unwrap_or_else(|| "local".to_owned()),
+            host: text(host).or_else(|| current.map(|s| s.host.clone())),
         }),
         ActionSpec::CancelNewSession {} => Local(LocalAction::CancelNewSession),
         ActionSpec::StopSession { host, session } => {
@@ -1299,6 +1306,7 @@ mod tests {
                 "go_back",
                 "go_forward",
                 "show_list",
+                "hide_list",
                 "begin_hosts",
                 "cancel_hosts",
                 "reconnect",
@@ -1728,14 +1736,12 @@ mod tests {
         assert_eq!(
             local(json!("begin_new_session"), scope, Some(&current)),
             LocalAction::BeginNewSession {
-                host: "ts://c".into()
+                host: Some("ts://c".into())
             }
         );
         assert_eq!(
             local(json!("begin_new_session"), scope, None),
-            LocalAction::BeginNewSession {
-                host: "local".into()
-            }
+            LocalAction::BeginNewSession { host: None }
         );
         assert_eq!(
             local(
@@ -1744,7 +1750,7 @@ mod tests {
                 None
             ),
             LocalAction::BeginNewSession {
-                host: "ts://x".into()
+                host: Some("ts://x".into())
             }
         );
         assert_eq!(

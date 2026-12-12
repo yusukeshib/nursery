@@ -1312,19 +1312,11 @@ impl Checker {
                     Some(entries) => self.menu_entries(&format!("{p}/context_menu"), entries, ctx),
                     None => true,
                 };
-                let double_ok = t.double_action.as_ref().is_none_or(|a| {
-                    self.action(&format!("{p}/double_action"), a, ctx, RunBy::Node)
-                });
                 let action_ok = self.action(&format!("{p}/action"), &t.action, ctx, RunBy::Node);
                 if !menu_ok {
                     NodeKind::Unsupported {
                         type_name: ty.clone(),
                         reason: "unknown action in a context menu entry".into(),
-                    }
-                } else if let Some(a) = t.double_action.as_ref().filter(|_| !double_ok) {
-                    NodeKind::Unsupported {
-                        type_name: ty.clone(),
-                        reason: format!("unknown action `{}`", a.name().unwrap_or_default()),
                     }
                 } else if action_ok {
                     NodeKind::Pressable(t)
@@ -2116,20 +2108,14 @@ mod tests {
         // other actions.
         let text = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
             {"id": "p", "type": "pressable", "action": {"name": "stop_session", "host": "h"},
-             "double_action": {"name": "stop_session", "host": "h"},
              "context_menu": [{"label": "x", "action": "bogus"}],
              "children": [{"id": "pt", "type": "text", "text": "x"}]}
         ]}}"#;
         let p = pointers(text);
-        for ptr in [
-            "/layout/children/0/action/host",
-            "/layout/children/0/double_action/host",
-        ] {
-            assert!(
-                p.contains(&(Severity::Error, ptr.to_owned())),
-                "{ptr}: {p:?}"
-            );
-        }
+        assert!(
+            p.contains(&(Severity::Error, "/layout/children/0/action/host".to_owned())),
+            "{p:?}"
+        );
         assert!(p.contains(&(
             Severity::Warning,
             "/layout/children/0/context_menu/0/action".to_owned()

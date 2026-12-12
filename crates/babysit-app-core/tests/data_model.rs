@@ -48,7 +48,6 @@ fn view_states() -> Vec<ViewData> {
         touch: false,
         compact: false,
         hide_list: false,
-        hide_session: false,
         hosts_sheet: false,
     };
     let issue = Issue {
@@ -62,7 +61,7 @@ fn view_states() -> Vec<ViewData> {
         none.clone(),
         ViewData {
             notice: Some(ViewNotice::error("no session is open")),
-            new_session: Some(NewSessionData::new("ts://h")),
+            new_session: Some(NewSessionData::new(Some("ts://h"), &["ts://h".to_owned()])),
             rename: Some(RenameData::new(&session, Some("Title".into()))),
             ui: UiData::new(vec![issue]),
             history: HistoryData {
@@ -96,7 +95,6 @@ fn view_states() -> Vec<ViewData> {
     views.push(ViewData {
         touch: true,
         compact: true,
-        hide_session: true,
         hosts_sheet: true,
         ..none.clone()
     });

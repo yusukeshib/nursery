@@ -52,7 +52,11 @@ refused.
   `collapsible`, `sheet`, `toast`), repetition (`for_each`), content (`text`, `spans`, `markdown`, `icon`,
   `tag`, `raw_json`, `images`, `virtual_list`) and controls (`textarea`, `select`, `button`,
   `menu_button`). Every node needs a stable `id`; any node can have
-  `visible: "<condition>"`.
+  `visible: "<condition>"`. A `select`'s options are the array at
+  `options`; for options that are objects, `option_value` and
+  `option_label` (interpolated with `item`, the option) give each one's
+  value (`$.input.<id>`) and label. A select in a sheet starts again from
+  its `default` each time the sheet is shown.
 - **Repetition**: a `for_each` (`{"type": "for_each", "items":
   "item.choices", "children": [...]}`) puts its children once per element
   of the list in its parent container, in its place (a `row` with a
@@ -140,11 +144,12 @@ refused.
   `main` column, into the composer.
 - **Touch screens and narrow windows**: `$.view.touch` is true in the
   iOS app (no hover, no right click), and `$.view.compact` when a touch
-  window is narrower than 700 pt (an iPhone). A compact window shows one
-  page at a time: `$.view.hide_list` is true while a session is shown,
-  `$.view.hide_session` while the list is; opening a session shows it,
-  `show_list` (and the edge swipe back) shows the list. Both are false
-  elsewhere, so the Mac shows both. A `row` or `column` with `"fill":
+  window is narrower than 700 pt (an iPhone). A compact window shows the
+  session and `$.view.hide_list` is true: the window shows the node with
+  id `sidebar` in a drawer over the whole window instead. `show_list`
+  opens it, `hide_list`, opening a session or a swipe to the left closes
+  it; it stays open while no session is. The edge swipe closes it, else
+  goes Back. `hide_list` is false elsewhere, so the Mac shows both. A `row` or `column` with `"fill":
   "<condition>"` takes the remaining room instead of its `width` while
   the condition holds (and cannot be resized then): the default
   definition's sidebar fills a compact window. For touch, it adds a
@@ -281,10 +286,9 @@ refused.
   without an action or with an action that takes no `value` (the schema
   says which do), `set_tag` without a `value` outside such an entry,
   and unknown colors.
-- **Double clicks**: a `pressable` can have a `double_action`: its first
-  click runs `action` as usual, the double click runs only
-  `double_action` (the default definition opens a session on a click and
-  renames it on a double click). `ui check` checks it like `action`.
+- **Double clicks**: a `pressable` runs its `action` on the first click
+  of a double click only; the further clicks run nothing (a double click
+  on a session row opens it once, and on a host header toggles it once).
 - **Toasts**: a `toast` (only in `layout`) is a notice floating at the
   top center of its parent, just under the title bar, over the content:
   it takes no room, so nothing moves when it appears. It is a pill on
@@ -367,10 +371,12 @@ refused.
   `reconnect` (connect again at once, without waiting for the retry),
   `set_tag`, `set_view`, `load_earlier`, and
   the window-only `go_back` / `go_forward` (the window's history, see
-  History), `show_list` (see Touch screens), `begin_hosts` /
+  History), `show_list` / `hide_list` (see Touch screens), `begin_hosts` /
   `cancel_hosts` (the Hosts sheet; `add_host` closes it once the host is
   taken), `begin_new_session` / `cancel_new_session` (the New
-  Session sheet) and `begin_rename` / `cancel_rename` (the Rename sheet,
+  Session sheet; `$.view.new_session.host` is the `host` given, else the
+  open session's, else `""`, and `$.view.new_session.hosts` the hosts to
+  choose from, `{host, label}`) and `begin_rename` / `cancel_rename` (the Rename sheet,
   `title`: the session's title, by default the item's), `apply_update`
   (install the update in `$.view.update` and restart; see Updates in
   [development.md](development.md)) and `dismiss_update` (close the result of Check for Updates…

@@ -37,8 +37,9 @@
                 "type": "row",
                 "height": 44,
                 "align": "center",
-                "justify": "end",
                 "children": [
+                  { "id": "sidebar-close-slot", "type": "row", "visible": "$.view.compact", "children": [{ "id": "sidebar-close", "type": "button", "icon": "sidebar", "variant": "tinted", "action": "hide_list", "visible": "$.session.open" }] },
+                  { "id": "sidebar-touch-spacer", "type": "row", "grow": true },
                   {
                     "id": "sidebar-add",
                     "type": "menu_button",
@@ -188,7 +189,6 @@
         "id": "main",
         "type": "column",
         "grow": true,
-        "visible": "!$.view.hide_session",
         "surface": "content",
         "drop_files": "input",
         "children": [
@@ -204,10 +204,12 @@
               {
                 "id": "nav-leading",
                 "type": "row",
-                "width": 128,
+                "width": 136,
                 "align": "center",
                 "children": [
-                  { "id": "nav-back", "type": "button", "icon": "chevron_left", "label": "Sessions", "variant": "tinted", "action": "show_list", "visible": "$.view.compact" }
+                  { "id": "nav-list", "type": "button", "icon": "sidebar", "variant": "tinted", "tooltip": "Sessions", "action": "show_list", "visible": "$.view.compact" },
+                  { "id": "nav-go-back", "type": "button", "icon": "chevron_left", "variant": "tinted", "tooltip": "Back", "action": "go_back", "disabled": "!$.view.history.can_go_back" },
+                  { "id": "nav-go-forward", "type": "button", "icon": "chevron_right", "variant": "tinted", "tooltip": "Forward", "action": "go_forward", "disabled": "!$.view.history.can_go_forward" }
                 ]
               },
               {
@@ -239,7 +241,7 @@
               {
                 "id": "nav-trailing",
                 "type": "row",
-                "width": 128,
+                "width": 136,
                 "align": "center",
                 "justify": "end",
                 "children": []
@@ -739,18 +741,26 @@
             "children": [
               { "id": "new-touch-leading", "type": "row", "width": 88, "children": [{ "id": "new-touch-cancel", "type": "button", "label": "Cancel", "variant": "tinted", "action": "cancel_new_session" }] },
               { "id": "new-touch-title", "type": "row", "grow": true, "justify": "center", "children": [{ "id": "new-touch-heading", "type": "text", "text": "New Session", "style": "title", "truncate": true }] },
-              { "id": "new-touch-trailing", "type": "row", "width": 88, "justify": "end", "children": [{ "id": "new-touch-confirm", "type": "button", "label": "Start", "variant": "tinted", "action": { "name": "new_session", "host": "{{ $.view.new_session.host }}", "cwd": "{{ $.input.new-cwd }}" } }] }
+              { "id": "new-touch-trailing", "type": "row", "width": 88, "justify": "end", "children": [{ "id": "new-touch-confirm", "type": "button", "label": "Start", "variant": "tinted", "disabled": "!$.input.new-host", "action": { "name": "new_session", "host": "{{ $.input.new-host }}", "cwd": "{{ $.input.new-cwd }}" } }] }
             ]
           },
-          { "id": "new-title", "type": "text", "text": "New Session on {{ $.view.new_session.label }}", "style": "title", "visible": "!$.view.touch" },
-          { "id": "new-touch-host", "type": "text", "text": "On {{ $.view.new_session.label }}", "style": "secondary", "visible": "$.view.touch" },
+          { "id": "new-title", "type": "text", "text": "New Session", "style": "title", "visible": "!$.view.touch" },
+          {
+            "id": "new-host",
+            "type": "select",
+            "options": "$.view.new_session.hosts",
+            "option_value": "{{ item.host }}",
+            "option_label": "{{ item.label }}",
+            "default": "{{ $.view.new_session.host }}",
+            "placeholder": "Host"
+          },
           { "id": "new-help", "type": "text", "text": "Starts pi under babysit. Leave the folder empty to use the home folder.", "style": "secondary" },
           {
             "id": "new-cwd",
             "type": "textarea",
             "placeholder": "Working folder",
             "max_rows": 1,
-            "submit": { "name": "new_session", "host": "{{ $.view.new_session.host }}", "cwd": "{{ $.input.new-cwd }}" }
+            "submit": { "name": "new_session", "host": "{{ $.input.new-host }}", "cwd": "{{ $.input.new-cwd }}" }
           },
           {
             "id": "new-buttons",
@@ -760,7 +770,7 @@
             "visible": "!$.view.touch",
             "children": [
               { "id": "new-cancel", "type": "button", "label": "Cancel", "variant": "bordered", "action": "cancel_new_session" },
-              { "id": "new-create", "type": "button", "label": "Create", "variant": "default", "action": { "name": "new_session", "host": "{{ $.view.new_session.host }}", "cwd": "{{ $.input.new-cwd }}" } }
+              { "id": "new-create", "type": "button", "label": "Create", "variant": "default", "disabled": "!$.input.new-host", "action": { "name": "new_session", "host": "{{ $.input.new-host }}", "cwd": "{{ $.input.new-cwd }}" } }
             ]
           }
         ]
@@ -817,7 +827,6 @@
         "id": "session-row",
         "type": "pressable",
         "action": "open_session",
-        "double_action": "begin_rename",
         "selected": "item.selected",
         "dimmed": "!item.running",
         "padding_x": 4,

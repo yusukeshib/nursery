@@ -1901,7 +1901,8 @@ fn definition_keys(cx: &mut TestAppContext) {
     redraw(cx, &view);
     cx.simulate_keystrokes("cmd-n");
     redraw(cx, &view);
-    assert_eq!(data(cx, &view)["view"]["new_session"]["host"], "local");
+    // No session open: no host is chosen for it.
+    assert_eq!(data(cx, &view)["view"]["new_session"]["host"], "");
     assert!(focused(cx, &view, "new-cwd"));
     cx.simulate_keystrokes("escape");
     live_s1(cx, &view, &fake);
@@ -3071,23 +3072,25 @@ fn the_accent_color_follows_the_system(cx: &mut TestAppContext) {
     assert_ne!(cx.update(|_, cx| Palette::global(cx).accent), before);
 }
 
-/// `$.view` flags of the iOS layout: (`compact`, `hide_list`,
-/// `hide_session`).
-fn pages(cx: &mut VisualTestContext, view: &Entity<WindowView>) -> (bool, bool, bool) {
+/// `$.view` flags of the iOS layout (`compact`, `hide_list`,
+/// `hide_session`), and whether the list drawer is shown.
+fn pages(cx: &mut VisualTestContext, view: &Entity<WindowView>) -> (bool, bool, bool, bool) {
     let v = &data(cx, view)["view"];
-    (
+    let flags = (
         v["compact"] == true,
         v["hide_list"] == true,
         v["hide_session"] == true,
-    )
+    );
+    let drawer = view.read_with(cx, |v, _| v.drawer_shown());
+    (flags.0, flags.1, flags.2, drawer)
 }
 
-/// A narrow window on a touch screen shows the list or the session, one at
-/// a time: opening a session shows it, `show_list` goes back, opening it
-/// again shows it again. A wide one shows both. Without touch (the Mac) a
-/// narrow window keeps both.
+/// A narrow window on a touch screen shows the session, with the list in a
+/// drawer: shown while no session is, closed by opening one, opened by
+/// `show_list`. A wide one shows both. Without touch (the Mac) a narrow
+/// window keeps both.
 #[gpui_kit::test]
-fn a_narrow_touch_window_shows_one_page_at_a_time(cx: &mut TestAppContext) {
+fn a_narrow_touch_window_shows_the_list_in_a_drawer(cx: &mut TestAppContext) {
     let fake = Fake::new();
     let (view, cx) = open_window(cx, &fake, None);
     let redraw = |cx: &mut VisualTestContext| {
@@ -3096,29 +3099,36 @@ fn a_narrow_touch_window_shows_one_page_at_a_time(cx: &mut TestAppContext) {
     };
     cx.simulate_resize(gpui_kit::size(gpui_kit::px(390.), gpui_kit::px(844.)));
     redraw(cx);
-    assert_eq!(pages(cx, &view), (false, false, false), "the Mac");
+    assert_eq!(pages(cx, &view), (false, false, false, false), "the Mac");
     assert_eq!(data(cx, &view)["view"]["touch"], false);
 
     view.update(cx, |v, _| v.touch = true);
     redraw(cx);
-    assert_eq!(pages(cx, &view), (true, false, true), "the list first");
+    assert_eq!(
+        pages(cx, &view),
+        (true, true, false, true),
+        "no session: the drawer"
+    );
     let open = json!({"name": "open_session", "host": "local", "session": "s1"});
     action(cx, &view, open.clone(), None);
-    settle(cx, &view, "the session page", |v, _| {
-        v.data()["view"]["hide_list"] == true && v.data()["view"]["hide_session"] == false
+    settle(cx, &view, "the session", |v, _| {
+        v.current_session().is_some() && !v.drawer_shown()
     });
     action(cx, &view, json!("show_list"), None);
-    assert_eq!(pages(cx, &view), (true, false, true), "back to the list");
+    assert_eq!(pages(cx, &view), (true, true, false, true), "opened");
+    view.update(cx, |v, cx| v.close_drawer(cx));
+    assert_eq!(pages(cx, &view), (true, true, false, false), "closed");
+    action(cx, &view, json!("show_list"), None);
     action(cx, &view, open, None);
     assert_eq!(
         pages(cx, &view),
-        (true, true, false),
-        "the same session again"
+        (true, true, false, false),
+        "opening closes it"
     );
 
     cx.simulate_resize(gpui_kit::size(gpui_kit::px(1024.), gpui_kit::px(768.)));
     redraw(cx);
-    assert_eq!(pages(cx, &view), (false, false, false), "wide: both");
+    assert_eq!(pages(cx, &view), (false, false, false, false), "wide: both");
 }
 
 /// The Hosts sheet: `add_host` closes it once the engine took the host
@@ -3152,4 +3162,55 @@ fn hosts_sheet(cx: &mut TestAppContext) {
     action(cx, &view, json!("begin_hosts"), None);
     action(cx, &view, json!("cancel_hosts"), None);
     assert_eq!(data(cx, &view)["view"]["hosts_sheet"], false);
+}
+
+/// A double click on a session row opens the session once and does not
+/// start Rename (the row's context menu has Rename…).
+#[gpui_kit::test]
+fn a_double_click_on_a_session_row_does_not_rename(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    settle(cx, &view, "the rows", |v, _| {
+        v.data()["sessions"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|r| r["id"] == "s1"))
+    });
+    redraw(cx, &view);
+    let key = data(cx, &view)["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "s1")
+        .unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = format!("sessions-{key}-session-row");
+    let at = cx.update(|window, _| {
+        find(window, &[], &id.clone().into())
+            .unwrap_or_else(|| panic!("{id} is drawn"))
+            .bounds()
+            .center()
+    });
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::none(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::none(),
+            click_count,
+        });
+    }
+    settle(cx, &view, "s1", |v, _| v.data()["session"]["id"] == "s1");
+    idle(cx);
+    redraw(cx, &view);
+    assert_eq!(data(cx, &view)["view"]["rename"], Value::Null);
 }

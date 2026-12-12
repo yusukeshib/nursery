@@ -157,6 +157,8 @@ pub enum Symbol {
     DownloadCircle,
     /// An upward arrow (send).
     ArrowUp,
+    /// A window with a sidebar (show the session list).
+    Sidebar,
 }
 
 /// Layout props shared by `row`, `column`, `scroll` and `sheet`.
@@ -277,12 +279,8 @@ pub enum PressStyle {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PressableProps {
+    /// Run on a click (the first click of a double click only).
     pub action: ActionProp,
-    /// Run on a double click, after `action` ran for its first click
-    /// (e.g. open a session, then rename it). The double click runs
-    /// nothing else.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub double_action: Option<ActionProp>,
     /// Look (default `row`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<PressStyle>,
@@ -354,8 +352,17 @@ pub struct SpansProps {
 #[serde(deny_unknown_fields)]
 pub struct SelectProps {
     /// Path to an array of options (normally `$.hosts`). Strings are used as
-    /// is; other values as their JSON text.
+    /// is; other values as their JSON text, unless `option_value` names
+    /// their value.
     pub options: String,
+    /// An option's value, with `item` the option (`{{ item.host }}`);
+    /// default: the option itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_value: Option<String>,
+    /// An option's label in the menu, with `item` the option
+    /// (`{{ item.label }}`); default: its value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_label: Option<String>,
     /// Value selected while nothing has been chosen, if it is an option
     /// (`{{ path }}` interpolation).
     #[serde(default, skip_serializing_if = "Option::is_none")]

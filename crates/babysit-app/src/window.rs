@@ -34,6 +34,7 @@
 //!   shown, sheets).
 
 mod actions;
+mod drawer;
 mod editing;
 mod focus;
 mod history;
@@ -65,6 +66,7 @@ use crate::menu::{self, ContextMenuState};
 use crate::style::{self, Accent, Palette, TextSize, UI_FONT};
 use crate::{update, window_state};
 
+use drawer::Drawer;
 use gpui_kit::prelude::FluentBuilder as _;
 use history::{History, Step};
 use keys::{MenuConfirm, MenuDown, MenuUp, NewSessionSheet, RestartToUpdate, bind_definition_keys};
@@ -104,7 +106,7 @@ pub struct WindowView {
     /// by element id.
     item_inputs: HashMap<String, ItemInput>,
     selects: Rc<HashMap<String, Entity<OptionSelect>>>,
-    select_options: HashMap<String, Vec<String>>,
+    select_options: HashMap<String, Vec<widgets::SelectOption>>,
     /// The subscriptions to the events of `inputs` and `selects`, by node
     /// id: dropped with their state.
     widget_subscriptions: HashMap<String, Subscription>,
@@ -114,19 +116,22 @@ pub struct WindowView {
     expanded: Rc<HashMap<SharedString, bool>>,
     focus_pending: bool,
     title: String,
-    /// The host the new-session sheet starts a session on, while it is open.
-    new_session_host: Option<String>,
+    /// While the new-session sheet is open: the host chosen when it opened,
+    /// if any.
+    new_session: Option<Option<String>>,
     /// The session the rename sheet renames, and its title, while it is
     /// open.
     rename_target: Option<(SessionRef, Option<String>)>,
     /// On a touch screen (the iOS app): `$.view.touch`.
     touch: bool,
-    /// Touch and narrower than [`COMPACT_WIDTH`]: one page at a time
-    /// (`$.view.compact`), measured at each frame.
+    /// Touch and narrower than [`COMPACT_WIDTH`]: the session fills the
+    /// window and the list is a drawer (`$.view.compact`), measured at each
+    /// frame.
     compact: bool,
-    /// In a compact window, the session list is shown instead of the
-    /// session (`show_list`; opening a session shows it again).
-    list_page: bool,
+    /// In a compact window, the session list drawer over the session
+    /// (`show_list` opens it; opening a session, a tap beside it, a swipe
+    /// to the left or the back gesture closes it).
+    drawer: Drawer,
     /// The Hosts sheet is open.
     hosts_sheet: bool,
     /// The sheets shown at the last check (see `focus_shown_sheets`).
@@ -243,11 +248,11 @@ impl WindowView {
             expanded: Rc::new(HashMap::new()),
             focus_pending: true,
             title: String::new(),
-            new_session_host: None,
+            new_session: None,
             rename_target: None,
             touch: cfg!(target_os = "ios"),
             compact: false,
-            list_page: false,
+            drawer: Drawer::default(),
             hosts_sheet: false,
             shown_sheets: Vec::new(),
             update: None,
@@ -511,11 +516,13 @@ impl WindowView {
             })
         });
         let listed = |s: &SessionRef| self.header.listed.contains(s);
-        // In a compact window, the list until a session is shown.
-        let list_page = self.list_page || self.current_session().is_none();
         let view = ViewData {
             notice,
-            new_session: self.new_session_host.as_deref().map(NewSessionData::new),
+            new_session: self.new_session.as_ref().map(|host| {
+                let hosts: Vec<String> =
+                    serde_json::from_value(self.data["hosts"].clone()).unwrap_or_default();
+                NewSessionData::new(host.as_deref(), &hosts)
+            }),
             rename: self
                 .rename_target
                 .as_ref()
@@ -529,8 +536,8 @@ impl WindowView {
             },
             touch: self.touch,
             compact: self.compact,
-            hide_list: self.compact && !list_page,
-            hide_session: self.compact && list_page,
+            // A compact window shows the list only in its drawer.
+            hide_list: self.compact,
             hosts_sheet: self.hosts_sheet,
         };
         Rc::make_mut(&mut self.data)["view"] =
@@ -767,15 +774,16 @@ impl Render for WindowView {
             .pl(insets.safe_area.left)
             .pr(insets.safe_area.right)
             .pb(bottom)
-            // The edge swipe back to the list, as the Back button does.
-            .on_back_gesture(move |e, window, cx| {
+            // The edge swipe closes the drawer, else goes back in the
+            // history, as the Back button does.
+            .on_back_gesture(move |e, _, cx| {
                 if e.phase == BackGesturePhase::Committed {
                     let _ = weak.update(cx, |v, cx| {
-                        v.run_local(
-                            babysit_app_core::ui::action::LocalAction::ShowList,
-                            window,
-                            cx,
-                        )
+                        if v.drawer_shown() {
+                            v.close_drawer(cx)
+                        } else {
+                            v.go(Step::Back, cx)
+                        }
                     });
                 }
             })
@@ -833,6 +841,7 @@ impl Render for WindowView {
             .text_size(px(style::base_text_size(env.scale)))
             .text_color(p.label)
             .child(render_node(&self.definition.layout, &env, cx))
+            .children(self.render_drawer(&env, bottom, window, cx))
             .children(
                 self.preview
                     .as_ref()

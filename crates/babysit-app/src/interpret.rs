@@ -197,6 +197,7 @@ fn symbol_icon(s: Symbol) -> Icon {
         Symbol::CheckCircle => Icon::default().data(CHECK_CIRCLE_SVG),
         Symbol::DownloadCircle => Icon::default().data(DOWNLOAD_CIRCLE_SVG),
         Symbol::ArrowUp => Icon::new(IconName::ArrowUp),
+        Symbol::Sidebar => Icon::new(IconName::PanelLeft),
     }
 }
 
@@ -982,7 +983,8 @@ fn round_button(
             d = d.cursor_pointer().on_click(h);
         }
     }
-    if let Some(t) = tooltip {
+    // No hover on a touch screen: a tap would leave the tooltip up.
+    if let Some(t) = tooltip.filter(|_| !touch) {
         d = d.tooltip(move |window, cx| Tooltip::new(t.clone()).build(window, cx));
     }
     keep_mouse_down(d)
@@ -1078,7 +1080,8 @@ fn button(
             d = d.cursor_pointer().on_click(h);
         }
     }
-    if let Some(t) = tooltip {
+    // No hover on a touch screen: a tap would leave the tooltip up.
+    if let Some(t) = tooltip.filter(|_| !touch) {
         d = d.tooltip(move |window, cx| Tooltip::new(t.clone()).build(window, cx));
     }
     keep_mouse_down(d)
@@ -1430,7 +1433,10 @@ fn sheet(node: &Node, p: &SheetProps, env: &Env, cx: &App) -> AnyElement {
         // Clicks inside the sheet do not dismiss it.
         .on_click(|_, _, cx| cx.stop_propagation())
         .children(children(node, env, cx));
-    keep_mouse_down(backdrop.child(card)).into_any_element()
+    // Over the session list drawer (priority 0), under menus (2).
+    deferred(keep_mouse_down(backdrop.child(card)))
+        .with_priority(1)
+        .into_any_element()
 }
 
 /// How far below the top of its parent a toast floats: under the title
@@ -1583,22 +1589,12 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                     d = d.bg(pal.inactive_selection);
                 }
             }
-            let double = p
-                .double_action
-                .as_ref()
-                .filter(|_| !env.touch)
-                .and_then(|a| env.on_action(a));
             if let Some(handler) = env.on_action(&p.action) {
                 d = d.on_click(move |e: &ClickEvent, window: &mut Window, cx: &mut App| {
-                    // The first click runs `action`; a double click runs
-                    // only `double_action` (when there is one).
-                    match (&double, e.click_count()) {
-                        (Some(double), n) if n >= 2 => {
-                            if n == 2 {
-                                double(e, window, cx);
-                            }
-                        }
-                        _ => handler(e, window, cx),
+                    // The first click runs `action`; the further clicks
+                    // of a double (or triple) click run nothing.
+                    if e.click_count() <= 1 {
+                        handler(e, window, cx);
                     }
                 });
             }
