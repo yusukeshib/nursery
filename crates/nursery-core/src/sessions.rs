@@ -58,10 +58,11 @@ impl SessionKind {
 /// - an argument whose base name is `pi`, followed later by `--mode rpc`
 ///   (two arguments) or `--mode=rpc` (e.g. `pi --mode rpc`, or a wrapper
 ///   such as `sh -c '…exec "$0" "$@"' pi --mode rpc …`), or
-/// - a shell's `-c` script with a simple command that runs `pi` (in
-///   command position, after `exec`, `env`, `command`, `nohup` or variable
-///   assignments) with `--mode rpc` (e.g. `sh -c 'cd x && exec pi --mode
-///   rpc'`).
+/// - a shell's `-c` script (the shell itself possibly started through
+///   `env`, `nohup`, `timeout`, `nice` or `exec`) with a simple command
+///   that runs `pi` with `--mode rpc` (see [`program_index`] for what may
+///   come before it, e.g. `sh -c 'cd x && exec pi --mode rpc'` or `if …;
+///   then pi --mode rpc; fi`).
 ///
 /// A script that only passes `pi --mode rpc` to another program (e.g.
 /// `babysit run -- pi --mode rpc`) does not run pi itself, so it is not a
@@ -71,7 +72,7 @@ pub fn is_pi_rpc_command(cmd: &[String]) -> bool {
     if runs_pi_rpc(&words, true) {
         return true;
     }
-    shell_scripts(cmd).any(|script| {
+    shell_c(cmd).is_some_and(|(script, _)| {
         simple_commands(script).any(|c| {
             let words: Vec<&str> = c.iter().map(String::as_str).collect();
             runs_pi_rpc(&words, false)
@@ -79,23 +80,74 @@ pub fn is_pi_rpc_command(cmd: &[String]) -> bool {
     })
 }
 
+/// A `pi` executable, by base name.
+fn is_pi(word: &str) -> bool {
+    word.rsplit('/').next() == Some("pi")
+}
+
+/// `--mode rpc` (two words) or `--mode=rpc` in `words`.
+fn has_rpc_mode(words: &[&str]) -> bool {
+    words.contains(&"--mode=rpc") || words.windows(2).any(|w| w[0] == "--mode" && w[1] == "rpc")
+}
+
 /// `pi` (by base name) followed by `--mode rpc` / `--mode=rpc`: anywhere
-/// in `words` (`anywhere`), or as the command a simple shell command runs.
+/// in `words` (`anywhere`), or as the program a simple shell command runs.
 fn runs_pi_rpc(words: &[&str], anywhere: bool) -> bool {
-    let is_pi = |w: &&str| w.rsplit('/').next() == Some("pi");
     let pi = if anywhere {
-        words.iter().position(is_pi)
+        words.iter().position(|w| is_pi(w))
     } else {
-        let first = words
-            .iter()
-            .position(|w| !matches!(*w, "exec" | "env" | "command" | "nohup") && !is_assignment(w));
-        first.filter(|&i| is_pi(&words[i]))
+        program_index(words).filter(|&i| is_pi(words[i]))
     };
-    let Some(pi) = pi else {
-        return false;
-    };
-    let rest = &words[pi + 1..];
-    rest.contains(&"--mode=rpc") || rest.windows(2).any(|w| w[0] == "--mode" && w[1] == "rpc")
+    pi.is_some_and(|pi| has_rpc_mode(&words[pi + 1..]))
+}
+
+/// `pi … --mode rpc` itself, as nursery starts it ([`pi_command`]): the
+/// program is pi, not a wrapper or a shell that runs it.
+fn is_direct_pi_rpc(cmd: &[String]) -> bool {
+    let words: Vec<&str> = cmd.iter().map(String::as_str).collect();
+    words.first().is_some_and(|w| is_pi(w)) && has_rpc_mode(&words[1..])
+}
+
+/// The index of the program a simple command runs: after variable
+/// assignments, the reserved words that may start a command (`if`,
+/// `then`, `do`, `!`, `{`, …), and the wrappers that run the rest
+/// (`exec`, `command`, `nohup`, `env`, `timeout`, `nice` and `time`, with
+/// their options). `None` when there is none.
+fn program_index(words: &[&str]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(&w) = words.get(i) {
+        if is_assignment(w) {
+            i += 1;
+            continue;
+        }
+        // Wrappers by base name (`/usr/bin/env`).
+        i = match w.rsplit('/').next().unwrap_or(w) {
+            "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!" | "{" | "exec"
+            | "command" | "nohup" => i + 1,
+            "time" => skip_options(words, i + 1, &[]),
+            "env" => skip_options(words, i + 1, &["-u", "--unset", "-C", "--chdir"]),
+            "nice" => skip_options(words, i + 1, &["-n", "--adjustment"]),
+            // Then the duration.
+            "timeout" => skip_options(words, i + 1, &["-s", "--signal", "-k", "--kill-after"]) + 1,
+            _ => return Some(i),
+        };
+    }
+    None
+}
+
+/// The index after the options of a wrapper starting at `i` (`with_arg`:
+/// the options that take the next word as their value), and after `--`.
+fn skip_options(words: &[&str], mut i: usize, with_arg: &[&str]) -> usize {
+    while let Some(&w) = words.get(i) {
+        if w == "--" {
+            return i + 1;
+        }
+        if !w.starts_with('-') {
+            break;
+        }
+        i += if with_arg.contains(&w) { 2 } else { 1 };
+    }
+    i
 }
 
 /// `NAME=value`.
@@ -105,19 +157,26 @@ fn is_assignment(w: &str) -> bool {
     })
 }
 
-/// The `-c` scripts of a shell command line (`sh -c`, `bash -lc`, ...).
-fn shell_scripts(cmd: &[String]) -> impl Iterator<Item = &str> {
-    let shell = cmd.first().is_some_and(|s| {
-        matches!(
-            s.rsplit('/').next(),
-            Some("sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
-        )
-    });
-    cmd.windows(2)
-        .filter(move |w| {
-            shell && w[0].starts_with('-') && !w[0].starts_with("--") && w[0].ends_with('c')
-        })
-        .map(|w| w[1].as_str())
+/// A shell's `-c` script and the arguments after it (`$0`, `$1`, …), when
+/// the command line runs a shell (possibly through a wrapper, see
+/// [`program_index`]) with a `-c` flag (`-c`, `-lc`, …). The one rule for
+/// both finding pi in the script and showing a command line.
+fn shell_c(cmd: &[String]) -> Option<(&str, &[String])> {
+    let words: Vec<&str> = cmd.iter().map(String::as_str).collect();
+    let start = program_index(&words)?;
+    let shell = matches!(
+        words[start].rsplit('/').next(),
+        Some("sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+    );
+    if !shell {
+        return None;
+    }
+    let flag = (start + 1..cmd.len()).find(|&i| {
+        let w = words[i];
+        w.starts_with('-') && !w.starts_with("--") && w.ends_with('c')
+    })?;
+    let script = cmd.get(flag + 1)?;
+    Some((script.as_str(), &cmd[flag + 2..]))
 }
 
 /// The simple commands of a shell script as words: split at `;`, `&`,
@@ -167,13 +226,15 @@ fn simple_commands(script: &str) -> impl Iterator<Item = Vec<String>> {
     commands.into_iter()
 }
 
-/// The kind of a list row: `deck` needs both the `pi-rpc` namespace and a
-/// `pi --mode rpc` command line, so nursery never writes RPC commands to
-/// something else that runs in that namespace.
+/// The kind of a list row: `deck` needs both the `pi-rpc` namespace and
+/// pi itself as the program (`pi --mode rpc`, as nursery starts it), so
+/// nursery never writes RPC commands to something else that runs in that
+/// namespace, nor to a wrapper whose stdin is not pi's (`xargs pi …`, a
+/// pipeline in a shell script).
 pub fn classify(s: &SessionInfo) -> SessionKind {
     if !is_pi_rpc_command(&s.cmd) {
         SessionKind::Process
-    } else if s.namespace.as_deref() == Some(NAMESPACE) {
+    } else if s.namespace.as_deref() == Some(NAMESPACE) && is_direct_pi_rpc(&s.cmd) {
         SessionKind::Deck
     } else {
         SessionKind::PiRpc
@@ -183,18 +244,10 @@ pub fn classify(s: &SessionInfo) -> SessionKind {
 /// The command line as one string. An exec wrapper
 /// (`sh -c '…"$@"' prog args…`) is shown as `prog args…`.
 pub fn command_text(cmd: &[String]) -> String {
-    let shown = match cmd {
-        [sh, c, script, rest @ ..]
-            if !rest.is_empty()
-                && c == "-c"
-                && matches!(sh.rsplit('/').next(), Some("sh" | "bash" | "zsh"))
-                && script.contains("\"$@\"") =>
-        {
-            rest
-        }
-        all => all,
-    };
-    shown.join(" ")
+    match shell_c(cmd) {
+        Some((script, rest)) if !rest.is_empty() && script.contains("\"$@\"") => rest.join(" "),
+        _ => cmd.join(" "),
+    }
 }
 
 /// How often a host without `babysit events` has its list polled (see
@@ -718,11 +771,29 @@ mod tests {
             classify(&info(Some("pi-rpc"), &["pi", "--mode", "rpc"])),
             SessionKind::Deck
         );
+        assert_eq!(
+            classify(&info(Some("pi-rpc"), &["/usr/local/bin/pi", "--mode=rpc"])),
+            SessionKind::Deck
+        );
         // Anything else in that namespace is not controlled.
         assert_eq!(
             classify(&info(Some("pi-rpc"), &["sleep", "1"])),
             SessionKind::Process
         );
+        // pi behind a wrapper in that namespace is read-only: the
+        // wrapper's stdin is not pi's.
+        for args in [
+            &["xargs", "pi", "--mode", "rpc"][..],
+            &["ssh", "h", "pi", "--mode", "rpc"],
+            &["sh", "-c", "cat in | pi --mode rpc"],
+            &["env", "pi", "--mode", "rpc"],
+        ] {
+            assert_eq!(
+                classify(&info(Some("pi-rpc"), args)),
+                SessionKind::PiRpc,
+                "{args:?}"
+            );
+        }
         assert_eq!(
             classify(&info(Some("pi-rpc"), &["pi", "--mode", "json"])),
             SessionKind::Process
@@ -748,6 +819,20 @@ mod tests {
             command_text(&cmd(&sub)),
             "pi --mode rpc --model m --append-system-prompt x"
         );
+        // The same shells and flags as finding pi in a script.
+        for shell in [
+            &["/bin/bash", "-lc"][..],
+            &["dash", "-c"],
+            &["env", "zsh", "-c"],
+        ] {
+            let mut args = shell.to_vec();
+            args.extend([wrap, "pi", "--mode", "rpc"]);
+            assert_eq!(command_text(&cmd(&args)), "pi --mode rpc", "{args:?}");
+        }
+        assert_eq!(
+            command_text(&cmd(&["bash", "-lc", "exec pi --mode rpc"])),
+            "bash -lc exec pi --mode rpc"
+        );
         // Other spellings of pi in RPC mode.
         for args in [
             &["pi", "--mode", "rpc"][..],
@@ -761,6 +846,30 @@ mod tests {
                 "cd /w && FOO=1 exec /opt/bin/pi --mode rpc --no-session",
             ],
             &["zsh", "-c", "env A=b 'pi' --mode=rpc"],
+            // A shell started through a wrapper.
+            &["/usr/bin/env", "bash", "-lc", "exec pi --mode rpc"],
+            &["nohup", "sh", "-c", "pi --mode rpc"],
+            &["timeout", "3600", "sh", "-c", "pi --mode rpc"],
+            &[
+                "nice",
+                "-n",
+                "5",
+                "env",
+                "-i",
+                "A=1",
+                "dash",
+                "-c",
+                "pi --mode=rpc",
+            ],
+            // pi after reserved words and wrapper options in a script.
+            &["sh", "-c", "if x; then pi --mode rpc; fi"],
+            &["sh", "-c", "while true; do exec pi --mode rpc; done"],
+            &["sh", "-c", "if pi --mode rpc; then :; fi"],
+            &["sh", "-c", "! pi --mode rpc"],
+            &["bash", "-c", "time pi --mode rpc"],
+            &["sh", "-c", "{ pi --mode rpc; }"],
+            &["sh", "-c", "env -i pi --mode rpc"],
+            &["sh", "-c", "env -u HOME pi --mode rpc"],
         ] {
             assert!(is_pi_rpc_command(&cmd(args)), "{args:?}");
             assert_eq!(classify(&info(None, args)), SessionKind::PiRpc, "{args:?}");
@@ -769,6 +878,9 @@ mod tests {
         for args in [
             &["sleep", "600"][..],
             &["/bin/zsh", "-c", "babysit run -d -- pi --mode rpc"],
+            &["sh", "-c", "babysit run -- pi --mode rpc"],
+            &["env", "bash", "-lc", "babysit run -- pi --mode rpc"],
+            &["timeout", "60", "sh", "-c", "echo pi --mode rpc"],
             &["sh", "-c", "echo pi --mode rpc; pi --mode json"],
             &["python3", "-c", "pi --mode rpc"],
             &["pi", "--mode", "json"],
