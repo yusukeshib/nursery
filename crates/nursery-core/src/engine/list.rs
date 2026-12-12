@@ -388,14 +388,8 @@ impl Engine {
     }
 
     /// Sets a session's color tag (its current color clears it).
-    pub(super) fn set_tag(&mut self, host: &str, id: &str, color: &str) -> Result<(), String> {
-        let Some(c) = TagColor::parse(color) else {
-            return self.fail(format!(
-                "set_tag: unknown color `{color}` ({})",
-                TagColor::names()
-            ));
-        };
-        self.list.tags.set(host, id, c, tags::now());
+    pub(super) fn set_tag(&mut self, host: &str, id: &str, color: TagColor) -> Result<(), String> {
+        self.list.tags.set(host, id, color, tags::now());
         self.list.tags_rev += 1;
         self.save_state();
         Ok(())

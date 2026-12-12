@@ -147,10 +147,10 @@ fn parse_in(key: &str, focused: bool) -> Result<String, String> {
             seen[i] = true;
         }
     }
-    let f_key = last
-        .strip_prefix('f')
-        .and_then(|n| n.parse::<u8>().ok())
-        .is_some_and(|n| (1..=12).contains(&n));
+    // Only the exact names GPUI gives the keys: integer parsing would also
+    // take `f01` and `f+1`, which are different keys to the duplicate check
+    // and never fire.
+    let f_key = (1..=12).any(|n| last == format!("f{n}"));
     let char_key = last.chars().count() == 1
         && last
             .chars()
@@ -233,6 +233,9 @@ mod tests {
             ("shift-cmd-left", "keeps for itself"),
             ("alt-cmd-up", "keeps for itself"),
             ("f13", "unknown key `f13`"),
+            ("f0", "unknown key `f0`"),
+            ("f01", "unknown key `f01`"),
+            ("f+1", "unknown key `f+1`"),
         ] {
             let err = parse(key).expect_err(key);
             assert!(err.contains(why), "{key}: {err}");

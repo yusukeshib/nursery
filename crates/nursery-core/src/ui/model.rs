@@ -613,7 +613,7 @@ pub struct MenuEntry {
 #[serde(deny_unknown_fields)]
 pub struct MenuButtonProps {
     pub icon: Symbol,
-    /// Help tag shown on hover.
+    /// Help tag shown on hover (`{{ path }}` interpolation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tooltip: Option<String>,
     /// Open the menu above the button (for buttons in a bottom bar).

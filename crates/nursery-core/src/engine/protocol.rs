@@ -23,6 +23,7 @@ use crate::filter::FilterField;
 use crate::pi::reducer::NoticeLevel;
 use crate::pi::rpc::DialogAnswer;
 use crate::sessions::Direction;
+use crate::tags::TagColor;
 use crate::transport::SessionRef;
 use crate::ui::DataUses;
 
@@ -185,7 +186,7 @@ pub enum Action {
     SetTag {
         host: String,
         id: String,
-        color: String,
+        color: TagColor,
     },
     /// Switch the open session's view: `transcript`, `log` or `screen`.
     SetView {

@@ -86,11 +86,27 @@ fn escape(token: &str) -> String {
 struct Checker {
     issues: Vec<Issue>,
     uses: DataUses,
-    /// Checking the action of a menu's `tag` entry (which sets `value`).
-    in_tag_entry: bool,
     /// The keys bound so far (canonical form, pointer), to find a key
     /// bound twice.
     shortcuts: Vec<(String, String)>,
+    /// Every valid action checked since the last [`Checker::take_actions`],
+    /// with its pointer: their `input` and `$.input.<id>` references are
+    /// checked once the inputs of the layout (and template) are known.
+    /// Every action prop passes through [`Checker::action`], so none is
+    /// missed, wherever it sits (a menu entry, a shortcut, a node).
+    actions: Vec<(String, ActionSpec)>,
+}
+
+/// What runs an action, which decides the defaults it can rely on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunBy {
+    /// A node, a menu entry or a shortcut.
+    Node,
+    /// A textarea of the layout (its `submit`, `change` or `keys`):
+    /// `send_prompt` sends its text by default.
+    Textarea,
+    /// A menu's `tag` entry, which sets `value` to the color clicked.
+    TagEntry,
 }
 
 /// Where a node tree lives: the main layout (no `item`) or a template (or
@@ -266,9 +282,12 @@ impl Checker {
                         Some(format!("an action taking `value`: {}", takes.join(", "))),
                     );
                 }
-                self.in_tag_entry = e.tag.is_some();
-                ok &= self.action(&format!("{ep}/action"), a, ectx);
-                self.in_tag_entry = false;
+                let by = if e.tag.is_some() {
+                    RunBy::TagEntry
+                } else {
+                    RunBy::Node
+                };
+                ok &= self.action(&format!("{ep}/action"), a, ectx, by);
             }
         }
         ok
@@ -411,23 +430,13 @@ impl Checker {
         }
     }
 
-    /// Notes what a `{{ path }}` text whose syntax is not validated reads
-    /// (see [`DataUses`]), and resolves its paths.
-    fn note_template(&mut self, ptr: &str, s: &str, ctx: Ctx<'_>) {
-        for piece in path::parse_template(s).unwrap_or_default() {
-            if let path::Piece::Path(p) = piece {
-                self.uses.note(&p, true);
-                self.resolve(ptr, &p, ctx);
-            }
-        }
-    }
-
     /// Checks an action prop at `ptr`. Returns false when the action is
     /// unknown (the node becomes a placeholder).
-    fn action(&mut self, ptr: &str, a: &ActionProp, ctx: Ctx<'_>) -> bool {
+    fn action(&mut self, ptr: &str, a: &ActionProp, ctx: Ctx<'_>, by: RunBy) -> bool {
         match a {
             ActionProp::Valid(spec) => {
-                self.valid_action(ptr, spec, ctx);
+                self.valid_action(ptr, spec, ctx, by);
+                self.actions.push((ptr.to_owned(), spec.clone()));
                 true
             }
             ActionProp::Invalid(raw) => self.invalid_action(ptr, raw),
@@ -436,20 +445,26 @@ impl Checker {
 
     /// Resolves the bindings in a valid action's arguments and reports what
     /// its types do not rule out.
-    fn valid_action(&mut self, ptr: &str, spec: &ActionSpec, ctx: Ctx<'_>) {
+    fn valid_action(&mut self, ptr: &str, spec: &ActionSpec, ctx: Ctx<'_>, by: RunBy) {
         for (arg, value) in spec.args() {
             let at = format!("{ptr}/{}", escape(&arg.name));
             match (&arg.kind, &value) {
                 (ArgKind::Text | ArgKind::Choice { template: true, .. }, Value::String(s)) => {
                     self.template_string(&at, s, ctx)
                 }
-                (ArgKind::Json, v) => self.rpc_strings(&at, v, ctx),
+                (ArgKind::Json, v) => {
+                    let mut texts = Vec::new();
+                    json_strings(&at, v, &mut texts);
+                    for (at, text) in texts {
+                        self.template_string(&at, text, ctx);
+                    }
+                }
                 _ => {}
             }
         }
         // A menu's `tag` entry gives the color of the dot clicked.
         if let ActionSpec::SetTag { value: None, .. } = spec
-            && !self.in_tag_entry
+            && by != RunBy::TagEntry
         {
             self.error(
                 ptr,
@@ -457,12 +472,62 @@ impl Checker {
                 Some(crate::tags::TagColor::names()),
             );
         }
+        self.context_defaults(ptr, spec, ctx, by);
         for p in spec.problems() {
             let at = match p.arg {
                 Some(arg) => format!("{ptr}/{arg}"),
                 None => ptr.to_owned(),
             };
             self.error(&at, p.message, Some(p.expected));
+        }
+    }
+
+    /// Reports an argument left out whose default comes from where the
+    /// action runs, when that place cannot give it: the action would fail
+    /// every time it runs.
+    fn context_defaults(&mut self, ptr: &str, spec: &ActionSpec, ctx: Ctx<'_>, by: RunBy) {
+        if let ActionSpec::SendPrompt { input: None } = spec
+            && by != RunBy::Textarea
+        {
+            self.error(
+                ptr,
+                "send_prompt needs an `input` (a textarea id) outside a textarea of the layout",
+                Some("\"input\": \"<textarea id>\", or the action in a textarea's submit, change or keys".into()),
+            );
+        }
+        // The item key each action reads when its argument is left out.
+        let (arg, key) = match spec {
+            ActionSpec::OpenSession { session: None, .. } => ("session", "id"),
+            ActionSpec::AnswerDialog {
+                request_id: None, ..
+            } => ("request_id", "request_id"),
+            ActionSpec::ToggleHost { value: None } => ("value", "host"),
+            _ => return,
+        };
+        let name = spec.name();
+        match ctx {
+            Ctx::Layout => self.error(
+                ptr,
+                format!("`{name}` needs a `{arg}` outside a template (there is no item)"),
+                Some(format!("\"{arg}\": \"...\" ({{{{ path }}}} interpolation)")),
+            ),
+            Ctx::Template(item)
+                if !item.shapes.is_empty()
+                    && item
+                        .shapes
+                        .iter()
+                        .all(|s| s.at(&[Segment::Key(key.into())]).is_none()) =>
+            {
+                self.error(
+                    ptr,
+                    format!(
+                        "`{name}` needs a `{arg}`: {} has no `{key}` to default to",
+                        item.what
+                    ),
+                    Some(format!("\"{arg}\": \"...\", or items with `{key}`")),
+                )
+            }
+            Ctx::Template(_) => {}
         }
     }
 
@@ -568,23 +633,6 @@ impl Checker {
             );
         }
         true
-    }
-
-    fn rpc_strings(&mut self, ptr: &str, v: &Value, ctx: Ctx<'_>) {
-        match v {
-            Value::String(s) => self.template_string(ptr, s, ctx),
-            Value::Array(a) => {
-                for (i, x) in a.iter().enumerate() {
-                    self.rpc_strings(&format!("{ptr}/{i}"), x, ctx);
-                }
-            }
-            Value::Object(o) => {
-                for (k, x) in o {
-                    self.rpc_strings(&format!("{ptr}/{}", escape(k)), x, ctx);
-                }
-            }
-            _ => {}
-        }
     }
 
     /// Checks the `resizable` prop of the container `ty` at `ptr`.
@@ -694,7 +742,7 @@ impl Checker {
             if let Some(w) = &k.when {
                 self.condition(&format!("{p}/when"), w, ctx);
             }
-            known.push(self.action(&format!("{p}/action"), &k.action, ctx));
+            known.push(self.action(&format!("{p}/action"), &k.action, ctx, RunBy::Textarea));
         }
         let mut known = known.into_iter();
         keys.retain(|_| known.next().unwrap_or(false));
@@ -900,7 +948,7 @@ impl Checker {
                     }
                 }
                 match &t.dismiss {
-                    Some(a) if !self.action(&format!("{p}/dismiss"), a, ctx) => {
+                    Some(a) if !self.action(&format!("{p}/dismiss"), a, ctx, RunBy::Node) => {
                         NodeKind::Unsupported {
                             type_name: ty.clone(),
                             reason: format!("unknown action `{}`", a.name().unwrap_or_default()),
@@ -928,7 +976,7 @@ impl Checker {
                     );
                 }
                 match &t.dismiss {
-                    Some(a) if !self.action(&format!("{p}/dismiss"), a, ctx) => {
+                    Some(a) if !self.action(&format!("{p}/dismiss"), a, ctx, RunBy::Node) => {
                         NodeKind::Unsupported {
                             type_name: ty.clone(),
                             reason: format!("unknown action `{}`", a.name().unwrap_or_default()),
@@ -962,7 +1010,7 @@ impl Checker {
                     self.condition(&format!("{p}/active"), a, ctx);
                 }
                 if let Some(s) = &t.tooltip {
-                    self.note_template(&format!("{p}/tooltip"), s, ctx);
+                    self.template_string(&format!("{p}/tooltip"), s, ctx);
                 }
                 let ok = self.menu_entries(&format!("{p}/items"), &t.items, ctx);
                 if ok {
@@ -986,7 +1034,9 @@ impl Checker {
                 }
                 self.path(&format!("{p}/items"), &t.items, ctx, false);
                 match &t.on_reach_start {
-                    Some(a) if !self.action(&format!("{p}/on_reach_start"), a, ctx) => {
+                    Some(a)
+                        if !self.action(&format!("{p}/on_reach_start"), a, ctx, RunBy::Node) =>
+                    {
                         NodeKind::Unsupported {
                             type_name: ty.clone(),
                             reason: format!("unknown action `{}`", a.name().unwrap_or_default()),
@@ -1090,10 +1140,17 @@ impl Checker {
                 if let Some(k) = &t.shortcut {
                     self.shortcut(&format!("{p}/shortcut"), k, ctx);
                 }
+                // A template's textarea is an item's field: its action runs
+                // for the item, not with the textarea as its input.
+                let by = if ctx.in_template() {
+                    RunBy::Node
+                } else {
+                    RunBy::Textarea
+                };
                 let unknown = [("submit", &t.submit), ("change", &t.change)]
                     .into_iter()
                     .filter_map(|(k, a)| Some((k, a.as_ref()?)))
-                    .filter(|(k, a)| !self.action(&format!("{p}/{k}"), a, ctx))
+                    .filter(|(k, a)| !self.action(&format!("{p}/{k}"), a, ctx, by))
                     .map(|(_, a)| a.name().unwrap_or_default().to_owned())
                     .collect::<Vec<_>>();
                 match unknown.first() {
@@ -1132,7 +1189,7 @@ impl Checker {
                     self.template_string(&format!("{p}/default"), d, ctx);
                 }
                 match &t.change {
-                    Some(a) if !self.action(&format!("{p}/change"), a, ctx) => {
+                    Some(a) if !self.action(&format!("{p}/change"), a, ctx, RunBy::Node) => {
                         NodeKind::Unsupported {
                             type_name: ty.clone(),
                             reason: format!("unknown action `{}`", a.name().unwrap_or_default()),
@@ -1148,25 +1205,27 @@ impl Checker {
                         self.condition(&format!("{p}/{k}"), c, ctx);
                     }
                 }
+                // Every action is checked, so that the errors of one are
+                // reported even when another is unknown.
                 let menu_ok = match &t.context_menu {
                     Some(entries) => self.menu_entries(&format!("{p}/context_menu"), entries, ctx),
                     None => true,
                 };
+                let double_ok = t.double_action.as_ref().is_none_or(|a| {
+                    self.action(&format!("{p}/double_action"), a, ctx, RunBy::Node)
+                });
+                let action_ok = self.action(&format!("{p}/action"), &t.action, ctx, RunBy::Node);
                 if !menu_ok {
                     NodeKind::Unsupported {
                         type_name: ty.clone(),
                         reason: "unknown action in a context menu entry".into(),
                     }
-                } else if let Some(a) = t
-                    .double_action
-                    .as_ref()
-                    .filter(|a| !self.action(&format!("{p}/double_action"), a, ctx))
-                {
+                } else if let Some(a) = t.double_action.as_ref().filter(|_| !double_ok) {
                     NodeKind::Unsupported {
                         type_name: ty.clone(),
                         reason: format!("unknown action `{}`", a.name().unwrap_or_default()),
                     }
-                } else if self.action(&format!("{p}/action"), &t.action, ctx) {
+                } else if action_ok {
                     NodeKind::Pressable(t)
                 } else {
                     NodeKind::Unsupported {
@@ -1191,7 +1250,7 @@ impl Checker {
                 if let Some(k) = &t.shortcut {
                     self.shortcut(&format!("{p}/shortcut"), k, ctx);
                 }
-                if self.action(&format!("{p}/action"), &t.action, ctx) {
+                if self.action(&format!("{p}/action"), &t.action, ctx, RunBy::Node) {
                     NodeKind::Button(t)
                 } else {
                     NodeKind::Unsupported {
@@ -1237,8 +1296,8 @@ pub fn check(text: &str) -> Checked {
     let mut c = Checker {
         issues: Vec::new(),
         uses: DataUses::NONE,
-        in_tag_entry: false,
         shortcuts: Vec::new(),
+        actions: Vec::new(),
     };
     let root: Value = match serde_json::from_str(text) {
         Ok(v) => v,
@@ -1291,7 +1350,10 @@ pub fn check(text: &str) -> Checked {
         }
     };
     let shortcuts = top_level_shortcuts(&mut c, obj.get("shortcuts"));
+    let layout_actions = std::mem::take(&mut c.actions);
     let mut templates = Vec::new();
+    // The actions of each template in `templates`.
+    let mut template_actions = Vec::new();
     match obj.get("templates") {
         None => {}
         Some(Value::Array(arr)) => {
@@ -1376,12 +1438,14 @@ pub fn check(text: &str) -> Checked {
                         None
                     }
                 };
+                let actions = std::mem::take(&mut c.actions);
                 if let (Some(matcher), Some(layout)) = (matcher, layout) {
                     templates.push(Template {
                         name,
                         matcher,
                         layout,
                     });
+                    template_actions.push(actions);
                 }
             }
         }
@@ -1394,8 +1458,11 @@ pub fn check(text: &str) -> Checked {
     if let Some(l) = &layout {
         let mut inputs = Inputs::default();
         collect_inputs(l, &mut inputs);
-        check_inputs(&mut c, l, &inputs);
-        for t in &templates {
+        check_drop_files(&mut c, l, &inputs);
+        for (ptr, spec) in &layout_actions {
+            check_action_inputs(&mut c, ptr, spec, &inputs);
+        }
+        for (t, actions) in templates.iter().zip(&template_actions) {
             // In a template, `$.input.<id>` may also name the item's own
             // textarea.
             let mut own = Vec::new();
@@ -1404,15 +1471,9 @@ pub fn check(text: &str) -> Checked {
                 item_textareas: own,
                 ..inputs.clone()
             };
-            check_inputs(&mut c, &t.layout, &inputs);
-        }
-        for (i, s) in shortcuts.iter().enumerate() {
-            check_action_inputs(
-                &mut c,
-                &format!("/shortcuts/{i}/action"),
-                &s.action,
-                &inputs,
-            );
+            for (ptr, spec) in actions {
+                check_action_inputs(&mut c, ptr, spec, &inputs);
+            }
         }
     }
     let has_errors = c.issues.iter().any(|i| i.severity == Severity::Error);
@@ -1464,7 +1525,7 @@ fn top_level_shortcuts(c: &mut Checker, v: Option<&Value>) -> Vec<Shortcut> {
         if let Some(w) = &s.when {
             c.condition(&format!("{p}/when"), w, Ctx::Layout);
         }
-        if c.action(&format!("{p}/action"), &s.action, Ctx::Layout) {
+        if c.action(&format!("{p}/action"), &s.action, Ctx::Layout, RunBy::Node) {
             out.push(s);
         }
     }
@@ -1532,9 +1593,9 @@ fn input_refs(template: &str) -> Vec<String> {
 }
 
 /// The textareas and selects an action names: `send_prompt`'s `input`, and
-/// `$.input.<id>` in its interpolated arguments.
-fn check_action_inputs(c: &mut Checker, ptr: &str, a: &ActionProp, inputs: &Inputs) {
-    let Some(spec) = a.spec() else { return };
+/// `$.input.<id>` in its interpolated arguments (the strings of a JSON
+/// argument such as `send_rpc`'s `rpc` included).
+fn check_action_inputs(c: &mut Checker, ptr: &str, spec: &ActionSpec, inputs: &Inputs) {
     if let ActionSpec::SendPrompt { input: Some(input) } = spec
         && !inputs.textareas.iter().any(|t| t == input)
     {
@@ -1545,75 +1606,61 @@ fn check_action_inputs(c: &mut Checker, ptr: &str, a: &ActionProp, inputs: &Inpu
         );
     }
     for (arg, value) in spec.args() {
-        let (ArgKind::Text | ArgKind::Choice { template: true, .. }, Value::String(text)) =
-            (&arg.kind, &value)
-        else {
-            continue;
-        };
-        for key in input_refs(text) {
-            if !inputs.all().contains(&key) {
-                c.error(
-                    &format!("{ptr}/{}", arg.name),
-                    format!("no textarea or select with id `{key}`"),
-                    Some(format!("one of: {}", inputs.all().join(", "))),
-                );
+        let at = format!("{ptr}/{}", escape(&arg.name));
+        let mut texts = Vec::new();
+        match (&arg.kind, &value) {
+            (ArgKind::Text | ArgKind::Choice { template: true, .. }, Value::String(text)) => {
+                texts.push((at, text.as_str()))
+            }
+            (ArgKind::Json, v) => json_strings(&at, v, &mut texts),
+            _ => {}
+        }
+        for (at, text) in texts {
+            for key in input_refs(text) {
+                if !inputs.all().contains(&key) {
+                    c.error(
+                        &at,
+                        format!("no textarea or select with id `{key}`"),
+                        Some(format!("one of: {}", inputs.all().join(", "))),
+                    );
+                }
             }
         }
     }
 }
 
-fn check_inputs(c: &mut Checker, n: &Node, inputs: &Inputs) {
-    let ptr = &n.pointer;
-    match &n.kind {
-        NodeKind::Button(b) => check_action_inputs(c, &format!("{ptr}/action"), &b.action, inputs),
-        NodeKind::Pressable(b) => {
-            check_action_inputs(c, &format!("{ptr}/action"), &b.action, inputs);
-            if let Some(a) = &b.double_action {
-                check_action_inputs(c, &format!("{ptr}/double_action"), a, inputs);
+/// The strings in a JSON value, with their pointers under `ptr`.
+fn json_strings<'a>(ptr: &str, v: &'a Value, out: &mut Vec<(String, &'a str)>) {
+    match v {
+        Value::String(s) => out.push((ptr.to_owned(), s)),
+        Value::Array(a) => {
+            for (i, x) in a.iter().enumerate() {
+                json_strings(&format!("{ptr}/{i}"), x, out);
             }
         }
-        NodeKind::Textarea(t) => {
-            if let Some(a) = &t.submit {
-                check_action_inputs(c, &format!("{ptr}/submit"), a, inputs);
-            }
-            for (i, k) in t.keys.iter().enumerate() {
-                check_action_inputs(c, &format!("{ptr}/keys/{i}/action"), &k.action, inputs);
-            }
-            if let Some(a) = &t.change {
-                check_action_inputs(c, &format!("{ptr}/change"), a, inputs);
+        Value::Object(o) => {
+            for (k, x) in o {
+                json_strings(&format!("{ptr}/{}", escape(k)), x, out);
             }
         }
-        NodeKind::Select(s) => {
-            if let Some(a) = &s.change {
-                check_action_inputs(c, &format!("{ptr}/change"), a, inputs);
-            }
-        }
-        NodeKind::VirtualList(l) => {
-            if let Some(a) = &l.on_reach_start {
-                check_action_inputs(c, &format!("{ptr}/on_reach_start"), a, inputs);
-            }
-        }
-        NodeKind::Row(p) | NodeKind::Column(p) | NodeKind::Scroll(p) => {
-            if let Some(t) = &p.drop_files
-                && !inputs.textareas.contains(t)
-            {
-                c.error(
-                    &format!("{ptr}/drop_files"),
-                    format!("no textarea with id `{t}`"),
-                    Some(format!("one of: {}", inputs.textareas.join(", "))),
-                );
-            }
-        }
-        NodeKind::Sheet(SheetProps {
-            dismiss: Some(a), ..
-        })
-        | NodeKind::Toast(ToastProps {
-            dismiss: Some(a), ..
-        }) => check_action_inputs(c, &format!("{ptr}/dismiss"), a, inputs),
         _ => {}
     }
+}
+
+/// Checks that every `drop_files` names a textarea of the layout.
+fn check_drop_files(c: &mut Checker, n: &Node, inputs: &Inputs) {
+    if let NodeKind::Row(p) | NodeKind::Column(p) | NodeKind::Scroll(p) = &n.kind
+        && let Some(t) = &p.drop_files
+        && !inputs.textareas.contains(t)
+    {
+        c.error(
+            &format!("{}/drop_files", n.pointer),
+            format!("no textarea with id `{t}`"),
+            Some(format!("one of: {}", inputs.textareas.join(", "))),
+        );
+    }
     for ch in &n.children {
-        check_inputs(c, ch, inputs);
+        check_drop_files(c, ch, inputs);
     }
 }
 
@@ -1800,6 +1847,117 @@ mod tests {
             .into_iter()
             .map(|i| (i.severity, i.pointer))
             .collect()
+    }
+
+    #[test]
+    fn inputs_are_checked_in_every_action() {
+        // Menu entries, context-menu entries and the strings of a
+        // `send_rpc` payload name inputs too.
+        let text = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "t", "type": "textarea", "submit": "send_prompt"},
+            {"id": "m", "type": "menu_button", "icon": "filter", "items": [
+                {"label": "a", "action": {"name": "send_prompt", "input": "nope"}},
+                {"label": "b", "action": {"name": "set_filter", "field": "query", "value": "{{ $.input.nope2 }}"}}
+            ]},
+            {"id": "p", "type": "pressable", "action": "cancel_stop", "context_menu": [
+                {"label": "c", "action": {"name": "set_filter", "field": "query", "value": "{{ $.input.nope3 }}"}}
+            ], "children": [{"id": "pt", "type": "text", "text": "x"}]}
+        ]}, "shortcuts": [
+            {"key": "cmd-k", "action": {"name": "send_rpc", "rpc": {"type": "prompt", "message": "{{ $.input.nope }}"}}},
+            {"key": "cmd-j", "action": {"name": "send_rpc", "rpc": {"type": "prompt", "message": "{{ $.input.t }}"}}}
+        ]}"#;
+        let p = pointers(text);
+        let errors: Vec<&str> = p
+            .iter()
+            .filter(|(s, _)| *s == Severity::Error)
+            .map(|(_, ptr)| ptr.as_str())
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                "/layout/children/1/items/0/action/input",
+                "/layout/children/1/items/1/action/value",
+                "/layout/children/2/context_menu/0/action/value",
+                "/shortcuts/0/action/rpc/message",
+            ]
+        );
+    }
+
+    #[test]
+    fn defaults_from_where_an_action_runs_must_exist() {
+        let errors = |text: &str| -> Vec<String> {
+            check(text)
+                .issues
+                .into_iter()
+                .filter(|i| i.severity == Severity::Error)
+                .map(|i| format!("{} {}", i.pointer, i.message))
+                .collect()
+        };
+        // In the layout there is no item, and only a textarea's own
+        // actions send its text by default.
+        let layout = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "a", "type": "button", "label": "a", "action": "send_prompt"},
+            {"id": "b", "type": "button", "label": "b", "action": "open_session"},
+            {"id": "c", "type": "button", "label": "c", "action": {"name": "answer_dialog", "cancelled": true}},
+            {"id": "d", "type": "button", "label": "d", "action": "toggle_host"},
+            {"id": "t", "type": "textarea", "submit": "send_prompt", "keys": [{"key": "cmd-k", "action": "send_prompt"}]},
+            {"id": "e", "type": "button", "label": "e", "action": {"name": "open_session", "session": "s"}}
+        ]}}"#;
+        let e = errors(layout);
+        assert_eq!(e.len(), 4, "{e:#?}");
+        assert!(e[0].starts_with("/layout/children/0/action send_prompt needs an `input`"));
+        assert!(e[1].starts_with("/layout/children/1/action `open_session` needs a `session`"));
+        assert!(e[2].starts_with("/layout/children/2/action `answer_dialog` needs a `request_id`"));
+        assert!(e[3].starts_with("/layout/children/3/action `toggle_host` needs a `value`"));
+        // In a template, the item must have the key the action defaults to:
+        // tool items have no `id`, session rows have one.
+        let template = r#"{"version": 1, "layout": {"id": "root", "type": "column"}, "templates": [
+            {"name": "tool", "match": {"kind": "tool"}, "layout": {"id": "b", "type": "button", "label": "b", "action": "open_session"}},
+            {"name": "session", "match": {"kind": "session"}, "layout": {"id": "b", "type": "button", "label": "b", "action": "open_session"}}
+        ]}"#;
+        let e = errors(template);
+        assert_eq!(e.len(), 1, "{e:#?}");
+        assert!(
+            e[0].starts_with("/templates/0/layout/action `open_session` needs a `session`: an item of kind `tool` has no `id`"),
+            "{e:#?}"
+        );
+    }
+
+    #[test]
+    fn a_pressables_actions_are_all_checked() {
+        // An unknown context-menu action does not hide the errors of the
+        // other actions.
+        let text = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "p", "type": "pressable", "action": {"name": "stop_session", "host": "h"},
+             "double_action": {"name": "stop_session", "host": "h"},
+             "context_menu": [{"label": "x", "action": "bogus"}],
+             "children": [{"id": "pt", "type": "text", "text": "x"}]}
+        ]}}"#;
+        let p = pointers(text);
+        for ptr in [
+            "/layout/children/0/action/host",
+            "/layout/children/0/double_action/host",
+        ] {
+            assert!(
+                p.contains(&(Severity::Error, ptr.to_owned())),
+                "{ptr}: {p:?}"
+            );
+        }
+        assert!(p.contains(&(
+            Severity::Warning,
+            "/layout/children/0/context_menu/0/action".to_owned()
+        )));
+    }
+
+    #[test]
+    fn menu_button_tooltips_are_templates() {
+        let text = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "m", "type": "menu_button", "icon": "filter", "tooltip": "{{ $.session.label", "items": [{"label": "x"}]}
+        ]}}"#;
+        assert_eq!(
+            pointers(text),
+            [(Severity::Error, "/layout/children/0/tooltip".to_owned())]
+        );
     }
 
     #[test]
@@ -2044,7 +2202,7 @@ mod tests {
                 {"tag": "$.session.tag"},
                 {"label": "x", "tag": "$.session.tag", "action": "set_tag"}
             ]},
-            {"id": "d", "type": "pressable", "action": "open_session", "context_menu": [
+            {"id": "d", "type": "pressable", "action": "cancel_stop", "context_menu": [
                 {"label": "x", "action": "teleport"}
             ]},
             {"id": "e", "type": "pressable", "action": "open_session", "context_menu": [
@@ -2094,7 +2252,7 @@ mod tests {
         );
         // An unknown action in a context menu makes a placeholder.
         let unknown = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
-            {"id": "d", "type": "pressable", "action": "open_session", "context_menu": [
+            {"id": "d", "type": "pressable", "action": "cancel_stop", "context_menu": [
                 {"label": "x", "action": "teleport"}
             ]}
         ]}}"#;

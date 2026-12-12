@@ -363,12 +363,21 @@ refused.
   field, a view, a session kind in a `kinds` value, or a tag color;
   `set_filter` takes a comma-separated list of kinds, `toggle_filter`
   exactly one), `host` without `session`, toggling a text filter field, `set_tag`
-  without a `value` outside a menu's `tag` entry, and an `input` or
-  `$.input.<id>` naming no textarea or select. The window resolves the
+  without a `value` outside a menu's `tag` entry, an argument left out
+  whose default the place cannot give (`send_prompt` without `input`
+  outside a textarea of the layout; `open_session`, `answer_dialog` or
+  `toggle_host` without `session`, `request_id` or `value` in `layout`,
+  or in a template whose items have no `id`, `request_id` or `host`),
+  and an `input` or `$.input.<id>` naming no textarea or select, in any
+  action (menu entries and the strings of `send_rpc`'s `rpc` included).
+  The window resolves the
   bindings in the arguments and sends the result to the engine (see
   [architecture.md](architecture.md)); an action that still does not
   parse runs nothing, and `$.view.notice` says why (an unknown action, or
-  the arguments a known one rejects). `send_prompt`, `abort`, `dequeue`,
+  the arguments a known one rejects). A `session` or `host` that is given
+  but interpolates to nothing is such a rejection: the action never falls
+  back to the item or the open session then (a confirmed Stop whose
+  pending session is gone stops nothing). `send_prompt`, `abort`, `dequeue`,
   `send_rpc`, `answer_dialog`, `set_view` and `load_earlier` act on the session the window
   shows open (from the engine's session header): the window adds it, and
   the engine refuses the action when another session is open by then,

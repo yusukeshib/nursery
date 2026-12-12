@@ -10,11 +10,14 @@
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use schemars::JsonSchema;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-/// The tag colors, in Finder's order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// The tag colors, in Finder's order. Read as [`TagColor::parse`] reads
+/// them (any case, `grey` is gray); written in lowercase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TagColor {
     Red,
@@ -74,6 +77,18 @@ impl TagColor {
     /// The color names, comma-separated (for messages).
     pub fn names() -> String {
         Self::ALL.map(TagColor::as_str).join(", ")
+    }
+}
+
+impl<'de> Deserialize<'de> for TagColor {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        TagColor::parse(&s).ok_or_else(|| {
+            D::Error::custom(format!(
+                "unknown tag color `{s}` (expected {})",
+                TagColor::names()
+            ))
+        })
     }
 }
 

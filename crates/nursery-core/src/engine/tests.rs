@@ -2343,7 +2343,13 @@ fn color_tags_are_toggled_persisted_and_searched() {
     assert_eq!(row(&deck.data(), h, i)["tag"], Value::Null);
     set("red").unwrap();
     set("purple").unwrap();
-    assert!(set("pink").is_err());
+    // An unknown color is not an action.
+    assert!(
+        serde_json::from_value::<Action>(
+            json!({"name": "set_tag", "host": host, "id": id, "color": "pink"})
+        )
+        .is_err()
+    );
     assert_eq!(row(&deck.data(), h, i)["tag"], "purple");
     let saved = crate::filter::SavedState::parse(&std::fs::read_to_string(&path).unwrap())
         .unwrap()
