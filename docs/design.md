@@ -35,8 +35,11 @@ Decide details from these.
 
 - Follows the system appearance (light and dark) and the user's accent color.
 - System semantic colors only; no custom badges or pills.
-- SF Pro at macOS sizes (body 13 pt, small 11 pt); transcripts and code in
-  SF Mono (12 pt). These are the default text size; View > Make Text
+- SF Pro at macOS sizes (body 13 pt, small 11 pt) for everything written
+  to be read: the user's messages, replies, thinking, dialogs and a tool
+  call's stated description; SF Mono (12 pt) where the exact characters
+  matter: tool names, commands, paths, arguments, results, diffs,
+  notices, raw JSON, logs and code in replies. These are the default text size; View > Make Text
   Bigger (⌘+ or ⌘=), Make Text Smaller (⌘-) and Make Text Normal Size (⌘0)
   scale every text role of the window together, sidebar rows and text
   fields included, in steps of a body size of 10, 11, 12, 13, 14, 15, 16,
@@ -94,7 +97,7 @@ Decide details from these.
 - **Header**: the session title with its color dot and one line of
   secondary text (host · kind · status; the id first when the session has
   a title). Renaming is in the session row's context menu.
-- **Transcript**: SF Mono. The user's messages are on an accent-tinted band.
+- **Transcript**: the fonts above. The user's messages are on an accent-tinted band.
   Thinking is dim italic. A tool call is a one-line header (tool name,
   summary, links, status) that expands to its arguments and result on a
   click. When a tool result carries exactly one link (`details.links`),
