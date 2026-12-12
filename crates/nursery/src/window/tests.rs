@@ -2281,6 +2281,37 @@ fn dialogs_answer_with_their_own_fields(cx: &mut TestAppContext) {
     settle(cx, &view, "answered", |v, _| {
         v.data()["session"]["needs_attention"] == false
     });
+    // A hot reload changes what Return in a field there already does (its
+    // text stays).
+    fake.output(
+        &json!({"type": "extension_ui_request", "id": "i2", "method": "input", "title": "Again?"}),
+    );
+    settle(cx, &view, "the new field", |v, _| v.item_inputs.len() == 4);
+    let (element, again) = field(cx, "i2");
+    cx.update(|window, cx| again.update(cx, |s, cx| s.set_value("kept", window, cx)));
+    let reloaded = nursery_core::ui::DEFAULT_DEFINITION.replace(
+        r#""submit": { "name": "answer_dialog", "value": "{{ $.input.ext-text }}" }"#,
+        r#""submit": { "name": "answer_dialog", "cancelled": true }"#,
+    );
+    assert_ne!(reloaded, nursery_core::ui::DEFAULT_DEFINITION);
+    let definition = nursery_core::ui::check(&reloaded).definition.unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_definition(definition, Vec::new(), window, cx);
+            v.submit_item(&element, window, cx)
+        })
+    });
+    assert_eq!(
+        cx.update(|_, cx| again.read(cx).value().to_string()),
+        "kept"
+    );
+    settle(cx, &view, "the reloaded submit", |_, _| {
+        fake.log(|l| {
+            l.writes.iter().any(|w| {
+                *w == json!({"type": "extension_ui_response", "id": "i2", "cancelled": true})
+            })
+        })
+    });
     // Another session: its items, and their fields, go.
     action(
         cx,

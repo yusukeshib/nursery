@@ -357,7 +357,7 @@ fn dialogs_asked_before_attaching_are_answered() {
                 .updates
                 .iter()
                 .find_map(|u| match u {
-                    Update::Dialogs(d) => Some(d.len()),
+                    Update::Dialogs(d) => Some(d.open.len()),
                     _ => None,
                 })
                 .expect("the dialogs from before the offset");
@@ -402,12 +402,106 @@ fn dialogs_asked_before_attaching_are_answered() {
                 .updates
                 .iter()
                 .filter_map(|u| match u {
-                    Update::Dialogs(d) => Some(d.len()),
+                    Update::Dialogs(d) => Some(d.open.len()),
                     _ => None,
                 })
                 .collect();
             assert_eq!(found, [0]);
             assert!(dialogs(&third.transcript).is_empty());
+        })
+    });
+    futures::executor::block_on(cli.kill(&session)).expect("kill fake pi");
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}
+
+/// A dialog asked before attaching is found however many clients opened
+/// the session since: each open adds a `get_messages` response holding
+/// the whole conversation (one line, here 700 KB) after it, which the scan
+/// of the output before the offset reads past. Each client is a fresh
+/// driver, as after an app restart.
+#[test]
+fn dialogs_asked_before_large_snapshots_are_found() {
+    if !babysit_available() {
+        assert!(
+            std::env::var_os("NURSERY_REQUIRE_BABYSIT").is_none(),
+            "babysit is required but not found"
+        );
+        eprintln!("skipping: babysit not found");
+        return;
+    }
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_pi.py");
+    let cli = CliTransport::new();
+    let session = futures::executor::block_on(cli.run(&RunSpec {
+        host: "local".into(),
+        namespace: "nursery-test".into(),
+        cwd: None,
+        command: vec!["python3".into(), "-u".into(), script.into()],
+    }))
+    .expect("start fake pi");
+    let result = std::panic::catch_unwind(|| {
+        futures::executor::block_on(async {
+            // 1. A large conversation, then a dialog nobody answers.
+            let mut asked = false;
+            client(&cli, session.clone(), |run, send| {
+                let synced = run
+                    .updates
+                    .iter()
+                    .any(|u| matches!(u, Update::Reset { .. }));
+                if synced && !asked {
+                    asked = true;
+                    send.push(command::prompt("/big 700000", None));
+                    send.push(command::prompt("/ask confirm", None));
+                }
+                dialogs(&run.transcript).len() == 1
+            })
+            .await;
+
+            // 2.-4. Each later client finds it pending, after the previous
+            // clients' snapshots; the last one answers it.
+            for n in 0..3 {
+                let last = n == 2;
+                let mut answered = false;
+                let run = client(&cli, session.clone(), |run, send| {
+                    let reported = run.updates.iter().any(|u| matches!(u, Update::Dialogs(_)));
+                    if !last {
+                        return reported;
+                    }
+                    if reported && !answered && dialogs(&run.transcript).iter().any(|d| d.2) {
+                        answered = true;
+                        send.push(command::extension_ui_response(
+                            "ask-confirm-0",
+                            &DialogAnswer::Confirmed(false),
+                        ));
+                    }
+                    fake_answers(run).len() == 1
+                })
+                .await;
+                let found: Vec<String> = run
+                    .updates
+                    .iter()
+                    .filter_map(|u| match u {
+                        Update::Dialogs(d) => Some(d.open.iter().map(|d| d.id().to_owned())),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                assert_eq!(found, ["ask-confirm-0"], "client {}", n + 2);
+                if last {
+                    assert_eq!(
+                        fake_answers(&run),
+                        [serde_json::json!({"type": "extension_ui_response",
+                            "id": "ask-confirm-0", "confirmed": false})]
+                    );
+                }
+            }
+            let status = cli.status(&session).await.expect("status");
+            assert!(
+                status.output_bytes > 3 * 700_000,
+                "three snapshots follow the dialog: {}",
+                status.output_bytes
+            );
         })
     });
     futures::executor::block_on(cli.kill(&session)).expect("kill fake pi");

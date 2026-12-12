@@ -15,7 +15,7 @@
 pub mod data;
 pub mod preview;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use schemars::JsonSchema;
@@ -144,16 +144,27 @@ pub enum ItemBody {
         method: String,
         raw: Value,
         /// How it ended, once it has: how we answered (`cancelled`,
-        /// `confirmed: true`, `answered: <value>`), `closed` (the run
+        /// `confirmed: true`, `answered: <value>`), `closed` (its run
         /// settled or the session ended, so pi no longer waits) or `timed
         /// out`. `None` while it is pending.
         response: Option<String>,
+        /// Asked inside a run (after its `agent_start`, before its
+        /// `agent_settled`): that run settles only once pi no longer waits
+        /// for it. A dialog of an extension command (which runs outside any
+        /// run) is not.
+        in_run: bool,
         /// A dialog with a `timeout`: the latest time (milliseconds since
-        /// the epoch) at which pi has resolved it on its own. The request
-        /// carries no time, so this is its timeout after the first moment
-        /// known to follow it: the first `message_start` after it (its
-        /// `timestamp`), or when nursery saw it ([`Transcript::stamp_dialogs`]).
+        /// the epoch, by nursery's clock) at which pi has resolved it on its
+        /// own: its timeout, less the time known to have passed since it
+        /// (`elapsed`), after nursery saw it ([`Transcript::stamp_dialogs`]).
+        /// pi's own timestamps are never compared with nursery's clock.
         expires_at: Option<u64>,
+        /// The `timestamp` of the first `message_start` after it (pi's
+        /// clock), and the time (milliseconds) known to have passed since
+        /// it: the latest such timestamp less the first. A dialog whose
+        /// `elapsed` reaches its timeout has timed out.
+        followed_at: Option<u64>,
+        elapsed: u64,
     },
     /// Records shown as JSON. Consecutive unknown records of the same type
     /// are grouped: `records` holds all of them, in order.
@@ -395,37 +406,43 @@ impl Transcript {
     pub fn session_ended(&mut self) {
         self.settle();
         self.queue = Queue::default();
-        self.close_dialogs("closed");
+        self.close_dialogs(|_| true);
     }
 
-    /// Every pending dialog ends with `how` (pi no longer waits for it).
-    fn close_dialogs(&mut self, how: &str) {
+    /// The pending dialogs `which` selects end as `closed` (pi no longer
+    /// waits for them).
+    fn close_dialogs(&mut self, which: impl Fn(bool) -> bool) {
         for item in &mut self.items {
-            if let ItemBody::ExtensionDialog { response, .. } = &mut item.body
+            if let ItemBody::ExtensionDialog {
+                response, in_run, ..
+            } = &mut item.body
                 && response.is_none()
+                && which(*in_run)
             {
-                *response = Some(how.to_owned());
+                *response = Some("closed".to_owned());
                 item.rev = next_rev();
             }
         }
     }
 
-    /// A moment (milliseconds since the epoch) that follows every pending
-    /// dialog: each one with a `timeout` has been resolved by pi by then
-    /// plus its timeout.
+    /// A message started at `at` (pi's clock): the time pi's own messages
+    /// show passing since a pending dialog counts towards its timeout, and
+    /// one whose timeout passed that way has timed out.
     fn dialogs_followed_at(&mut self, at: u64) {
         for item in &mut self.items {
             if let ItemBody::ExtensionDialog {
                 raw,
-                response: None,
-                expires_at,
+                response: response @ None,
+                followed_at,
+                elapsed,
                 ..
             } = &mut item.body
                 && let Some(timeout) = dialog_timeout(raw)
             {
-                let bound = at.saturating_add(timeout);
-                if expires_at.is_none_or(|e| bound < e) {
-                    *expires_at = Some(bound);
+                let first = *followed_at.get_or_insert(at);
+                *elapsed = (*elapsed).max(at.saturating_sub(first));
+                if *elapsed >= timeout {
+                    *response = Some("timed out".to_owned());
                     item.rev = next_rev();
                 }
             }
@@ -433,21 +450,23 @@ impl Transcript {
     }
 
     /// Nursery sees the pending dialogs now (`now`, milliseconds since the
-    /// epoch): a dialog with a `timeout` and no bound yet expires at the
-    /// latest after its timeout from now. The engine calls this after
-    /// applying output, so a dialog that arrives live expires when pi
-    /// resolves it.
+    /// epoch, nursery's clock): a dialog with a `timeout` and no bound yet
+    /// expires at the latest after its timeout (less the time known to
+    /// have passed since it) from now. The engine calls this after applying
+    /// output, so a dialog that arrives live expires when pi resolves it,
+    /// whatever pi's clock says.
     pub fn stamp_dialogs(&mut self, now: u64) {
         for item in &mut self.items {
             if let ItemBody::ExtensionDialog {
                 raw,
                 response: None,
                 expires_at: expires_at @ None,
+                elapsed,
                 ..
             } = &mut item.body
                 && let Some(timeout) = dialog_timeout(raw)
             {
-                *expires_at = Some(now.saturating_add(timeout));
+                *expires_at = Some(now.saturating_add(timeout.saturating_sub(*elapsed)));
                 item.rev = next_rev();
             }
         }
@@ -483,25 +502,6 @@ impl Transcript {
             .any(|i| matches!(i.body, ItemBody::ExtensionDialog { response: None, .. }))
     }
 
-    /// When every pending dialog has been resolved by pi on its own at the
-    /// latest (its timeout), or `None` when one has no timeout (or none is
-    /// pending).
-    pub fn pending_dialogs_expire_at(&self) -> Option<u64> {
-        let mut latest = None;
-        for i in &self.items {
-            if let ItemBody::ExtensionDialog {
-                response: None,
-                expires_at,
-                ..
-            } = &i.body
-            {
-                let at = (*expires_at)?;
-                latest = Some(latest.map_or(at, |l: u64| l.max(at)));
-            }
-        }
-        latest
-    }
-
     /// The dialog `request_id`: its method and whether it is pending.
     pub fn dialog(&self, request_id: &str) -> Option<(&str, bool)> {
         self.items.iter().rev().find_map(|i| match &i.body {
@@ -516,7 +516,8 @@ impl Transcript {
     }
 
     /// Adds the dialogs found open in the output before the snapshot (see
-    /// [`open_dialogs`]) that the transcript does not show yet.
+    /// [`scan_dialogs`]), or kept from an earlier visit, that the
+    /// transcript does not show yet.
     pub fn add_open_dialogs(&mut self, dialogs: &[OpenDialog]) {
         for d in dialogs {
             let record = Record::from_value(d.record.clone());
@@ -531,9 +532,36 @@ impl Transcript {
                 method: req.method.clone(),
                 raw: d.record.clone(),
                 response: None,
+                in_run: d.in_run,
                 expires_at: d.expires_at,
+                followed_at: None,
+                elapsed: d.elapsed,
             });
         }
+    }
+
+    /// The pending dialogs, to show again when the session is opened again
+    /// (see [`DialogScan::restore`]).
+    pub fn pending_dialogs(&self) -> Vec<OpenDialog> {
+        self.items
+            .iter()
+            .filter_map(|i| match &i.body {
+                ItemBody::ExtensionDialog {
+                    raw,
+                    response: None,
+                    in_run,
+                    expires_at,
+                    elapsed,
+                    ..
+                } => Some(OpenDialog {
+                    record: raw.clone(),
+                    in_run: *in_run,
+                    elapsed: *elapsed,
+                    expires_at: *expires_at,
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Records that we answered an extension dialog. Returns false when no
@@ -928,7 +956,10 @@ impl Transcript {
                     method: req.method.clone(),
                     raw: raw.clone(),
                     response: None,
+                    in_run: self.streaming,
                     expires_at: None,
+                    followed_at: None,
+                    elapsed: 0,
                 });
             }
             _ => self.push_raw(raw.clone(), "unknown extension UI method"),
@@ -1043,11 +1074,12 @@ pub fn apply(t: &mut Transcript, line: &Line) {
         }
         Kind::AgentStart => t.streaming = true,
         Kind::AgentSettled { aborted } => {
-            t.settle();
             // pi settles a run once nothing of it waits, its extensions'
-            // dialogs included: a dialog still pending here was answered
-            // elsewhere, timed out or was aborted.
-            t.close_dialogs("closed");
+            // dialogs included: a dialog of this run still pending here was
+            // answered elsewhere, timed out or was aborted. Dialogs asked
+            // outside it (an extension command's) may still wait.
+            t.settle();
+            t.close_dialogs(|in_run| in_run);
             if *aborted {
                 t.push_notice(NoticeLevel::Info, "aborted");
             }
@@ -1097,24 +1129,71 @@ fn message_time(raw: &Value) -> Option<u64> {
     raw.get("message")?.get("timestamp")?.as_u64()
 }
 
-/// A dialog request found in the output before a snapshot, which may still
-/// wait for its answer (see [`open_dialogs`]).
+/// A dialog request which may still wait for its answer: found in the
+/// output before a snapshot (see [`scan_dialogs`]), or kept by the engine
+/// from an earlier visit ([`Transcript::pending_dialogs`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenDialog {
     /// The `extension_ui_request` record.
     pub record: Value,
-    /// See [`ItemBody::ExtensionDialog`]'s `expires_at`.
+    /// See [`ItemBody::ExtensionDialog`]'s `in_run`.
+    pub in_run: bool,
+    /// See [`ItemBody::ExtensionDialog`]'s `elapsed`.
+    pub elapsed: u64,
+    /// See [`ItemBody::ExtensionDialog`]'s `expires_at` (nursery's clock;
+    /// `None` until nursery saw it).
     pub expires_at: Option<u64>,
 }
 
-/// What of `line` decides which dialogs [`open_dialogs`] leaves open: a
-/// dialog request, `agent_settled`, or a `message_start` with its time
-/// (its message left out). `None` for any other line.
+impl OpenDialog {
+    /// The request id.
+    pub fn id(&self) -> &str {
+        self.record.get("id").and_then(Value::as_str).unwrap_or("")
+    }
+}
+
+/// What some output (the end of the output before a snapshot, through to
+/// when it is reported) says about dialogs.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DialogScan {
+    /// The dialogs it leaves open.
+    pub open: Vec<OpenDialog>,
+    /// The ids of every dialog asked in it, open or not.
+    pub asked: HashSet<String>,
+    /// A run settled in it.
+    pub settled: bool,
+}
+
+impl DialogScan {
+    /// Adds `kept`, dialogs left pending in an earlier visit of the
+    /// session, before the open ones, unless this output decides them
+    /// (one it asked is open only when it says so) or closes them: they
+    /// were asked before any of it, so a run settling in it is theirs
+    /// when they were asked in a run.
+    pub fn restore(&mut self, kept: Vec<OpenDialog>) {
+        let mut earlier = Vec::new();
+        for d in kept {
+            if !self.asked.contains(d.id()) {
+                if !(d.in_run && self.settled) {
+                    earlier.push(d);
+                }
+            } else if let Some(open) = self.open.iter_mut().find(|o| o.id() == d.id()) {
+                // Nursery's own bound, from when it first saw it, holds.
+                open.expires_at = open.expires_at.or(d.expires_at);
+            }
+        }
+        self.open.splice(0..0, earlier);
+    }
+}
+
+/// What of `line` decides which dialogs [`scan_dialogs`] leaves open: a
+/// dialog request, `agent_start`, `agent_settled`, or a `message_start`
+/// with its time (its message left out). `None` for any other line.
 pub fn dialog_mark(line: &Line) -> Option<Line> {
     let Line::Json(r) = line else { return None };
     match &r.kind {
         Kind::ExtensionUiRequest(req) if req.is_dialog() => Some(line.clone()),
-        Kind::AgentSettled { .. } => Some(line.clone()),
+        Kind::AgentStart | Kind::AgentSettled { .. } => Some(line.clone()),
         Kind::MessageStart(_) => {
             let at = message_time(&r.raw)?;
             let v = json!({"type": "message_start",
@@ -1125,34 +1204,47 @@ pub fn dialog_mark(line: &Line) -> Option<Line> {
     }
 }
 
-/// The dialogs `lines` (output in order, e.g. the end of the output
-/// before a snapshot) leave open, by the transcript's own rules: a dialog
-/// followed by `agent_settled` was resolved (pi settles a run only once
-/// nothing of it waits), and one with a `timeout` expires at the latest
-/// after its timeout from the first `message_start` after it. pi does not
-/// say when another client answered a dialog outside a run.
-pub fn open_dialogs<'a>(lines: impl IntoIterator<Item = &'a Line>) -> Vec<OpenDialog> {
+/// What `lines` (output in order, e.g. the end of the output before a
+/// snapshot) say about dialogs, by the transcript's own rules: a dialog
+/// asked inside a run (after its `agent_start`) was resolved once that run
+/// settles (pi settles a run only once nothing of it waits), and one with
+/// a `timeout` has timed out once pi's messages show that much time passing
+/// after it. A dialog asked outside a run (an extension command's) stays
+/// open: pi does not say when another client answered it.
+///
+/// `streaming`: whether a run is active at the end of `lines` (pi's
+/// `isStreaming`). Whether the first lines are inside a run is known from
+/// the first `agent_start` (no) or `agent_settled` (yes) in them, or, with
+/// neither, from `streaming`.
+pub fn scan_dialogs<'a>(lines: impl IntoIterator<Item = &'a Line>, streaming: bool) -> DialogScan {
+    let marks: Vec<Line> = lines.into_iter().filter_map(dialog_mark).collect();
     let mut t = Transcript::new();
-    for line in lines {
-        if let Some(mark) = dialog_mark(line) {
-            apply(&mut t, &mark);
-        }
-    }
-    t.items
-        .into_iter()
-        .filter_map(|i| match i.body {
-            ItemBody::ExtensionDialog {
-                raw,
-                response: None,
-                expires_at,
-                ..
-            } => Some(OpenDialog {
-                record: raw,
-                expires_at,
-            }),
-            _ => None,
+    t.streaming = marks
+        .iter()
+        .find_map(|m| match m {
+            Line::Json(r) => match r.kind {
+                Kind::AgentStart => Some(false),
+                Kind::AgentSettled { .. } => Some(true),
+                _ => None,
+            },
+            Line::Text(_) => None,
         })
-        .collect()
+        .unwrap_or(streaming);
+    let mut scan = DialogScan::default();
+    for mark in &marks {
+        if let Line::Json(r) = mark {
+            match &r.kind {
+                Kind::ExtensionUiRequest(req) => {
+                    scan.asked.insert(req.id.clone());
+                }
+                Kind::AgentSettled { .. } => scan.settled = true,
+                _ => {}
+            }
+        }
+        apply(&mut t, mark);
+    }
+    scan.open = t.pending_dialogs();
+    scan
 }
 
 /// A `compaction_end` event of a compaction that happened (not aborted,

@@ -1316,9 +1316,12 @@ fn footer_line_orders_stats_statuses_and_one_line_widgets_like_pi() {
     );
 }
 
-/// A pending dialog closes when its run settles or the session ends; one
-/// with a timeout expires at the latest that long after the first message
-/// that followed it, or after nursery saw it.
+/// A pending dialog asked inside a run closes when that run settles, any
+/// one when the session ends; an extension command's dialog (asked outside
+/// a run) outlives runs. One with a timeout times out once pi's messages
+/// show that much time passing after it, or that long (less what they
+/// showed) after nursery saw it; pi's timestamps are never compared with
+/// nursery's clock.
 #[test]
 fn dialogs_close_and_expire() {
     let request = |id: &str, extra: Value| {
@@ -1335,25 +1338,9 @@ fn dialogs_close_and_expire() {
             "timestamp": at}}),
         )
     };
+    let start = || line(json!({"type": "agent_start"}));
+    let settled = || line(json!({"type": "agent_settled", "aborted": false}));
     let state = |t: &Transcript, id: &str| t.dialog(id).map(|(_, pending)| pending);
-    let mut t = replay(&[
-        request("a", json!({})),
-        request("b", json!({"timeout": 5000})),
-        line(json!({"type": "agent_settled", "aborted": false})),
-        request("c", json!({"timeout": 5000})),
-        message_at(1_000),
-        request("d", json!({"timeout": 5000})),
-        request("e", json!({})),
-    ]);
-    assert_eq!(state(&t, "a"), Some(false));
-    assert_eq!(state(&t, "b"), Some(false));
-    assert!(t.has_pending_dialog());
-    // c: bounded by the message after it; d: not yet seen.
-    assert_eq!(t.pending_dialogs_expire_at(), None, "e has no timeout");
-    assert_eq!(t.expire_dialogs(5_999), Some(6_000));
-    t.stamp_dialogs(10_000);
-    assert_eq!(t.expire_dialogs(6_000), Some(15_000));
-    assert_eq!(state(&t, "c"), Some(false));
     let value = |t: &Transcript, id: &str| {
         t.items
             .iter()
@@ -1362,22 +1349,60 @@ fn dialogs_close_and_expire() {
             .find(|v| v["request_id"] == id)
             .unwrap()
     };
+    let mut t = replay(&[
+        start(),
+        request("a", json!({})),
+        request("b", json!({"timeout": 5000})),
+        settled(),
+        // Extension commands' dialogs, outside any run.
+        request("c", json!({"timeout": 5000})),
+        message_at(1_000),
+        request("d", json!({"timeout": 5000})),
+        request("e", json!({})),
+        message_at(4_000),
+        // Another run starts and settles: c, d and e are not its.
+        start(),
+        settled(),
+    ]);
+    assert_eq!(value(&t, "a")["response"], "closed");
+    assert_eq!(value(&t, "b")["response"], "closed");
+    assert_eq!(state(&t, "c"), Some(true));
+    assert_eq!(state(&t, "d"), Some(true));
+    assert_eq!(state(&t, "e"), Some(true));
+    // pi's messages show 5 s passing after c (1 000 → 6 000): it timed out.
+    apply(&mut t, &message_at(6_000));
     assert_eq!(value(&t, "c")["response"], "timed out");
-    assert_eq!(value(&t, "d")["pending"], true);
+    assert_eq!(state(&t, "d"), Some(true), "only 2 s after d");
+    // Seen by nursery at 10 000 (its clock): d's 5 s less the 2 s known
+    // to have passed.
+    t.stamp_dialogs(10_000);
+    assert_eq!(t.expire_dialogs(12_999), Some(13_000));
     // Seen later again: the bound stays.
     t.stamp_dialogs(20_000);
-    assert_eq!(t.expire_dialogs(14_999), Some(15_000));
-    assert_eq!(t.expire_dialogs(15_000), None, "only e is left");
+    assert_eq!(t.expire_dialogs(13_000), None, "only e is left");
     assert_eq!(value(&t, "d")["response"], "timed out");
+
+    // A dialog arriving live expires by nursery's clock, whatever pi's
+    // clock says (one message far ahead or behind proves nothing).
+    apply(&mut t, &request("f", json!({"timeout": 5000})));
+    t.stamp_dialogs(100_000);
+    apply(&mut t, &message_at(u64::MAX / 2));
+    apply(&mut t, &message_at(1));
+    assert_eq!(t.expire_dialogs(104_999), Some(105_000));
+    assert_eq!(state(&t, "f"), Some(true));
+    assert_eq!(t.expire_dialogs(105_000), None);
+
     t.session_ended();
     assert_eq!(value(&t, "e")["response"], "closed");
     assert!(!t.has_pending_dialog());
 }
 
-/// [`open_dialogs`] applies the same rules to the output before a
-/// snapshot, and [`Transcript::add_open_dialogs`] adds each one once.
+/// [`scan_dialogs`] applies the same rules to the output before a
+/// snapshot, [`Transcript::add_open_dialogs`] adds each one once, and
+/// [`DialogScan::restore`] adds those kept from an earlier visit unless the
+/// scan decides or closes them.
 #[test]
-fn open_dialogs_of_earlier_output() {
+fn scan_dialogs_of_earlier_output() {
     let request = |id: &str, method: &str| {
         line(
             json!({"type": "extension_ui_request", "id": id, "method": method,
@@ -1385,6 +1410,7 @@ fn open_dialogs_of_earlier_output() {
         )
     };
     let lines = [
+        line(json!({"type": "agent_start"})),
         request("answered", "select"),
         line(json!({"type": "agent_settled", "aborted": false})),
         request("open", "input"),
@@ -1396,21 +1422,48 @@ fn open_dialogs_of_earlier_output() {
             json!({"type": "message_start", "message": {"role": "assistant",
             "content": [{"type": "text", "text": "big"}], "timestamp": 7}}),
         ),
+        line(json!({"type": "message_start", "message": {"role": "user",
+            "content": "x", "timestamp": 1_007}})),
     ];
-    let open = open_dialogs(&lines);
-    assert_eq!(open.len(), 1);
-    assert_eq!(open[0].record["id"], "open");
-    assert_eq!(open[0].expires_at, Some(5_007));
+    let mut scan = scan_dialogs(&lines, false);
+    assert_eq!(scan.open.len(), 1);
+    assert_eq!(scan.open[0].id(), "open");
+    assert!(!scan.open[0].in_run);
+    assert_eq!(scan.open[0].elapsed, 1_000);
+    assert_eq!(scan.open[0].expires_at, None, "not seen by nursery yet");
+    assert!(scan.settled);
+    let mut asked: Vec<&str> = scan.asked.iter().map(String::as_str).collect();
+    asked.sort();
+    assert_eq!(asked, ["answered", "open"]);
     // Marks keep only what decides it (no message content).
-    let mark = dialog_mark(&lines[4]).unwrap();
+    let mark = dialog_mark(&lines[5]).unwrap();
     let Line::Json(r) = &mark else { panic!() };
     assert_eq!(r.raw["message"]["timestamp"], 7);
     assert!(r.raw["message"]["content"].as_str().is_some());
-    assert!(dialog_mark(&lines[3]).is_none());
+    assert!(dialog_mark(&lines[4]).is_none());
+
+    // Kept from an earlier visit: one asked outside a run stays, one asked
+    // in a run is closed by the run settling in the scan, and the scan
+    // decides those it asked (keeping nursery's own bound).
+    let kept = |id: &str, in_run: bool, expires_at: Option<u64>| OpenDialog {
+        record: json!({"type": "extension_ui_request", "id": id, "method": "confirm",
+            "title": "?"}),
+        in_run,
+        elapsed: 0,
+        expires_at,
+    };
+    scan.restore(vec![
+        kept("command", false, None),
+        kept("run", true, None),
+        kept("answered", false, None),
+        kept("open", false, Some(3_000)),
+    ]);
+    let open: Vec<(&str, Option<u64>)> = scan.open.iter().map(|d| (d.id(), d.expires_at)).collect();
+    assert_eq!(open, [("command", None), ("open", Some(3_000))]);
 
     let mut t = Transcript::new();
-    t.add_open_dialogs(&open);
-    t.add_open_dialogs(&open);
+    t.add_open_dialogs(&scan.open);
+    t.add_open_dialogs(&scan.open);
     let shown: Vec<_> = t
         .items
         .iter()
@@ -1421,7 +1474,27 @@ fn open_dialogs_of_earlier_output() {
             _ => None,
         })
         .collect();
-    assert_eq!(shown, [("open".to_owned(), "input".to_owned())]);
-    assert_eq!(t.expire_dialogs(5_007), None);
-    assert!(!t.has_pending_dialog());
+    assert_eq!(
+        shown,
+        [
+            ("command".to_owned(), "confirm".to_owned()),
+            ("open".to_owned(), "input".to_owned())
+        ]
+    );
+    assert_eq!(t.pending_dialogs(), scan.open);
+    // Seen now: 5 s less the 1 s pi's messages showed (nursery's own
+    // bound for `open` holds).
+    t.stamp_dialogs(10_000);
+    assert_eq!(t.expire_dialogs(2_999), Some(3_000));
+    assert_eq!(t.expire_dialogs(3_000), None);
+    assert!(
+        t.has_pending_dialog(),
+        "the command's dialog has no timeout"
+    );
+
+    // Without a boundary in the scan, whether a run was active comes from
+    // pi's state.
+    let only = [request("x", "confirm")];
+    assert!(scan_dialogs(&only, true).open[0].in_run);
+    assert!(!scan_dialogs(&only, false).open[0].in_run);
 }

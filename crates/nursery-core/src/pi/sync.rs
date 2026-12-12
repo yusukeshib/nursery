@@ -12,14 +12,19 @@
 //!    sent again on the same attachment; when that goes unanswered too, the
 //!    driver attaches again (step 6).
 //! 4. The snapshot has no extension dialogs, and pi may still wait for one
-//!    it asked before we synced. Meanwhile the last [`DIALOG_SCAN_BYTES`]
-//!    before O are read (`babysit log`, read-only, alongside the attach);
-//!    the dialogs that they and the lines dropped before the snapshot leave
-//!    open ([`open_dialogs`]) follow the snapshot as [`Update::Dialogs`].
-//!    A run that settled after the snapshot resolved them all.
-//!    pi does not say when another client answered a dialog outside a
-//!    run, so such a dialog shows as pending until it times out or is
-//!    answered here.
+//!    it asked before we synced. Meanwhile the output before O is read
+//!    backwards in growing chunks (`babysit log`, read-only, alongside the
+//!    attach; [`scan_before`]) until it holds [`DIALOG_SCAN_BYTES`] of lines
+//!    other than command responses (one `get_messages` response holds the
+//!    whole conversation, megabytes, and every client's open adds one), at
+//!    most [`DIALOG_SCAN_MAX_BYTES`]. What it, the lines dropped before the
+//!    snapshot and the lines after it until then say about dialogs
+//!    ([`scan_dialogs`]) follows the snapshot as [`Update::Dialogs`]: a
+//!    dialog asked in a run is resolved once that run settles. pi does not
+//!    say when another client answered a dialog outside a run, so such a
+//!    dialog shows as pending until it times out, is answered here or the
+//!    session ends. (The engine also keeps the dialogs a session left
+//!    pending, see [`DialogScan::restore`].)
 //! 5. A `message_update` for a run already streaming creates a placeholder
 //!    (see the reducer).
 //! 6. When the attach ends while the session still runs, attach again from
@@ -58,8 +63,8 @@ use futures::future::{Either, FutureExt as _, LocalBoxFuture, select};
 use futures::{AsyncWriteExt, StreamExt, pin_mut};
 use serde_json::Value;
 
-use crate::framing::{Frame, Framer};
-use crate::pi::reducer::{NoticeLevel, OpenDialog, Transcript, apply, dialog_mark, open_dialogs};
+use crate::framing::Framer;
+use crate::pi::reducer::{DialogScan, NoticeLevel, Transcript, apply, dialog_mark, scan_dialogs};
 use crate::pi::rpc::{Kind, Line, command};
 use crate::tail::fetch_earlier;
 use crate::transport::{SessionRef, SessionState, SessionStatus, Transport};
@@ -92,7 +97,7 @@ pub enum Update {
     /// Dialogs asked before the snapshot that pi may still wait for (see
     /// step 4 above; sent once, possibly empty); added unless the
     /// transcript shows them already.
-    Dialogs(Vec<OpenDialog>),
+    Dialogs(DialogScan),
     /// A line to apply after sync.
     Line(Line),
     /// A read-only transcript's line as read (a [`crate::framing::Frame`]'s
@@ -134,7 +139,7 @@ impl Update {
     pub fn apply_to(&self, t: &mut Transcript) {
         match self {
             Update::Reset { messages } => t.reset_from_messages(messages),
-            Update::Dialogs(dialogs) => t.add_open_dialogs(dialogs),
+            Update::Dialogs(scan) => t.add_open_dialogs(&scan.open),
             Update::Line(line) => apply(t, line),
             Update::Frame { bytes, start } => {
                 t.set_source(line_source(*start));
@@ -261,13 +266,15 @@ pub struct SyncState {
     /// Long responses to other clients skipped without parsing them (see
     /// [`SyncState::on_frame`]).
     pub skipped: u64,
-    /// What of the lines dropped before the snapshot decides which dialogs
-    /// are open ([`dialog_mark`]).
+    /// What of the lines read before the open dialogs were reported decides
+    /// which dialogs are open ([`dialog_mark`]): those dropped before the
+    /// snapshot and those after it.
     presync: Vec<Line>,
     /// The same of the output before O, once read (see step 4).
     window: Option<Vec<Line>>,
-    /// A run settled after the snapshot: no earlier dialog waits.
-    settled_since_sync: bool,
+    /// pi's `isStreaming` in our first `get_state` answer: whether a run
+    /// was active at the snapshot.
+    streaming: bool,
     /// The open dialogs were reported.
     dialogs_done: bool,
 }
@@ -297,21 +304,16 @@ impl SyncState {
             skipped: 0,
             presync: Vec::new(),
             window: None,
-            settled_since_sync: false,
+            streaming: false,
             dialogs_done: false,
         }
     }
 
-    /// The output before O was read (`frames`; `None`: it could not be).
-    /// Returns the open dialogs when they are due now (see
-    /// [`Self::open_dialogs`]).
-    pub fn window_read(&mut self, frames: Option<Vec<Frame>>) -> Option<Update> {
-        let marks = frames
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|f| dialog_mark(&Line::parse(&f.bytes)))
-            .collect();
-        self.window = Some(marks);
+    /// The output before O was read: its [`dialog_mark`]s, in order
+    /// (`None`: it could not be). Returns the open dialogs when they are
+    /// due now (see [`Self::open_dialogs`]).
+    pub fn window_read(&mut self, marks: Option<Vec<Line>>) -> Option<Update> {
+        self.window = Some(marks.unwrap_or_default());
         self.open_dialogs()
     }
 
@@ -322,15 +324,13 @@ impl SyncState {
         if !self.synced || self.dialogs_done {
             return None;
         }
-        let window = self.window.as_ref()?;
+        let window = self.window.take()?;
         self.dialogs_done = true;
-        let open = if self.settled_since_sync {
-            Vec::new()
-        } else {
-            open_dialogs(window.iter().chain(&self.presync))
-        };
-        self.presync = Vec::new();
-        Some(Update::Dialogs(open))
+        let presync = std::mem::take(&mut self.presync);
+        Some(Update::Dialogs(scan_dialogs(
+            window.iter().chain(&presync),
+            self.streaming,
+        )))
     }
 
     pub fn is_synced(&self) -> bool {
@@ -354,7 +354,7 @@ impl SyncState {
         self.synced = false;
         self.presync = Vec::new();
         self.window = None;
-        self.settled_since_sync = false;
+        self.streaming = false;
         self.dialogs_done = false;
     }
 
@@ -494,31 +494,92 @@ impl SyncState {
                     });
                 }
                 // Our own responses (get_state) apply even before sync.
-                Some(_) => return Some(Update::Line(line)),
+                Some(_) => {
+                    if !self.synced
+                        && resp.command.as_deref() == Some("get_state")
+                        && let Some(s) = resp
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("isStreaming"))
+                            .and_then(Value::as_bool)
+                    {
+                        self.streaming = s;
+                    }
+                    return Some(Update::Line(line));
+                }
                 None => {}
             }
         }
+        // Until the open dialogs are reported, what decides them is kept.
+        if !self.dialogs_done
+            && let Some(mark) = dialog_mark(&line)
+        {
+            self.presync.push(mark);
+        }
         if self.synced {
-            if let Line::Json(r) = &line
-                && matches!(r.kind, Kind::AgentSettled { .. })
-            {
-                self.settled_since_sync = true;
-            }
             Some(Update::Line(line))
         } else {
             self.dropped += 1;
-            if let Some(mark) = dialog_mark(&line) {
-                self.presync.push(mark);
-            }
             None
         }
     }
 }
 
 /// How much of the output before O is read for dialogs pi may still wait
-/// for (step 4). A dialog that waits blocks its run, so little output
-/// follows it.
-pub const DIALOG_SCAN_BYTES: u64 = 64 * 1024;
+/// for (step 4), not counting command responses: reading stops at the
+/// first line boundary past this much of other lines. A dialog that waits
+/// blocks its run, so little output follows it.
+pub const DIALOG_SCAN_BYTES: u64 = 128 * 1024;
+
+/// The most of the output before O read for dialogs, responses included.
+pub const DIALOG_SCAN_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The first chunk read backwards for dialogs; each next one is twice as
+/// large, up to [`DIALOG_SCAN_MAX_CHUNK`].
+const DIALOG_SCAN_CHUNK: u64 = 64 * 1024;
+const DIALOG_SCAN_MAX_CHUNK: u64 = 4 * 1024 * 1024;
+
+/// The [`dialog_mark`]s of the output before `until` (step 4), in order:
+/// read backwards in chunks, each [`fetch_earlier`] reading the whole lines
+/// that start in it, until [`DIALOG_SCAN_BYTES`] of lines other than
+/// command responses (`type: "response"`) were read, about
+/// [`DIALOG_SCAN_MAX_BYTES`] in all were, or the output's start.
+pub async fn scan_before<T: Transport>(
+    transport: &T,
+    session: &SessionRef,
+    until: u64,
+) -> Result<Vec<Line>> {
+    // Newest first.
+    let mut chunks: Vec<Vec<Line>> = Vec::new();
+    let mut until = until;
+    let mut counted = 0u64;
+    let mut read = 0u64;
+    let mut step = DIALOG_SCAN_CHUNK;
+    while until > 0 && counted < DIALOG_SCAN_BYTES && read < DIALOG_SCAN_MAX_BYTES {
+        let from = until.saturating_sub(step);
+        let frames = fetch_earlier(transport, session, from, until).await?;
+        let lengths: u64 = frames.iter().map(|f| f.bytes.len() as u64).sum();
+        read += lengths.max(until - from);
+        let mut marks = Vec::new();
+        for f in &frames {
+            // A response is told from its first keys, without parsing it.
+            if response_id(&f.bytes).is_some() {
+                continue;
+            }
+            let line = Line::parse(&f.bytes);
+            if !matches!(&line, Line::Json(r) if matches!(r.kind, Kind::Response(_))) {
+                counted += f.bytes.len() as u64;
+            }
+            marks.extend(dialog_mark(&line));
+        }
+        chunks.push(marks);
+        // A chunk inside one long line has no line of its own: the next
+        // one reads that line whole.
+        until = frames.first().map_or(from, |f| f.start);
+        step = (step * 2).min(DIALOG_SCAN_MAX_CHUNK);
+    }
+    Ok(chunks.into_iter().rev().flatten().collect())
+}
 
 /// Lines at least this long are checked for another client's response
 /// before they are parsed (see [`SyncState::on_frame`]).
@@ -781,23 +842,20 @@ enum Event {
     Unanswered,
     /// The `status` checking a resumed transcript's offset.
     Checked(Result<SessionStatus>),
-    /// The output before O was read (step 4); `None`: it could not be.
-    Scanned(Option<Vec<Frame>>),
+    /// The output before O was read (step 4): its dialog marks; `None`: it
+    /// could not be.
+    Scanned(Option<Vec<Line>>),
 }
 
 /// Reads the output before `open_at` for the dialogs pi may still wait
-/// for (step 4); `None` when it could not be read.
-async fn scan_before<T: Transport>(
+/// for (step 4, [`scan_before`]); `None` when it could not be read.
+async fn scan_window<T: Transport>(
     transport: &T,
     session: &SessionRef,
     open_at: u64,
-) -> Option<Vec<Frame>> {
-    if open_at == 0 {
-        return Some(Vec::new());
-    }
-    let from = open_at.saturating_sub(DIALOG_SCAN_BYTES);
-    match fetch_earlier(transport, session, from, open_at).await {
-        Ok(frames) => Some(frames),
+) -> Option<Vec<Line>> {
+    match scan_before(transport, session, open_at).await {
+        Ok(marks) => Some(marks),
         Err(e) => {
             eprintln!("nursery: reading the output before attaching: {e:#}");
             None
@@ -877,7 +935,7 @@ async fn drive<T: Transport>(
     // syncing from a snapshot.
     let mut scan = resume
         .is_none()
-        .then(|| scan_before(transport, &session, framer.offset()).boxed_local());
+        .then(|| scan_window(transport, &session, framer.offset()).boxed_local());
     // Resuming until the first attachment is up.
     let mut resuming = resume.is_some();
     // Checks a resumed transcript's offset alongside its first attachment.
@@ -1022,8 +1080,8 @@ async fn drive<T: Transport>(
                         attached = false;
                     }
                 }
-                Event::Scanned(frames) => {
-                    if let Some(u) = sync.borrow_mut().window_read(frames) {
+                Event::Scanned(marks) => {
+                    if let Some(u) = sync.borrow_mut().window_read(marks) {
                         send(u);
                     }
                 }
@@ -1106,7 +1164,7 @@ async fn drive<T: Transport>(
         if let Some((at, why)) = resync {
             sync.borrow_mut().resync();
             framer = Framer::new(at);
-            scan = Some(scan_before(transport, &session, at).boxed_local());
+            scan = Some(scan_window(transport, &session, at).boxed_local());
             resuming = false;
             reconnecting = false;
             send(Update::State(ConnState::Connecting));
@@ -1220,31 +1278,34 @@ mod tests {
         assert!(a.prefix.starts_with("nursery-"));
     }
 
-    /// The dialogs of the output before O and of the lines dropped before
-    /// the snapshot follow it once both are known, without those a run
-    /// settled after; a run settling after the snapshot resolves them all.
+    /// The dialogs of the output before O, of the lines dropped before the
+    /// snapshot and of those after it until then follow the snapshot once
+    /// both are known. A run settling closes only the dialogs asked inside
+    /// it (after its `agent_start`, or before it when it was the first
+    /// boundary); an extension command's dialog stays open.
     #[test]
     fn dialogs_before_the_snapshot_follow_it() {
         let request = |id: &str| json!({"type": "extension_ui_request", "id": id, "method": "confirm", "title": "?"});
         let settled = json!({"type": "agent_settled", "aborted": false});
-        let frames = |records: &[Value]| {
+        let start = json!({"type": "agent_start"});
+        let marks = |records: &[Value]| {
             records
                 .iter()
-                .map(|r| Frame {
-                    start: 0,
-                    end: 0,
-                    bytes: r.to_string().into_bytes(),
-                })
+                .filter_map(|r| dialog_mark(&line(r.clone())))
                 .collect::<Vec<_>>()
         };
         let snapshot = json!({"id": "c-2", "type": "response", "command": "get_messages",
             "success": true, "data": {"messages": []}});
-        let ids = |u: Option<Update>| match u {
-            Some(Update::Dialogs(d)) => d
-                .iter()
-                .map(|d| d.record["id"].as_str().unwrap().to_owned())
-                .collect::<Vec<_>>(),
+        let scan = |u: Option<Update>| match u {
+            Some(Update::Dialogs(scan)) => scan,
             other => panic!("not dialogs: {other:?}"),
+        };
+        let ids = |u: Option<Update>| {
+            scan(u)
+                .open
+                .iter()
+                .map(|d| d.id().to_owned())
+                .collect::<Vec<_>>()
         };
 
         // The snapshot first, then the output before O.
@@ -1267,14 +1328,20 @@ mod tests {
             None,
             "the output before O is not read yet"
         );
-        let window = frames(&[request("old"), settled.clone(), request("open")]);
-        assert_eq!(ids(s.window_read(Some(window))), ["open", "late"]);
+        // `old` was asked in the run that settles (the first boundary is
+        // its settling).
+        let window = marks(&[request("old"), settled.clone(), request("open")]);
+        let found = scan(s.window_read(Some(window)));
+        let open: Vec<&str> = found.open.iter().map(|d| d.id()).collect();
+        assert_eq!(open, ["open", "late"]);
+        assert!(found.settled);
+        assert_eq!(found.asked.len(), 3);
         assert_eq!(s.open_dialogs(), None, "once");
 
         // The output before O first; a run settles after the snapshot.
         let mut s = SyncState::with_prefix("c");
         s.sync_commands();
-        assert_eq!(s.window_read(Some(frames(&[request("open")]))), None);
+        assert_eq!(s.window_read(Some(marks(&[request("open")]))), None);
         assert!(matches!(
             s.on_line(line(snapshot.clone())),
             Some(Update::Reset { .. })
@@ -1282,17 +1349,39 @@ mod tests {
         assert_eq!(ids(s.open_dialogs()), ["open"]);
         let mut s = SyncState::with_prefix("c");
         s.sync_commands();
-        s.on_line(line(snapshot));
-        s.on_line(line(settled));
-        assert!(ids(s.window_read(Some(frames(&[request("open")])))).is_empty());
+        s.on_line(line(snapshot.clone()));
+        s.on_line(line(settled.clone()));
+        assert!(ids(s.window_read(Some(marks(&[request("open")])))).is_empty());
+
+        // An extension command's dialog (asked between runs) outlives the
+        // runs settling after it; one asked in a run does not.
+        let mut s = SyncState::with_prefix("c");
+        s.sync_commands();
+        s.on_line(line(snapshot.clone()));
+        s.on_line(line(start.clone()));
+        s.on_line(line(request("in-run")));
+        s.on_line(line(settled.clone()));
+        let window = marks(&[start.clone(), settled.clone(), request("command")]);
+        assert_eq!(ids(s.window_read(Some(window))), ["command"]);
+
+        // No run boundary at all: pi's `isStreaming` at the snapshot says
+        // whether they were asked in a run.
+        for streaming in [false, true] {
+            let mut s = SyncState::with_prefix("c");
+            s.sync_commands();
+            s.on_line(line(json!({"id": "c-1", "type": "response",
+                "command": "get_state", "success": true,
+                "data": {"isStreaming": streaming}})));
+            s.on_line(line(snapshot.clone()));
+            let found = scan(s.window_read(Some(marks(&[request("d")]))));
+            assert_eq!(found.open[0].in_run, streaming);
+        }
+
         // Reading failed: only what was dropped before the snapshot.
         let mut s = SyncState::with_prefix("c");
         s.sync_commands();
         s.on_line(line(request("late")));
-        s.on_line(line(
-            json!({"id": "c-2", "type": "response", "command": "get_messages",
-            "success": true, "data": {"messages": []}}),
-        ));
+        s.on_line(line(snapshot));
         assert_eq!(ids(s.window_read(None)), ["late"]);
     }
 
@@ -1741,7 +1830,7 @@ mod tests {
             // As on a first open, the dialogs before the new position
             // follow the snapshot (none here: the output cannot be read).
             assert_eq!(h.pipe.logs.load(Ordering::SeqCst), 1);
-            assert!(h.seen.contains(&Update::Dialogs(Vec::new())));
+            assert!(h.seen.contains(&Update::Dialogs(DialogScan::default())));
         }
     }
 
