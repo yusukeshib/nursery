@@ -142,6 +142,12 @@ pub struct SessionData {
     /// The open session's color tag (red, orange, yellow, green, blue,
     /// purple, gray), null without one.
     tag: Option<&'static str>,
+    /// The command line it runs, from its list row, in full on one line
+    /// (an exec wrapper left out); empty when unknown.
+    command: String,
+    /// The directory the command started in (babysit 0.26.0), null when
+    /// babysit does not say.
+    cwd: Option<String>,
 }
 
 fn stop_label(pending: bool) -> &'static str {
@@ -188,6 +194,8 @@ impl SessionData {
             title: None,
             label: String::new(),
             tag: None,
+            command: String::new(),
+            cwd: None,
         }
     }
 }
@@ -278,6 +286,8 @@ impl Connection {
             title: None,
             label: String::new(),
             tag: None,
+            command: String::new(),
+            cwd: None,
         }
     }
 }
@@ -543,6 +553,10 @@ impl Engine {
             .tags
             .get(&open.session.host, &open.session.id)
             .map(|c| c.as_str());
+        if let Some(row) = self.list.row(&open.session) {
+            session.command = crate::sessions::command_text(&row.cmd);
+            session.cwd = row.cwd.clone();
+        }
         session.needs_attention = self.attention().is_some();
         session
     }
