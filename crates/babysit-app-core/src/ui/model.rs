@@ -311,6 +311,11 @@ pub struct PressableProps {
     /// inside a template they see the template's `item`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_menu: Option<Vec<MenuEntry>>,
+    /// On a touch screen too, a row as tall as on the desktop, with the
+    /// children's own text size (not a 44 pt Body-text list row): for
+    /// short secondary lists (default false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact: Option<bool>,
 }
 
 /// A color tag as a small filled dot in its color (Finder's tag after a
