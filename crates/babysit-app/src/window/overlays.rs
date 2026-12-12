@@ -12,7 +12,7 @@ use gpui_kit::*;
 use serde_json::Value;
 
 use super::WindowView;
-use super::layout::{sheet_focus, shown_sheets};
+use super::layout::{collect, sheet_focus, shown_sheets};
 use crate::menu::{self, ContextMenuState};
 use crate::style::{self, Palette};
 
@@ -26,12 +26,12 @@ impl WindowView {
     /// Opens the new-session sheet for `host` (`$.view.new_session`).
     pub(super) fn begin_new_session(
         &mut self,
-        host: String,
+        host: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.rename_target = None;
-        self.new_session_host = Some(host);
+        self.new_session = Some(host);
         self.compose();
         // (Re)opened: its field starts again, even if it was open.
         self.shown_sheets.clear();
@@ -48,7 +48,7 @@ impl WindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.new_session_host = None;
+        self.new_session = None;
         self.rename_target = Some((session, title));
         self.compose();
         self.shown_sheets.clear();
@@ -68,6 +68,15 @@ impl WindowView {
         for sheet in &shown {
             if self.shown_sheets.contains(&sheet.id) {
                 continue;
+            }
+            // Its selects start again from their `default` (see
+            // `sync_selects`).
+            let mut selects = Vec::new();
+            collect(sheet, &mut Vec::new(), &mut selects, &mut Vec::new());
+            for (id, _) in selects {
+                if let Some(state) = self.selects.get(&id) {
+                    state.update(cx, |s, cx| s.set_selected_index(None, window, cx));
+                }
             }
             let Some((id, props)) = sheet_focus(sheet) else {
                 continue;

@@ -126,15 +126,13 @@ pub struct ViewData {
     /// puts there needs a visible control too.
     pub touch: bool,
     /// A touch window too narrow to show the session list beside the
-    /// session (narrower than 700 pt): it shows one page at a time.
+    /// session (narrower than 700 pt): the session fills it and the list
+    /// is a drawer over it.
     pub compact: bool,
-    /// Hide the session list: `compact` and a session is shown
-    /// (`show_list` goes back to it). False elsewhere, so a definition
-    /// read without `$.view` shows both.
+    /// Hide the session list in the layout: `compact` (the window shows it
+    /// in its drawer, `show_list` / `hide_list`). False elsewhere, so a
+    /// definition read without `$.view` shows both.
     pub hide_list: bool,
-    /// Hide the session (or the empty state): `compact` and the list is
-    /// shown.
-    pub hide_session: bool,
     /// The Hosts sheet is open (`begin_hosts`, `cancel_hosts`).
     pub hosts_sheet: bool,
 }
@@ -275,17 +273,39 @@ impl UpdateCheckData {
 /// `$.view.new_session`.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct NewSessionData {
-    /// The host the session starts on, and its sidebar name.
+    /// The host chosen when the sheet opened (`""`: none), and its sidebar
+    /// name.
+    host: String,
+    label: String,
+    /// The hosts to choose from (`$.hosts`), with their sidebar names.
+    hosts: Vec<HostChoiceData>,
+}
+
+/// An item of `$.view.new_session.hosts`.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct HostChoiceData {
     host: String,
     label: String,
 }
 
 impl NewSessionData {
-    /// The sheet for a session on `host`.
-    pub fn new(host: &str) -> Self {
+    /// The sheet for a session on one of `hosts`, `host` chosen first.
+    pub fn new(host: Option<&str>, hosts: &[String]) -> Self {
+        let host = host.unwrap_or_default();
         NewSessionData {
             host: host.to_owned(),
-            label: crate::sessions::host_label(host),
+            label: if host.is_empty() {
+                String::new()
+            } else {
+                crate::sessions::host_label(host)
+            },
+            hosts: hosts
+                .iter()
+                .map(|h| HostChoiceData {
+                    host: h.clone(),
+                    label: crate::sessions::host_label(h),
+                })
+                .collect(),
         }
     }
 }

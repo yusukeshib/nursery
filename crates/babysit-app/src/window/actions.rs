@@ -96,17 +96,14 @@ impl WindowView {
 
     /// Sends a resolved action; `then` runs with the answer.
     pub(super) fn send_action(&mut self, action: Action, then: Then, cx: &mut Context<Self>) {
-        // Opening a session shows it in a compact window.
+        // Opening a session closes the drawer.
         if matches!(
             action,
             Action::OpenSession { .. }
                 | Action::OpenLink { .. }
                 | Action::OpenAdjacentSession { .. }
-        ) && self.list_page
-        {
-            self.list_page = false;
-            self.compose();
-            cx.notify();
+        ) {
+            self.close_drawer(cx);
         }
         let Some(engine) = &self.engine else {
             return self.set_local_notice("no engine: actions do nothing here", cx);
@@ -230,7 +227,7 @@ impl WindowView {
         let then = match &action {
             // Starting or renaming closes its sheet.
             Action::NewSession { .. } => {
-                self.new_session_host = None;
+                self.new_session = None;
                 self.sheet_closed(window, cx);
                 Then::Nothing
             }
@@ -266,7 +263,7 @@ impl WindowView {
             LocalAction::SendPrompt { input } => self.send_prompt(&input, cx),
             LocalAction::BeginNewSession { host } => self.begin_new_session(host, window, cx),
             LocalAction::CancelNewSession => {
-                self.new_session_host = None;
+                self.new_session = None;
                 self.sheet_closed(window, cx);
                 cx.notify();
             }
@@ -282,15 +279,10 @@ impl WindowView {
             LocalAction::DismissUpdate => self.dismiss_update(cx),
             LocalAction::GoBack => self.go(Step::Back, cx),
             LocalAction::GoForward => self.go(Step::Forward, cx),
-            LocalAction::ShowList => {
-                if self.compact && !self.list_page {
-                    self.list_page = true;
-                    self.compose();
-                    cx.notify();
-                }
-            }
+            LocalAction::ShowList => self.open_drawer(cx),
+            LocalAction::HideList => self.close_drawer(cx),
             LocalAction::BeginHosts => {
-                self.new_session_host = None;
+                self.new_session = None;
                 self.rename_target = None;
                 self.hosts_sheet = true;
                 self.compose();
