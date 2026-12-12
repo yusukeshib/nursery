@@ -26,8 +26,9 @@
 //! One session driver at a time: opening a session drops the previous
 //! driver (its command channel and task), which ends `run_session` (or
 //! `run_tail`) and kills its attach (or log) process. The session itself
-//! keeps running. A synced deck transcript switched away from is kept
-//! ([`cache`]), and resumes from its offset when the session is reopened.
+//! keeps running. A synced deck transcript switched away from once its
+//! dialogs were reported is kept ([`cache`]), and resumes from its offset
+//! when the session is reopened.
 //!
 //! How a session opens depends on its kind and liveness, both taken from
 //! its list row (babysit's `status`; `babysit status` says `running` for a
@@ -40,7 +41,7 @@
 //!   ([`open::Body::Replay`]);
 //! - `process` (anything else, and sessions not in the list): read-only Log
 //!   view, and a Screen view refreshed from `babysit screenshot` while shown
-//!   ([`open::Body::Process`]).
+//!   (once the process ended, taken once) ([`open::Body::Process`]).
 //!
 //! A session whose row says it no longer runs is never followed: its driver
 //! is told ([`crate::pi::sync::EndSignal`]) and reads only what is there. An
@@ -70,7 +71,7 @@ use futures::channel::oneshot;
 use serde_json::{Value, json};
 
 use crate::filter::Filter;
-use crate::pi::reducer::{NoticeLevel, OpenDialog};
+use crate::pi::reducer::OpenDialog;
 use crate::transport::{SessionRef, SharedTransport};
 use crate::ui::DataUses;
 use actions::{Notice, PendingStop};
@@ -82,7 +83,7 @@ pub use actions::CONFIRM_DELAY;
 pub use data::render_data;
 pub use handle::EngineHandle;
 pub use open::{Connection, View};
-pub use protocol::{Action, Event, Method, Op, Request, Response, SessionHeader};
+pub use protocol::{Action, Event, Method, Op, Request, Response, SessionHeader, Status};
 
 /// How an engine runs.
 #[derive(Debug, Clone, Default)]
@@ -225,8 +226,8 @@ impl Engine {
         });
         {
             let mut e = engine.borrow_mut();
-            if let Some(err) = state_error {
-                e.notify(NoticeLevel::Error, err);
+            if let Some((level, text)) = state_error {
+                e.notify(level, text);
             }
             e.publishing.published = e.data();
             e.publishing.header = e.header();
@@ -285,19 +286,7 @@ impl Engine {
         ) {
             self.cancel_pending_stop();
         }
-        if self.observe_only
-            && matches!(
-                action,
-                Action::NewSession { .. }
-                    | Action::StopSession { .. }
-                    | Action::RenameSession { .. }
-                    | Action::SendPrompt { .. }
-                    | Action::Abort { .. }
-                    | Action::Dequeue { .. }
-                    | Action::SendRpc { .. }
-                    | Action::AnswerDialog { .. }
-            )
-        {
+        if self.observe_only && action.writes_session() {
             return self.fail_reply(reply, "this engine only observes sessions: refused");
         }
         // Actions on the open session name it: the client may not know yet

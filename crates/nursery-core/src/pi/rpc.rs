@@ -319,15 +319,6 @@ impl ExtensionUiRequest {
     pub fn str(&self, key: &str) -> Option<&str> {
         self.extra.get(key).and_then(Value::as_str)
     }
-
-    /// A dialog's `timeout` in milliseconds: pi resolves the dialog on its
-    /// own (with its default) once it has passed.
-    pub fn timeout_ms(&self) -> Option<u64> {
-        self.extra
-            .get("timeout")
-            .and_then(Value::as_u64)
-            .filter(|t| *t > 0)
-    }
 }
 
 /// An answer to an extension dialog, as an `extension_ui_response` carries

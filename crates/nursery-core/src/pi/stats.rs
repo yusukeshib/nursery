@@ -53,12 +53,32 @@ fn js_round(x: f64) -> i64 {
     (x + 0.5).floor() as i64
 }
 
-/// JavaScript's `Number.prototype.toFixed` for the values here: halves
-/// round up (Rust's formatting rounds them to even).
+/// JavaScript's `Number.prototype.toFixed`: the exact value of `x` rounded
+/// to `digits` decimals, an exact half away from zero. Rust's formatting
+/// rounds the exact value too, but an exact half to even, so only exact
+/// halves differ. (Rounding `x * 10^digits` instead is wrong: the double
+/// 2.65 is below 2.65, so `(2.65).toFixed(1)` is `2.6`, but `2.65 * 10`
+/// rounds to exactly 26.5.)
 fn js_fixed(x: f64, digits: usize) -> String {
-    let m = 10f64.powi(digits as i32);
-    let r = (x * m).round() / m;
-    format!("{r:.digits$}")
+    let rust = format!("{x:.digits$}");
+    let a = x.abs();
+    // An exact half, k + 1/2 units of the last decimal, has at most
+    // `digits + 1` fractional bits, so its decimal expansion has at most
+    // `digits + 1` digits and is printed exactly with them.
+    let half_bits = (a * 2f64.powi(digits as i32 + 1)).fract() == 0.0;
+    let longer = format!("{a:.prec$}", prec = digits + 1);
+    if !a.is_finite() || !half_bits || !longer.ends_with('5') {
+        return rust;
+    }
+    // `a * scale` is exactly k + 1/2 here.
+    let scale = 10u64.pow(digits as u32);
+    let n = (a * scale as f64).floor() as u64 + 1;
+    let sign = if x < 0.0 { "-" } else { "" };
+    if digits == 0 {
+        format!("{sign}{n}")
+    } else {
+        format!("{sign}{}.{:0digits$}", n / scale, n % scale)
+    }
 }
 
 fn num(v: Option<&Value>) -> u64 {
@@ -377,12 +397,18 @@ mod tests {
             (999, "999"),
             (1_000, "1.0k"),
             (1_250, "1.3k"),
+            // The doubles of 1.15 and 2.65 are below the half.
+            (1_150, "1.1k"),
+            (1_450, "1.4k"),
+            (2_650, "2.6k"),
             (9_999, "10.0k"),
             (10_000, "10k"),
             (945_000, "945k"),
             (999_499, "999k"),
             (999_500, "1000k"),
             (1_000_000, "1.0M"),
+            (1_150_000, "1.1M"),
+            (1_250_000, "1.3M"),
             (2_600_000, "2.6M"),
             (7_640_000, "7.6M"),
             (10_000_000, "10M"),
@@ -391,6 +417,29 @@ mod tests {
         ];
         for (n, s) in cases {
             assert_eq!(format_tokens(n), s, "{n}");
+        }
+    }
+
+    /// As node prints `x.toFixed(digits)`.
+    #[test]
+    fn fixed_like_javascript() {
+        let cases = [
+            (0.125, 2, "0.13"),
+            (0.375, 2, "0.38"),
+            (0.0045, 3, "0.004"),
+            (0.0055, 3, "0.005"),
+            (1.005, 2, "1.00"),
+            (2.65, 1, "2.6"),
+            (2.5, 0, "3"),
+            (0.5, 0, "1"),
+            (-2.5, 0, "-3"),
+            (2.5, 1, "2.5"),
+            (98.75, 1, "98.8"),
+            (246.3215, 3, "246.321"),
+            (0.0, 1, "0.0"),
+        ];
+        for (x, digits, s) in cases {
+            assert_eq!(js_fixed(x, digits), s, "{x} {digits}");
         }
     }
 

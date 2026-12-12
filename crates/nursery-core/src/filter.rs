@@ -8,8 +8,9 @@
 use std::borrow::Borrow;
 
 use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::sessions::{SessionKind, classify, command_text, host_label};
 use crate::tags::Tags;
@@ -302,7 +303,8 @@ pub struct FilterData<'a> {
     all_hosts: bool,
     /// One entry per known host, e.g. for a menu's `for_each`.
     host_items: Vec<HostItemData>,
-    /// Whitespace-separated terms matched against id, command and namespace.
+    /// Whitespace-separated terms, each matched (case-insensitively)
+    /// against the id, title, command line, namespace and color tag name.
     query: &'a str,
     /// Hosts shown (empty: every host).
     hosts: &'a [String],
@@ -339,8 +341,8 @@ pub struct HostItemData {
 }
 
 /// What nursery persists between runs (`~/.config/nursery/state.json`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+/// Read with [`SavedState::parse`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SavedState {
     pub filter: Filter,
     /// Hosts whose sidebar section is closed.
@@ -361,13 +363,110 @@ pub struct SavedSession {
 }
 
 impl SavedState {
-    /// Parses a state file. Missing fields take their defaults.
-    pub fn parse(text: &str) -> Result<Self, String> {
-        serde_json::from_str(text).map_err(|e| e.to_string())
+    /// Parses a state file field by field, so that a value this nursery
+    /// cannot read (a kind or tag color of a newer one, a value of the
+    /// wrong type) loses only itself, not every tag and setting: it is left
+    /// out, and the second value says why. Missing fields take their
+    /// defaults. An error only when the text is not a JSON object.
+    pub fn parse(text: &str) -> Result<(Self, Vec<String>), String> {
+        let value: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let Value::Object(fields) = value else {
+            return Err("not a JSON object".to_owned());
+        };
+        let mut dropped = unknown_keys(
+            &fields,
+            &["filter", "collapsed_hosts", "last_session", "tags"],
+            "",
+        );
+        let state = Self {
+            filter: fields
+                .get("filter")
+                .map(|v| Filter::from_value_lenient(v, &mut dropped))
+                .unwrap_or_default(),
+            collapsed_hosts: field(&fields, "collapsed_hosts", "collapsed_hosts", &mut dropped)
+                .unwrap_or_default(),
+            last_session: field::<Option<SavedSession>>(
+                &fields,
+                "last_session",
+                "last_session",
+                &mut dropped,
+            )
+            .flatten(),
+            tags: fields
+                .get("tags")
+                .map(|v| Tags::from_value_lenient(v, &mut dropped))
+                .unwrap_or_default(),
+        };
+        Ok((state, dropped))
     }
 
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("serializable") + "\n"
+    }
+}
+
+/// Why the keys of `fields` other than `known` are left out (a newer
+/// nursery's), each named after `prefix`.
+fn unknown_keys(fields: &Map<String, Value>, known: &[&str], prefix: &str) -> Vec<String> {
+    fields
+        .keys()
+        .filter(|k| !known.contains(&k.as_str()))
+        .map(|k| format!("{prefix}{k}: not known to this version"))
+        .collect()
+}
+
+/// `fields[key]` as a `T`: `None` when it is missing, or when it cannot be
+/// read, which adds why (naming it `what`) to `dropped`.
+fn field<T: DeserializeOwned>(
+    fields: &Map<String, Value>,
+    key: &str,
+    what: &str,
+    dropped: &mut Vec<String>,
+) -> Option<T> {
+    let v = fields.get(key)?;
+    serde_json::from_value(v.clone())
+        .map_err(|e| dropped.push(format!("{what}: {e}")))
+        .ok()
+}
+
+impl Filter {
+    /// A state file's `filter`, field by field (see [`SavedState::parse`]):
+    /// a kind this nursery does not know is left out of `kinds`.
+    fn from_value_lenient(value: &Value, dropped: &mut Vec<String>) -> Self {
+        let mut f = Filter::default();
+        let Some(fields) = value.as_object() else {
+            dropped.push("filter: not an object".to_owned());
+            return f;
+        };
+        let known = ["query", "hosts", "kinds", "running_only", "namespace"];
+        dropped.extend(unknown_keys(fields, &known, "filter."));
+        if let Some(query) = field(fields, "query", "filter.query", dropped) {
+            f.query = query;
+        }
+        if let Some(hosts) = field(fields, "hosts", "filter.hosts", dropped) {
+            f.hosts = hosts;
+        }
+        match fields.get("kinds").map(Value::as_array) {
+            None => {}
+            Some(None) => dropped.push("filter.kinds: not an array".to_owned()),
+            Some(Some(kinds)) => {
+                f.kinds = kinds
+                    .iter()
+                    .filter_map(|k| {
+                        serde_json::from_value(k.clone())
+                            .map_err(|e| dropped.push(format!("filter.kinds: {e}")))
+                            .ok()
+                    })
+                    .collect();
+            }
+        }
+        if let Some(running_only) = field(fields, "running_only", "filter.running_only", dropped) {
+            f.running_only = running_only;
+        }
+        if let Some(namespace) = field(fields, "namespace", "filter.namespace", dropped) {
+            f.namespace = namespace;
+        }
+        f
     }
 }
 
@@ -601,20 +700,52 @@ mod tests {
         let mut s = SavedState::default();
         s.filter.query = "x".into();
         s.filter.kinds = vec![SessionKind::Process];
-        assert_eq!(SavedState::parse(&s.to_json()).unwrap(), s);
-        // Missing fields take defaults; unknown kinds are an error.
-        let partial = SavedState::parse(r#"{"filter": {"query": "q"}}"#).unwrap();
+        let parse = |text: &str| {
+            SavedState::parse(text).map(|(s, dropped)| {
+                assert!(dropped.is_empty(), "{dropped:?}");
+                s
+            })
+        };
+        assert_eq!(parse(&s.to_json()).unwrap(), s);
+        // Missing fields take defaults.
+        let partial = parse(r#"{"filter": {"query": "q"}}"#).unwrap();
         assert_eq!(partial.filter.query, "q");
         assert_eq!(partial.filter.kinds, Filter::default().kinds);
         assert!(partial.filter.running_only);
-        assert_eq!(SavedState::parse("{}").unwrap(), SavedState::default());
-        assert!(SavedState::parse(r#"{"filter": {"kinds": ["robot"]}}"#).is_err());
+        assert_eq!(parse("{}").unwrap(), SavedState::default());
         assert!(SavedState::parse("nope").is_err());
+        assert!(SavedState::parse("[]").is_err());
         // Tags round-trip; files written before tags existed read fine.
         let mut s = SavedState::default();
         s.tags.set("local", "a", crate::tags::TagColor::Green, 7);
-        assert_eq!(SavedState::parse(&s.to_json()).unwrap(), s);
+        assert_eq!(parse(&s.to_json()).unwrap(), s);
         assert!(!SavedState::default().to_json().contains("tags"));
+    }
+
+    /// A value this nursery cannot read (e.g. written by a newer one) loses
+    /// only itself: the other tags, settings and kinds stay.
+    #[test]
+    fn unreadable_values_lose_only_themselves() {
+        let text = r#"{
+            "filter": {"query": "q", "kinds": ["deck", "robot"], "running_only": "yes"},
+            "collapsed_hosts": ["ts://a"],
+            "last_session": {"host": "local"},
+            "tags": {
+                "local/a": {"color": "red", "seen": 1},
+                "local/b": {"color": "teal", "seen": 1}
+            },
+            "future": 1
+        }"#;
+        let (s, dropped) = SavedState::parse(text).unwrap();
+        assert_eq!(s.filter.query, "q");
+        assert_eq!(s.filter.kinds, [SessionKind::Deck]);
+        assert!(s.filter.running_only, "the default");
+        assert_eq!(s.collapsed_hosts, ["ts://a"]);
+        assert_eq!(s.last_session, None);
+        assert_eq!(s.tags.get("local", "a"), Some(crate::tags::TagColor::Red));
+        assert_eq!(s.tags.get("local", "b"), None);
+        // robot, running_only, last_session, local/b and future.
+        assert_eq!(dropped.len(), 5, "{dropped:?}");
     }
 
     #[test]

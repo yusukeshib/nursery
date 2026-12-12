@@ -48,10 +48,12 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     (`state`, `action`, `uses`), each with one response, and the events of
     `EngineHandle::subscribe`. A subscription gets a snapshot,
     then patches, each with the typed `SessionHeader` of its revision (the
-    open session, its title, how far earlier output moved the transcript,
+    open session, its status, whether the list has loaded, its title, how
+    far earlier output moved the transcript,
     whether earlier output can be loaded, the engine's notice, and every
     session the hosts list, which `$` has only filtered): what the
-    window acts on, so it never reads `$` by fixed paths. A patch can
+    window acts on (and `ui render --live`, which waits for the list and
+    the session to load), so neither reads `$` by fixed paths. A patch can
     carry only a new header (the listed sessions changed, `$` did not). Patches are
     `set` for a changed key, `splice` for the long lists
     (transcript items, sessions, log lines). Patches are coalesced (at most
@@ -223,7 +225,10 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   other sessions wait.
 - **Switching back to a deck session**: the synced transcript of a deck
   session switched away from is kept with its offset and command ids, for
-  the last 8 sessions (least recently used dropped). Reopened while its
+  the last 8 sessions (least recently used dropped), once the dialogs
+  found before its snapshot were reported (left before, it is not kept,
+  and the next open loads a snapshot and reads the output before it
+  again). Reopened while its
   row still runs and has the same start, it shows that transcript at once
   (reconnecting), attaches from the offset without waiting for `status`,
   and applies the lines since then; no `get_messages`. A `status` running
@@ -243,7 +248,8 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   the position; the transcript is
   rebuilt from what it was built from: the raw lines read so far, which
   the engine keeps as bytes (not parsed), and the notices and the
-  session's end. Items are keyed by the offset of the line that made
+  session's end; its dialogs keep the expiry they had (when nursery saw
+  them is not in the output). Items are keyed by the offset of the line that made
   them, so they keep their keys (and expanded blocks) across the rebuild,
   and `$.current.prepended` says exactly how far the shown items moved. A
   process's Log view reads the last 1 MiB and keeps at most 64 KiB of a
@@ -251,7 +257,10 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   output. After a disconnect the stream follows again from one byte before
   its offset (that byte is dropped), so a stream that works shows it at
   once, even without new output; outages are reported as for a deck
-  session. Nothing is ever written to a read-only session.
+  session. A transcript that starts inside the output tells whether a run
+  was active there from its first run boundary, as the dialog scan does:
+  a dialog before a first `agent_settled` was that run's. Nothing is ever
+  written to a read-only session.
 - **Status line**: the deck driver sends `get_state`, `get_messages` and
   `get_session_stats` when it syncs, `get_session_stats` after each
   assistant `message_end`, and `get_state` and `get_session_stats` after
@@ -279,6 +288,21 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   was last listed. An entry whose session has not been listed for 7 days
   is dropped, but only while its host's list is read without an error,
   so an unreachable host keeps its sessions' colors.
+- **`state.json`** (the filter, collapsed hosts, the session opened last,
+  color tags) is read value by value: a value nursery cannot read (a
+  kind, color or field of a newer version) loses only itself, and a copy
+  of the file is kept as `state.json.bad` before it is saved again. A
+  file that is not JSON is moved to `state.json.bad`; when it cannot be
+  read or moved aside, nothing is saved in that run. It is written
+  through a file beside it, renamed over it once complete.
+- **Links** (`babysit://open?host=…&session=…`, from a session's view or
+  from the system) open the session they name, with `local` meaning the
+  host of the session that shows the link. Any web page or document can
+  open one, so a link to a host nursery does not read sessions from (not
+  `local`, not in `babysit hosts`, without listed rows) is refused with a
+  notice: babysit is never asked to connect to it. Until `babysit hosts`
+  (or, for a `ts://` host, this machine's tailnet name) is known, the
+  link waits for its row as any open does and is refused then.
 - **Actions on the open session** (`send_prompt`, `abort`, `dequeue`,
   `send_rpc`, `answer_dialog`, `set_view`, `load_earlier`) name the session the window
   shows; the engine refuses them when another session is open by then.

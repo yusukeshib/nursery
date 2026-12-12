@@ -158,8 +158,15 @@ pub(super) enum Body {
         sync: Rc<RefCell<SyncState>>,
         /// The transcript is synced: every line before `conn.offset` is
         /// applied to it and none after (from a snapshot, or resumed from
-        /// the cache), so it can be kept and resumed.
+        /// the cache).
         synced: bool,
+        /// The dialogs pi may still wait for are in the transcript: those
+        /// the scan of the output before the snapshot found were applied
+        /// (`Update::Dialogs`), or it resumed a kept transcript, which has
+        /// them. Only then can it be kept and resumed: a resumed transcript
+        /// never reads the output before its offset, so dialogs not reported
+        /// before it was kept would never show.
+        dialogs_reported: bool,
     },
     /// A read-only transcript replayed from the session's output, with
     /// load earlier: `pi_rpc` sessions, and deck sessions that do not run
@@ -193,8 +200,9 @@ pub(super) struct Process {
     pub(super) log: LogBuffer,
     pub(super) screen: Option<Screen>,
     pub(super) screen_error: Option<String>,
-    /// Takes screenshots while the Screen view is shown (and the driver
-    /// runs).
+    /// Takes screenshots while the Screen view is shown, until one is
+    /// taken after the driver finished (the process ended: its screen no
+    /// longer changes).
     pub(super) poller: Option<Task<()>>,
 }
 
@@ -211,7 +219,7 @@ impl Body {
     fn new(conn: &Connection, deck: Option<(mpsc::UnboundedSender<Command>, &Start)>) -> Self {
         if conn.control {
             // Without a driver (`ui render`): nothing reads the commands.
-            let (commands, sync, synced) = match deck {
+            let (commands, sync, resumed) = match deck {
                 Some((commands, start)) => (commands, start.sync.clone(), start.resume.is_some()),
                 None => (mpsc::unbounded().0, Rc::default(), false),
             };
@@ -219,7 +227,8 @@ impl Body {
                 commands,
                 awaiting: HashMap::new(),
                 sync,
-                synced,
+                synced: resumed,
+                dialogs_reported: resumed,
             }
         } else if conn.kind == SessionKind::Process {
             Body::Process(Process {
@@ -410,10 +419,28 @@ impl Engine {
     /// resolved (see [`crate::link::resolve`]). Opened as
     /// [`Self::open_session`] does, whether the filter or a closed host
     /// section hides its row or not; a session its host does not list is
-    /// not found (a notice), not opened.
+    /// not found (a notice), not opened. A host nursery does not know is
+    /// never connected to (see [`Self::unknown_link_host`]).
     pub(super) fn open_link(&mut self, session: SessionRef, from: Option<&str>) {
         let session = crate::link::resolve(session, from, self.list.this_host.as_deref());
+        if !self.list.may_know_host(&session.host) {
+            return self.unknown_link_host(&session);
+        }
         self.open_listed(session, true);
+    }
+
+    /// A link names a session on a host nursery does not read sessions
+    /// from: refused with a notice. Any web page or document can open a
+    /// `babysit://` URL, and opening it would make babysit connect (ssh)
+    /// to whatever host it names, with the user's keys.
+    fn unknown_link_host(&mut self, session: &SessionRef) {
+        let text = format!(
+            "unknown host {}: session {} not opened",
+            session.host, session.id
+        );
+        // An error, as an action that failed: the open did.
+        self.notify(NoticeLevel::Error, text);
+        self.mark();
     }
 
     /// See [`Self::open_session`] and [`Self::open_link`] (`link`).
@@ -471,6 +498,12 @@ impl Engine {
     /// anything else opens as what the list says now (a host that has not
     /// reported, or cannot be read, may still have it).
     fn pending_open_ended(&mut self, session: SessionRef, link: bool) {
+        // A link waited for its host to become known (see `open_link`):
+        // one still unknown (`babysit hosts` failing, or this machine's
+        // tailnet name never told) is not connected to.
+        if link && !self.list.knows_host(&session.host) {
+            return self.unknown_link_host(&session);
+        }
         if link && self.list.healthy_hosts.contains(&session.host) {
             let text = format!(
                 "session {} not found on {}",
@@ -509,10 +542,10 @@ impl Engine {
         self.leave_open_session();
         // A deck driver reports the dialogs that wait, and those kept from
         // earlier join them then (see `apply_updates`); until then the row
-        // keeps `needs_attention`. An ended session's no longer wait.
-        if ended.is_some() && self.waiting.remove(&session).is_some() {
-            self.track_waiting();
-        }
+        // keeps `needs_attention`. An ended session's (this one's, or the
+        // one just left, whose row ended before its driver read the end) no
+        // longer wait.
+        self.drop_ended_waiting();
         // After `leave_open_session`, which reads the open transcript.
         self.keep_open_transcript();
         self.close_session();
@@ -619,13 +652,19 @@ impl Engine {
     }
 
     /// Keeps the open session's transcript in the cache when it can resume
-    /// later: a synced deck session that has not exited.
+    /// later: a synced deck session whose dialogs were reported and that
+    /// has not exited. Left before, the next open syncs from a snapshot and
+    /// scans again (the dialogs pending in it are kept apart by
+    /// `leave_open_session`).
     fn keep_open_transcript(&mut self) {
         let Some(open) = self.open.as_mut() else {
             return;
         };
         let Body::Deck {
-            sync, synced: true, ..
+            sync,
+            synced: true,
+            dialogs_reported: true,
+            ..
         } = &open.body
         else {
             return;
@@ -690,6 +729,9 @@ impl Engine {
                     conn.catch_up = (*output_bytes > *start).then_some((*start, *output_bytes));
                     if let Body::Replay(r) = body {
                         r.from = (*start > 0).then_some(*start);
+                        if *start > 0 {
+                            transcript.run_state_unknown();
+                        }
                     }
                 }
                 (Update::Frame { bytes, start }, Body::Replay(r)) => {
@@ -713,11 +755,21 @@ impl Engine {
             if let Update::State(s) = u {
                 conn.state = s.clone();
             }
-            if let Body::Deck { synced, .. } = &mut *body {
+            if let Body::Deck {
+                synced,
+                dialogs_reported,
+                ..
+            } = &mut *body
+            {
                 match u {
-                    Update::Reset { .. } | Update::Resumed => *synced = true,
+                    // A snapshot has no dialogs: the scan reports them.
+                    Update::Reset { .. } => (*synced, *dialogs_reported) = (true, false),
+                    Update::Dialogs(_) => *dialogs_reported = true,
+                    Update::Resumed => (*synced, *dialogs_reported) = (true, true),
                     // Syncing (again) from a snapshot.
-                    Update::State(ConnState::Connecting) => *synced = false,
+                    Update::State(ConnState::Connecting) => {
+                        (*synced, *dialogs_reported) = (false, false)
+                    }
                     _ => {}
                 }
             }
@@ -873,9 +925,10 @@ impl Engine {
 
     /// Rebuilds a replayed transcript with the lines of `frames` (the output
     /// from `from`) in front: the earlier lines, then every update it was
-    /// built from, so notices and the session's end stay. Items keep their
-    /// keys (they derive from the offsets of their lines), and
-    /// `$.current.prepended` grows by exactly how far the items shown
+    /// built from, so notices and the session's end stay, and the dialogs
+    /// keep their expiry (when nursery saw them is not in the output).
+    /// Items keep their keys (they derive from the offsets of their lines),
+    /// and `$.current.prepended` grows by exactly how far the items shown
     /// before moved in `$.current.items`.
     pub(super) fn prepend_history(&mut self, frames: Vec<Frame>, from: u64) {
         let Some(open) = self.open.as_mut() else {
@@ -892,6 +945,9 @@ impl Engine {
         replay.history.prepend(&frames);
         let mut t = Transcript::new();
         t.set_source(gap_source(from));
+        if from > 0 {
+            t.run_state_unknown();
+        }
         replay.history.replay(&mut t);
         replay.from = (from > 0).then_some(from);
         let new_first = i64::from(replay.from.is_some());
@@ -908,6 +964,8 @@ impl Engine {
             .find_map(|(i, k)| Some(row(*new_index.get(k)?) + new_first - (row(i) + 1)))
             .unwrap_or(row(t.items.len()) + new_first - (row(old_keys.len()) + 1));
         replay.prepended += shift;
+        // Before `track_dialogs` stamps the dialogs it does not know.
+        t.carry_dialog_stamps(transcript);
         *transcript = t;
         self.track_dialogs();
         self.mark();
@@ -994,6 +1052,19 @@ impl Engine {
             self.waiting.insert(session, pending);
         }
         self.track_waiting();
+    }
+
+    /// Drops the kept dialogs of the sessions whose row says they ended:
+    /// nothing waits in them any more. A session without a row (its host
+    /// cannot be read, or its row has not arrived yet) keeps them.
+    pub(super) fn drop_ended_waiting(&mut self) {
+        let list = &self.list;
+        let before = self.waiting.len();
+        self.waiting
+            .retain(|s, _| list.row(s).and_then(SessionInfo::ended_status).is_none());
+        if self.waiting.len() != before {
+            self.track_waiting();
+        }
     }
 
     /// Drops the kept dialogs that have timed out (and the `waiting`
@@ -1290,6 +1361,17 @@ impl Engine {
                         }
                     }
                     e.mark();
+                    // Taken after the process ended (its driver read the
+                    // end): the screen no longer changes. (Showing the
+                    // Screen view again takes another.)
+                    let ended = e
+                        .open
+                        .as_ref()
+                        .and_then(|o| o.driver.as_ref())
+                        .is_none_or(|d| d.done.get());
+                    if ended {
+                        return;
+                    }
                 }
                 let delay = if failed {
                     SCREEN_INTERVAL * 3

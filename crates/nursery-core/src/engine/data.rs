@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::open::{Body, OpenSession};
+use super::protocol::Status;
 use super::{Connection, Engine, Options, SessionHeader, View};
 use crate::pi::reducer::data::{ExtensionData, FooterData, ItemData, QueueData};
 use crate::pi::reducer::{NoticeLevel, Transcript};
@@ -46,21 +47,6 @@ pub fn render_data(
         e.set_sessions(rows.into_iter().map(Arc::new).collect(), true);
     }
     e.data()
-}
-
-/// The open session's status (`$.session.status`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Status {
-    /// No session is open.
-    None,
-    Connecting,
-    /// A read-only backlog is being read.
-    Loading,
-    Live,
-    Reconnecting,
-    Exited,
-    Error,
 }
 
 /// `$.session`: the open session.
@@ -472,16 +458,20 @@ impl Engine {
     pub(super) fn header(&self) -> SessionHeader {
         let notice = self.notice.as_ref().map(|n| (n.level, n.text.clone()));
         let listed = self.list.listed.clone();
+        let list_loaded = self.list.list_loaded;
         let Some(open) = &self.open else {
             return SessionHeader {
                 notice,
                 listed,
+                list_loaded,
                 ..SessionHeader::default()
             };
         };
         let replay = open.replay();
         SessionHeader {
             session: Some(open.session.clone()),
+            status: open.conn.status().0,
+            list_loaded,
             title: self.list.title_of(&open.session).map(str::to_owned),
             prepended: replay.map_or(0, |r| r.prepended),
             // The `earlier` row (see `row_ids`), not loading.

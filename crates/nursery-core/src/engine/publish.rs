@@ -314,6 +314,8 @@ fn header_of(
                 s["id"].as_str().unwrap_or_default(),
             )
         }),
+        status: serde_json::from_value(s["status"].clone()).expect("a session status"),
+        list_loaded: data["deck"]["list_loaded"] == true,
         title: s["title"].as_str().map(str::to_owned),
         prepended: data["current"]["prepended"].as_i64().unwrap_or_default(),
         can_load_earlier: first["kind"] == "earlier" && first["loading"] == false,
