@@ -764,6 +764,7 @@
                     "type": "row",
                     "gap": 8,
                     "align": "center",
+                    "visible": "!item.is_select",
                     "children": [
                       {
                         "id": "ext-submit",
@@ -790,7 +791,14 @@
                         "visible": "item.is_confirm",
                         "action": { "name": "answer_dialog", "confirmed": false },
                         "disabled": "!$.session.connected"
-                      },
+                      }
+                    ]
+                  },
+                  {
+                    "id": "ext-cancel-row",
+                    "type": "row",
+                    "align": "center",
+                    "children": [
                       {
                         "id": "ext-cancel",
                         "type": "button",

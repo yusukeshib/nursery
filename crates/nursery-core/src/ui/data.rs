@@ -6,10 +6,10 @@
 //! path against. It is made of the types the engine builds `$` from
 //! (`engine::data`, the reducer's `reducer::data`, the session list's
 //! rows, the filter's and the log's data), so the schema is what the
-//! engine serializes; only `input` and `view`, which the window adds (the
-//! engine never builds or sees them, and the window writes nothing else),
-//! are described here alone. A test (`tests/data_model.rs`) checks the two
-//! against each other.
+//! engine serializes. `view`, which the window adds (the engine never
+//! builds or sees it), is [`ViewData`], which the window serializes; only
+//! `input` (the controls' values, by node id) is described here alone. A
+//! test (`tests/data_model.rs`) checks the two against each other.
 //!
 //! List items carry a `kind` (the template `match.kind`): the item types
 //! are unions of structs with a constant `kind` ([`const_str`]), so an
@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use schemars::{JsonSchema, schema_for};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::check::Issue;
@@ -28,6 +29,7 @@ use crate::engine::data::{CurrentData, DeckData, ScreenData, SessionData};
 use crate::filter::FilterData;
 use crate::sessions::SidebarItem;
 use crate::tail::LogData;
+use crate::transport::SessionRef;
 
 /// Declares a unit type that serializes as the string `$value` and whose
 /// schema is that constant: the `kind` of a list item (which templates
@@ -94,48 +96,47 @@ pub struct DataModel {
     view: ViewData,
 }
 
-/// `$.view`: the window's state.
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct ViewData {
+/// `$.view`: the window's state. The window builds `$.view` by
+/// serializing this type, which is also what the schema describes, so the
+/// two cannot differ.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct ViewData {
     /// A notice of the window itself (an action it could not carry out, or
     /// the engine stopped), null without one. The default definition shows
     /// it instead of `$.deck.notice`; it goes at the next action or engine
     /// notice.
-    notice: Option<ViewNotice>,
+    pub notice: Option<ViewNotice>,
     /// The new-session sheet is open.
-    new_session: Option<NewSessionData>,
+    pub new_session: Option<NewSessionData>,
     /// The Rename sheet is open.
-    rename: Option<RenameData>,
+    pub rename: Option<RenameData>,
     /// A verified update of nursery.app is ready (only when nursery runs
     /// from its app bundle).
-    update: Option<UpdateData>,
+    pub update: Option<UpdateData>,
     /// A check the user asked for with Check for Updates… (app menu) and
     /// its result, null without one (and once a newer version is offered:
     /// then `update` shows it).
-    update_check: Option<UpdateCheckData>,
+    pub update_check: Option<UpdateCheckData>,
     /// The definition's load status.
-    ui: UiData,
+    pub ui: UiData,
     /// The window's history of sessions shown (`go_back`, `go_forward`).
-    history: HistoryData,
+    pub history: HistoryData,
 }
 
 /// `$.view.history`: the sessions this window showed, as a browser's
 /// history (in memory only).
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct HistoryData {
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct HistoryData {
     /// `go_back` shows another session: one shown before the current one
     /// is still listed.
-    can_go_back: bool,
+    pub can_go_back: bool,
     /// `go_forward` shows another session: one Back left is still listed.
-    can_go_forward: bool,
+    pub can_go_forward: bool,
 }
 
 /// `$.view.notice`, shaped as `$.deck.notice`.
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct ViewNotice {
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct ViewNotice {
     /// Always `error`.
     level: String,
     /// Always true.
@@ -143,9 +144,29 @@ struct ViewNotice {
     text: String,
 }
 
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct UpdateData {
+impl ViewNotice {
+    /// An error notice saying `text`.
+    pub fn error(text: impl Into<String>) -> Self {
+        ViewNotice {
+            level: "error".into(),
+            error: true,
+            text: text.into(),
+        }
+    }
+}
+
+/// What an offered update is doing, for [`UpdateData::new`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateStage {
+    Ready,
+    Installing,
+    /// The last `apply_update` failed, for this reason.
+    Failed(String),
+}
+
+/// `$.view.update`.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct UpdateData {
     /// The version it updates to (`0.1.<N>`).
     version: String,
     /// `ready`, `installing` or `failed`.
@@ -165,10 +186,39 @@ struct UpdateData {
     error: Option<String>,
 }
 
+impl UpdateData {
+    /// The update to `version`, at `stage`; `toast`: its toast is shown.
+    pub fn new(version: impl Into<String>, stage: UpdateStage, toast: bool) -> Self {
+        let (state, error) = match stage {
+            UpdateStage::Ready => ("ready", None),
+            UpdateStage::Installing => ("installing", None),
+            UpdateStage::Failed(e) => ("failed", Some(e)),
+        };
+        UpdateData {
+            version: version.into(),
+            state: state.into(),
+            ready: state == "ready",
+            installing: state == "installing",
+            failed: state == "failed",
+            toast,
+            error,
+        }
+    }
+}
+
+/// Where Check for Updates… is, for [`UpdateCheckData::new`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckStage {
+    Checking,
+    /// Nothing newer than the running version, this one.
+    UpToDate(String),
+    /// The check failed, for this reason.
+    Failed(String),
+}
+
 /// `$.view.update_check`.
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct UpdateCheckData {
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct UpdateCheckData {
     /// `checking`, `up_to_date` or `failed`.
     state: String,
     /// `state` is checking: the check runs.
@@ -186,17 +236,47 @@ struct UpdateCheckData {
     error: Option<String>,
 }
 
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct NewSessionData {
+impl UpdateCheckData {
+    pub fn new(stage: UpdateCheckStage) -> Self {
+        let (state, version, error) = match stage {
+            UpdateCheckStage::Checking => ("checking", None, None),
+            UpdateCheckStage::UpToDate(v) => ("up_to_date", Some(v), None),
+            UpdateCheckStage::Failed(e) => ("failed", None, Some(e)),
+        };
+        UpdateCheckData {
+            state: state.into(),
+            checking: state == "checking",
+            up_to_date: state == "up_to_date",
+            failed: state == "failed",
+            // Shown once there is a result.
+            toast: state != "checking",
+            version,
+            error,
+        }
+    }
+}
+
+/// `$.view.new_session`.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct NewSessionData {
     /// The host the session starts on, and its sidebar name.
     host: String,
     label: String,
 }
 
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct RenameData {
+impl NewSessionData {
+    /// The sheet for a session on `host`.
+    pub fn new(host: &str) -> Self {
+        NewSessionData {
+            host: host.to_owned(),
+            label: crate::sessions::host_label(host),
+        }
+    }
+}
+
+/// `$.view.rename`.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct RenameData {
     /// The session being renamed.
     host: String,
     id: String,
@@ -206,13 +286,48 @@ struct RenameData {
     title: Option<String>,
 }
 
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct UiData {
+impl RenameData {
+    /// The sheet renaming `session`, whose title is `title`.
+    pub fn new(session: &SessionRef, title: Option<String>) -> Self {
+        RenameData {
+            host: session.host.clone(),
+            id: session.id.clone(),
+            label: title.clone().unwrap_or_else(|| session.id.clone()),
+            title,
+        }
+    }
+}
+
+/// `$.view.ui`.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct UiData {
     /// `ok` or `error`.
     status: String,
     /// Errors of the last failed load.
     errors: Vec<Issue>,
+}
+
+impl UiData {
+    /// The status after a load with `errors` (none: it loaded).
+    pub fn new(errors: Vec<Issue>) -> Self {
+        UiData {
+            status: if errors.is_empty() { "ok" } else { "error" }.into(),
+            errors,
+        }
+    }
+}
+
+/// The field of a list item that a template's `match.type` is compared
+/// with, by the item's kind: the record type of a `raw` item, the role of
+/// a `message` and the tool name of a `tool`. Items of other kinds have
+/// none, so a `type` never matches them.
+pub fn type_field(kind: &str) -> Option<&'static str> {
+    match kind {
+        "raw" => Some("type"),
+        "message" => Some("role"),
+        "tool" => Some("tool_name"),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------

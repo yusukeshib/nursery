@@ -345,7 +345,7 @@ pub enum ActionSpec {
         /// case, `grey` is gray). Set by a menu's `tag` entry; needed
         /// elsewhere.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        value: Option<Text>,
+        value: Option<Bound<TagColor>>,
     },
     /// Switch the open session's view to `value`: transcript, log or screen
     /// (log and screen are for process sessions).
@@ -740,11 +740,37 @@ pub struct Problem {
 }
 
 impl ActionSpec {
-    /// The action name.
+    /// The action name: its `name` tag in a definition (serde's
+    /// `snake_case` of the variant; a test checks it against the catalog).
     pub fn name(&self) -> &'static str {
-        let v = serde_json::to_value(self).expect("an action serializes");
-        let name = v["name"].as_str().unwrap_or_default();
-        info(name).map(|i| i.name.as_str()).unwrap_or_default()
+        match self {
+            ActionSpec::SendPrompt { .. } => "send_prompt",
+            ActionSpec::Abort { .. } => "abort",
+            ActionSpec::Dequeue { .. } => "dequeue",
+            ActionSpec::OpenSession { .. } => "open_session",
+            ActionSpec::OpenAdjacentSession { .. } => "open_adjacent_session",
+            ActionSpec::GoBack { .. } => "go_back",
+            ActionSpec::GoForward { .. } => "go_forward",
+            ActionSpec::NewSession { .. } => "new_session",
+            ActionSpec::BeginNewSession { .. } => "begin_new_session",
+            ActionSpec::CancelNewSession { .. } => "cancel_new_session",
+            ActionSpec::StopSession { .. } => "stop_session",
+            ActionSpec::CancelStop { .. } => "cancel_stop",
+            ActionSpec::BeginRename { .. } => "begin_rename",
+            ActionSpec::CancelRename { .. } => "cancel_rename",
+            ActionSpec::RenameSession { .. } => "rename_session",
+            ActionSpec::SendRpc { .. } => "send_rpc",
+            ActionSpec::AnswerDialog { .. } => "answer_dialog",
+            ActionSpec::SetFilter { .. } => "set_filter",
+            ActionSpec::ToggleFilter { .. } => "toggle_filter",
+            ActionSpec::ResetFilter { .. } => "reset_filter",
+            ActionSpec::ToggleHost { .. } => "toggle_host",
+            ActionSpec::SetTag { .. } => "set_tag",
+            ActionSpec::SetView { .. } => "set_view",
+            ActionSpec::ApplyUpdate { .. } => "apply_update",
+            ActionSpec::DismissUpdate { .. } => "dismiss_update",
+            ActionSpec::LoadEarlier { .. } => "load_earlier",
+        }
     }
 
     /// Its schema description.
@@ -825,14 +851,6 @@ impl ActionSpec {
                 None,
                 format!("toggle_filter `{}` needs a `value`", field.as_str()),
                 "\"value\": \"...\" ({{ path }} interpolation)",
-            ),
-            ActionSpec::SetTag {
-                value: Some(Text(v)),
-                ..
-            } if !v.contains("{{") && TagColor::parse(v).is_none() => problem(
-                Some("value"),
-                format!("unknown tag color `{v}`"),
-                &TagColor::names(),
             ),
             _ => {}
         }
@@ -933,19 +951,37 @@ pub struct Context<'a> {
 }
 
 /// The session an action names: its `session` (and `host`), else the
-/// template item's `id` (and `host`).
-fn target(host: &Option<Text>, session: &Option<Text>, scope: Scope<'_>) -> Option<SessionRef> {
-    if let Some(id) = session.as_ref().and_then(|s| s.text(scope)) {
-        let host = host
-            .as_ref()
-            .and_then(|h| h.text(scope))
-            .unwrap_or_else(|| "local".to_owned());
-        return Some(SessionRef::new(host, id));
+/// template item's `id` (and `host`); `None` when it names none. A
+/// `session` or `host` that is given but interpolates to nothing is an
+/// error, not "none given": falling back to the item or the open session
+/// would act on another session than the one meant (a confirmed Stop
+/// whose pending session was dropped would kill the open one).
+fn target(
+    name: &str,
+    host: &Option<Text>,
+    session: &Option<Text>,
+    scope: Scope<'_>,
+) -> Result<Option<SessionRef>, String> {
+    if let Some(session) = session {
+        let id = session
+            .text(scope)
+            .ok_or_else(|| format!("{name}: `session` is empty"))?;
+        let host = match host {
+            Some(h) => h
+                .text(scope)
+                .ok_or_else(|| format!("{name}: `host` is empty"))?,
+            None => "local".to_owned(),
+        };
+        return Ok(Some(SessionRef::new(host, id)));
     }
-    let item = scope.item?;
-    let id = item.get("id").and_then(Value::as_str)?;
+    let Some(item) = scope.item else {
+        return Ok(None);
+    };
+    let Some(id) = item.get("id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
     let host = item.get("host").and_then(Value::as_str).unwrap_or("local");
-    Some(SessionRef::new(host, id))
+    Ok(Some(SessionRef::new(host, id)))
 }
 
 /// Resolves `spec` in `cx`: evaluates its bindings. Errors are messages for
@@ -963,7 +999,7 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
             .ok_or_else(|| format!("{}: no session is open", spec.name()))
     };
     let target_or_open = |host, session, missing: &str| {
-        target(host, session, scope)
+        target(spec.name(), host, session, scope)?
             .or_else(|| current.cloned())
             .ok_or_else(|| format!("{}: {missing}", spec.name()))
     };
@@ -1029,7 +1065,7 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
             })
         }
         ActionSpec::OpenSession { host, session } => {
-            let s = target(host, session, scope)
+            let s = target(spec.name(), host, session, scope)?
                 .ok_or("open_session: no session (needs `session` or a session item)".to_owned())?;
             Engine(Action::OpenSession {
                 host: s.host,
@@ -1064,7 +1100,11 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
             session: id,
             title,
         } => {
-            let session = target_or_open(host, id, "no session is open")?;
+            let named = target(spec.name(), host, id, scope)?;
+            let session = named
+                .clone()
+                .or_else(|| current.cloned())
+                .ok_or("begin_rename: no session is open")?;
             // The title of the session it names: the item's, or the open
             // session's.
             let item_title = || {
@@ -1074,7 +1114,7 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
             };
             let title = match title {
                 Some(t) => t.text(scope),
-                None if target(host, id, scope).is_some() => item_title(),
+                None if named.is_some() => item_title(),
                 None => cx.header.title.clone(),
             };
             Local(LocalAction::BeginRename { session, title })
@@ -1122,11 +1162,16 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
             session,
             value,
         } => {
+            let color = value
+                .as_ref()
+                .ok_or("set_tag: no `value` (a color)")?
+                .eval(scope)
+                .map_err(|v| format!("set_tag: {v} is not a tag color ({})", TagColor::names()))?;
             let s = target_or_open(host, session, "no session")?;
             Engine(Action::SetTag {
                 host: s.host,
                 id: s.id,
-                color: text(value).ok_or("set_tag: no `value` (a color)")?,
+                color,
             })
         }
         ActionSpec::LoadEarlier {} => {
@@ -1290,6 +1335,19 @@ mod tests {
             args("toggle_filter")[1],
             ("value".into(), false, ArgKind::Text)
         );
+        let colors = ["red", "orange", "yellow", "green", "blue", "purple", "gray"];
+        assert_eq!(
+            args("set_tag")[2],
+            (
+                "value".into(),
+                false,
+                ArgKind::Choice {
+                    what: "tag color".into(),
+                    values: colors.map(String::from).to_vec(),
+                    template: true
+                }
+            )
+        );
         assert_eq!(
             args("set_view"),
             [(
@@ -1307,6 +1365,22 @@ mod tests {
             for arg in &a.args {
                 assert!(!arg.description.is_empty(), "{}.{}", a.name, arg.name);
             }
+        }
+    }
+
+    #[test]
+    fn every_action_is_named_as_in_the_catalog() {
+        for info in catalog() {
+            // The required arguments, each with a value its kind takes.
+            let mut v = json!({"name": info.name});
+            for arg in info.args.iter().filter(|a| a.required) {
+                v[&arg.name] = match &arg.kind {
+                    ArgKind::Choice { values, .. } => json!(values[0]),
+                    ArgKind::Json => json!({"type": "x"}),
+                    ArgKind::Text | ArgKind::Plain => json!("x"),
+                };
+            }
+            assert_eq!(spec(v).name(), info.name);
         }
     }
 
@@ -1557,6 +1631,25 @@ mod tests {
             }
         );
         assert!(resolve(&spec(json!("toggle_host")), cx(scope, None)).is_err());
+
+        // A `session` or `host` given but empty is an error, not the item's
+        // or the open session (a dropped pending Stop must not kill the
+        // open session).
+        for action in [
+            json!({"name": "stop_session", "session": "{{ $.missing }}"}),
+            json!({"name": "open_session", "session": "{{ $.missing }}"}),
+            json!({"name": "begin_rename", "session": "{{ $.missing }}"}),
+            json!({"name": "rename_session", "session": "{{ $.missing }}", "value": "t"}),
+            json!({"name": "set_tag", "session": "{{ $.missing }}", "value": "red"}),
+        ] {
+            let err = resolve(&spec(action.clone()), cx(in_item, Some(&current)))
+                .expect_err(&action.to_string());
+            assert!(err.contains("`session` is empty"), "{action}: {err}");
+        }
+        let empty_host = spec(json!({"name": "stop_session",
+            "host": "{{ $.missing }}", "session": "x1"}));
+        let err = resolve(&empty_host, cx(in_item, Some(&current))).expect_err("host");
+        assert!(err.contains("`host` is empty"), "{err}");
     }
 
     #[test]
@@ -1754,7 +1847,7 @@ mod tests {
         let tag = |host: &str, id: &str| Action::SetTag {
             host: host.into(),
             id: id.into(),
-            color: "red".into(),
+            color: TagColor::Red,
         };
         assert_eq!(
             engine(resolve(&red, cx(scope.with_item(&item), Some(&current)))),
@@ -1790,11 +1883,25 @@ mod tests {
         );
         assert!(takes_value("set_tag") && takes_value("toggle_filter"));
         assert!(!takes_value("stop_session") && !takes_value("teleport"));
-        // Colors are checked as `TagColor::parse` reads them.
-        let p = |v: &str| spec(json!({"name": "set_tag", "value": v})).problems();
-        assert!(p("Grey").is_empty());
-        assert!(p("{{ item.c }}").is_empty());
-        assert_eq!(p("pink")[0].message, "unknown tag color `pink`");
+        // Colors are read as `TagColor::parse` reads them, when the
+        // definition loads or, bound, when the action runs.
+        let color = |v: &str| ActionProp::parse(json!({"name": "set_tag", "value": v}));
+        assert!(color("Grey").spec().is_some());
+        assert!(color("{{ item.c }}").spec().is_some());
+        assert!(color("pink").spec().is_none());
+        let bound = spec(json!({"name": "set_tag", "value": "{{ item.c }}"}));
+        let grey = json!({"kind": "session", "host": "h", "id": "s", "c": "GREY"});
+        assert_eq!(
+            engine(resolve(&bound, cx(scope.with_item(&grey), None))),
+            Action::SetTag {
+                host: "h".into(),
+                id: "s".into(),
+                color: TagColor::Gray
+            }
+        );
+        let pink = json!({"kind": "session", "host": "h", "id": "s", "c": "pink"});
+        let err = resolve(&bound, cx(scope.with_item(&pink), None)).unwrap_err();
+        assert!(err.contains("`pink` is not a tag color"), "{err}");
     }
 
     #[test]

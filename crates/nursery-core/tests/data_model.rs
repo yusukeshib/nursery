@@ -8,19 +8,87 @@
 //! views. Every `$` along the way must fit the schema's shape: no key the
 //! schema lacks, no value of another type, no item kind it does not know.
 //! And every key and item kind of the schema must show up somewhere, except
-//! the keys the window adds (`input` and `view`), which the engine never
-//! builds. So the schema cannot drift from the engine unnoticed.
+//! `input`, the controls' values the window adds. `view`, which the window
+//! adds too, is the window's states built from `ViewData` (the type the
+//! window serializes), each of its keys set in one of them. So the schema
+//! cannot drift from the engine or the window unnoticed.
 
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use common::engine_states;
-use nursery_core::ui::data::{Shape, shape};
+use nursery_core::transport::SessionRef;
+use nursery_core::ui::data::{
+    HistoryData, NewSessionData, RenameData, Shape, UiData, UpdateCheckData, UpdateCheckStage,
+    UpdateData, UpdateStage, ViewData, ViewNotice, shape,
+};
+use nursery_core::ui::{Issue, Severity};
 use serde_json::{Value, json};
 
-/// The keys of `$` the window sets, not the engine.
-const CLIENT_KEYS: [&str; 2] = ["$.input", "$.view"];
+/// The keys of `$` the window sets, not the engine, and that no state
+/// here has.
+const CLIENT_KEYS: [&str; 1] = ["$.input"];
+
+/// `$.view` in the window's states: nothing open; the sheets, a notice and
+/// a failed load; an update ready, installing or failed; and Check for
+/// Updates… checking, up to date or failed.
+fn view_states() -> Vec<ViewData> {
+    let none = ViewData {
+        notice: None,
+        new_session: None,
+        rename: None,
+        update: None,
+        update_check: None,
+        ui: UiData::new(Vec::new()),
+        history: HistoryData {
+            can_go_back: false,
+            can_go_forward: false,
+        },
+    };
+    let issue = Issue {
+        severity: Severity::Error,
+        pointer: "/layout".into(),
+        message: "missing `id`".into(),
+        expected: Some("a stable string id".into()),
+    };
+    let session = SessionRef::new("local", "s1");
+    let mut views = vec![
+        none.clone(),
+        ViewData {
+            notice: Some(ViewNotice::error("no session is open")),
+            new_session: Some(NewSessionData::new("ts://h")),
+            rename: Some(RenameData::new(&session, Some("Title".into()))),
+            ui: UiData::new(vec![issue]),
+            history: HistoryData {
+                can_go_back: true,
+                can_go_forward: true,
+            },
+            ..none.clone()
+        },
+    ];
+    for stage in [
+        UpdateStage::Ready,
+        UpdateStage::Installing,
+        UpdateStage::Failed("disk full".into()),
+    ] {
+        views.push(ViewData {
+            update: Some(UpdateData::new("0.1.99", stage, true)),
+            ..none.clone()
+        });
+    }
+    for stage in [
+        UpdateCheckStage::Checking,
+        UpdateCheckStage::UpToDate("0.1.55".into()),
+        UpdateCheckStage::Failed("offline".into()),
+    ] {
+        views.push(ViewData {
+            update_check: Some(UpdateCheckData::new(stage)),
+            ..none.clone()
+        });
+    }
+    views
+}
 
 /// Where a value or a schema key is: `$.a.b`, `[]` for list items,
 /// `<kind>` for an item kind.
@@ -155,7 +223,14 @@ impl Compare {
 #[test]
 fn the_schema_matches_the_data_model() {
     let mut c = Compare::default();
-    for d in engine_states() {
+    let states = engine_states();
+    for d in &states {
+        c.value(shape(), d, "$");
+    }
+    // `$.view`, which the window adds to the engine's `$`.
+    let mut d = states.last().unwrap().clone();
+    for view in view_states() {
+        d["view"] = serde_json::to_value(view).unwrap();
         c.value(shape(), &d, "$");
     }
     c.unseen();

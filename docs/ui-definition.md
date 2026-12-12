@@ -205,8 +205,9 @@ refused.
   list of runs `{text, url, tint, quiet}`, cut at the end: a run with a
   `url` is a link in the accent color that opens on a click (a
   `babysit://open` link opens its session in this window, as a click on
-  its row does, its `local` host meaning the open session's host; other
-  links open with the system), `tint` colors a run
+  its row does, its `local` host meaning the open session's host; `http`
+  and `https` links open with the system, and links of any other scheme
+  or that are not URLs do not open), `tint` colors a run
   and `quiet` makes it tertiary. A click on a link does nothing else: in
   a collapsible's header it does not toggle the block. `separator` is
   plain text drawn between the runs in the tertiary color (e.g. `" · "`).
@@ -318,7 +319,10 @@ refused.
   `for_each` node's or a menu entry's `for_each` list. A path that does not resolve evaluates to `null`
   (an empty text, a false condition), so it is a warning naming the nearest
   key (`$.session.can_stopp`: did you mean `can_stop`?). So is a template
-  whose `kind` no list has.
+  whose `kind` no list has, and a list source (`virtual_list` and
+  `for_each` items, a menu entry's `for_each`, `select` options, `spans`
+  and `images` values) that resolves to a single value or an object: it
+  shows nothing.
 - **Reaching a list's start**: a `virtual_list` can have
   `"on_reach_start": <action>`, run when its first item is drawn (it
   scrolled into view); again while it stays in view, but not before the
@@ -330,7 +334,10 @@ refused.
   (`kind`, optional `type` and `when`) wins. `type` is the record type of a
   `raw` item, the role of a `message` and the tool name of a `tool` (e.g.
   `{"kind": "tool", "type": "my_tool"}` before the generic tool
-  template). Items without a template show as
+  template); items of other kinds have no type. `ui check` warns about a
+  `type` on such a kind, and about a template that an earlier one always
+  takes the items of (the same kind or `*`, no `type` or the same one,
+  and no `when`). Items without a template show as
   a collapsed raw-JSON row, so new pi record types stay visible.
 - **Actions** (a name, or an object with `name` and arguments):
   `send_prompt`, `abort`, `dequeue`, `send_rpc`, `answer_dialog`, `open_session`,
@@ -363,12 +370,21 @@ refused.
   field, a view, a session kind in a `kinds` value, or a tag color;
   `set_filter` takes a comma-separated list of kinds, `toggle_filter`
   exactly one), `host` without `session`, toggling a text filter field, `set_tag`
-  without a `value` outside a menu's `tag` entry, and an `input` or
-  `$.input.<id>` naming no textarea or select. The window resolves the
+  without a `value` outside a menu's `tag` entry, an argument left out
+  whose default the place cannot give (`send_prompt` without `input`
+  outside a textarea of the layout; `open_session`, `answer_dialog` or
+  `toggle_host` without `session`, `request_id` or `value` in `layout`,
+  or in a template whose items have no `id`, `request_id` or `host`),
+  and an `input` or `$.input.<id>` naming no textarea or select, in any
+  action (menu entries and the strings of `send_rpc`'s `rpc` included).
+  The window resolves the
   bindings in the arguments and sends the result to the engine (see
   [architecture.md](architecture.md)); an action that still does not
   parse runs nothing, and `$.view.notice` says why (an unknown action, or
-  the arguments a known one rejects). `send_prompt`, `abort`, `dequeue`,
+  the arguments a known one rejects). A `session` or `host` that is given
+  but interpolates to nothing is such a rejection: the action never falls
+  back to the item or the open session then (a confirmed Stop whose
+  pending session is gone stops nothing). `send_prompt`, `abort`, `dequeue`,
   `send_rpc`, `answer_dialog`, `set_view` and `load_earlier` act on the session the window
   shows open (from the engine's session header): the window adds it, and
   the engine refuses the action when another session is open by then,
@@ -415,7 +431,9 @@ refused.
   see History). The window sets only `$.input` and `$.view`,
   which the engine never builds; the engine builds the rest. A test
   compares the schema with the `$` the engine builds from the recorded
-  sessions (`crates/nursery-core/tests/data_model.rs`).
+  sessions, and with `$.view` in the window's states (the window builds
+  it from the type the schema describes it with)
+  (`crates/nursery-core/tests/data_model.rs`).
 - **Large raw fields only when read**: a tool item's `args`, `partial` and
   `result`, an assistant item's `blocks` and a session row's `raw` are big
   copies of raw records. The engine leaves them out (they evaluate to
@@ -429,4 +447,9 @@ refused.
   built-in definition reads no optional field but those images. `ui check`
   accepts such definitions; with them, the fields are there.
 - An unknown node or action is a warning: it renders as a placeholder and
-  the rest of the UI keeps working.
+  the rest of the UI keeps working. So is a prop or argument that has no
+  effect: `action` or `checked` on a menu's `separator` or `header`
+  entry (and `for_each` on a separator), `wrap` on a `column` or
+  `scroll` (only rows wrap), a collapsible's `preview` that takes every
+  child after the header (opened, it would show nothing), and a `value`
+  on `toggle_filter` of `running_only` (which is flipped).

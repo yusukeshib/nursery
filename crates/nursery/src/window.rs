@@ -53,6 +53,10 @@ use gpui_kit::component::input::{Enter, TextareaState};
 use gpui_kit::*;
 use nursery_core::engine::{EngineHandle, Event, Op, SessionHeader, patch};
 use nursery_core::transport::SessionRef;
+use nursery_core::ui::data::{
+    HistoryData, NewSessionData, RenameData, UiData, UpdateCheckData, UpdateCheckStage, UpdateData,
+    UpdateStage, ViewData, ViewNotice,
+};
 use nursery_core::ui::{ActionProp, ActionSpec, Definition, Issue, Resizable};
 use serde_json::{Value, json};
 
@@ -427,69 +431,48 @@ impl WindowView {
     /// update, definition status and history). Nothing else of `$` is
     /// written.
     fn compose(&mut self) {
-        let ui_status = if self.ui_errors.is_empty() {
-            "ok"
+        let notice = if self.engine_stopped {
+            Some(ViewNotice::error(
+                "The engine stopped: nothing here updates any more. Restart nursery.",
+            ))
         } else {
-            "error"
+            self.local_notice.as_deref().map(ViewNotice::error)
         };
-        let new_session = match &self.new_session_host {
-            Some(h) => json!({"host": h, "label": nursery_core::sessions::host_label(h)}),
-            None => Value::Null,
-        };
-        let rename = match &self.rename_target {
-            Some((s, title)) => json!({"host": s.host, "id": s.id,
-                "label": title.clone().unwrap_or_else(|| s.id.clone()), "title": title}),
-            None => Value::Null,
-        };
-        let update = match &self.update {
-            Some(u) => {
-                let (state, error) = match &u.state {
-                    UpdateState::Ready => ("ready", None),
-                    UpdateState::Installing => ("installing", None),
-                    UpdateState::Failed(e) => ("failed", Some(e)),
-                };
-                json!({"version": u.staged.version, "state": state,
-                    "ready": state == "ready", "installing": state == "installing",
-                    "failed": state == "failed",
-                    // The check's toast shows instead while it has a result.
-                    "toast": !u.dismissed && self.update_check.is_none(),
-                    "error": error})
-            }
-            None => Value::Null,
-        };
-        let update_check = match &self.update_check {
-            None => Value::Null,
-            Some(c) => {
-                let (state, version, error) = match c {
-                    UpdateCheck::Checking => ("checking", None, None),
-                    UpdateCheck::UpToDate(v) => ("up_to_date", Some(v), None),
-                    UpdateCheck::Failed(e) => ("failed", None, Some(e)),
-                };
-                json!({"state": state, "checking": state == "checking",
-                    "up_to_date": state == "up_to_date", "failed": state == "failed",
-                    "toast": state != "checking", "version": version, "error": error})
-            }
-        };
-        let notice = match &self.local_notice {
-            _ if self.engine_stopped => json!({"level": "error", "error": true,
-                "text": "The engine stopped: nothing here updates any more. Restart nursery."}),
-            Some(text) => json!({"level": "error", "error": true, "text": text}),
-            None => Value::Null,
-        };
+        let update = self.update.as_ref().map(|u| {
+            let stage = match &u.state {
+                UpdateState::Ready => UpdateStage::Ready,
+                UpdateState::Installing => UpdateStage::Installing,
+                UpdateState::Failed(e) => UpdateStage::Failed(e.clone()),
+            };
+            // The check's toast shows instead while it has a result.
+            let toast = !u.dismissed && self.update_check.is_none();
+            UpdateData::new(u.staged.version.clone(), stage, toast)
+        });
+        let update_check = self.update_check.as_ref().map(|c| {
+            UpdateCheckData::new(match c {
+                UpdateCheck::Checking => UpdateCheckStage::Checking,
+                UpdateCheck::UpToDate(v) => UpdateCheckStage::UpToDate(v.clone()),
+                UpdateCheck::Failed(e) => UpdateCheckStage::Failed(e.clone()),
+            })
+        });
         let listed = |s: &SessionRef| self.header.listed.contains(s);
-        let history = json!({
-            "can_go_back": self.history.can_go(Step::Back, listed),
-            "can_go_forward": self.history.can_go(Step::Forward, listed),
-        });
-        Rc::make_mut(&mut self.data)["view"] = json!({
-            "notice": notice,
-            "new_session": new_session,
-            "rename": rename,
-            "update": update,
-            "update_check": update_check,
-            "ui": { "status": ui_status, "errors": self.ui_errors },
-            "history": history,
-        });
+        let view = ViewData {
+            notice,
+            new_session: self.new_session_host.as_deref().map(NewSessionData::new),
+            rename: self
+                .rename_target
+                .as_ref()
+                .map(|(s, title)| RenameData::new(s, title.clone())),
+            update,
+            update_check,
+            ui: UiData::new(self.ui_errors.clone()),
+            history: HistoryData {
+                can_go_back: self.history.can_go(Step::Back, listed),
+                can_go_forward: self.history.can_go(Step::Forward, listed),
+            },
+        };
+        Rc::make_mut(&mut self.data)["view"] =
+            serde_json::to_value(view).expect("`$.view` serializes");
     }
 
     /// Shows the session one step back or forward in the history, past

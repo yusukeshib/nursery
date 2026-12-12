@@ -1157,13 +1157,15 @@ fn spans(node: &Node, p: &nursery_core::ui::SpansProps, env: &Env, cx: &App) -> 
 /// other URL is opened by the system.
 fn open_link(url: &str, view: Option<&WeakEntity<WindowView>>, cx: &mut App) {
     use nursery_core::link::{self, Link, LinkError};
+    if !link::is_openable(url) {
+        return eprintln!("nursery: not opening {url}: only http, https and babysit links open");
+    }
     match (link::parse(url), view) {
         (Ok(Link::Open(session)), Some(view)) => {
             let _ = view.update(cx, |v, cx| v.open_link(session, true, cx));
         }
-        (Ok(_), None) | (Err(LinkError::Scheme(_) | LinkError::Malformed(_)), _) => {
-            cx.open_url(url)
-        }
+        // A web link (or a babysit link without a window to show it in).
+        (Ok(_), None) | (Err(LinkError::Scheme(_)), _) => cx.open_url(url),
         (Err(e), _) => eprintln!("nursery: ignoring URL {url}: {e}"),
     }
 }
@@ -1579,7 +1581,7 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 env.prefix = format!("{list_id}-{}-", item_key(item)).into();
                 env.item = Some(Rc::new(item.clone()));
                 env.list_item = Some((list_id.clone(), ix));
-                let body = match select_template(&env.templates, item, &env.data) {
+                let body = match select_template(&env.templates, item, env.scope()) {
                     // A hidden item takes no space, not even the gap.
                     Some(t) if !shown(&t.layout, &env) => return div().into_any_element(),
                     Some(t) => render_node(&t.layout, &env, cx),
