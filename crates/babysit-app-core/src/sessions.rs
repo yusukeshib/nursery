@@ -514,6 +514,8 @@ pub struct ChildRow<'a> {
     key: String,
     host: &'a str,
     id: &'a str,
+    /// The `babysit://open` link to the session (a link node opens it).
+    url: String,
     /// deck, pi_rpc (a subagent) or process.
     session_kind: SessionKind,
     /// One flag per kind.
@@ -558,6 +560,7 @@ pub fn child_rows<'a>(
                 key: format!("{}/{}", s.host, s.id),
                 host: &s.host,
                 id: &s.id,
+                url: crate::link::open_url(&SessionRef::new(s.host.as_str(), s.id.as_str())),
                 session_kind: kind,
                 deck: kind == SessionKind::Deck,
                 pi_rpc: kind == SessionKind::PiRpc,

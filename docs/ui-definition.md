@@ -223,7 +223,10 @@ refused.
   (trimmed; empty when none) and, made one line, as `item.summary`, and
   no preview (`item.has_preview` is false): collapsed, it is the header
   alone, and its arguments and result are in the body. The user's toggle
-  is kept per item key, so it survives new output.
+  is kept per item key, so it survives new output. On a touch screen a
+  collapsible in a list item starts closed whatever its `open` says; one
+  in the layout (the running children) follows `open` there too, and its
+  toggle is kept per session.
 - **Runs and links**: a `spans` node (`{"type": "spans", "value":
   "$.current.footer.spans", "style": "numeric"}`) draws one line from a
   list of runs `{text, url, tint, quiet}`, cut at the end: a run with a
@@ -448,8 +451,11 @@ refused.
   when earlier output is loaded, and `$.current.prepended` is how far the
   items moved), `$.children` (the running sessions started from the open
   one: babysit 0.25.0 `parent` is its id, on any host; oldest first, with
-  `label`, `host_label` when another host, and a `duration` that ticks
-  every second), `$.log` and
+  `label`, `host_label` when another host, `url` (the session's
+  `babysit://open` link) and a `duration` that ticks every second;
+  `$.children_count` is how many there are. The default definition puts
+  them in a collapsible headed "N running", open by default, with each
+  child's id as a link to it), `$.log` and
   `$.screen` (process views), `$.filter`, `$.hosts`, `$.deck` (list errors,
   busy, the engine's notice, pending Stop), `$.input.<id>` (controls) and
   `$.view`, the window's own state: `notice` (an action the window could

@@ -73,6 +73,8 @@ pub struct DataModel {
     /// `parent` is its id, on any host), oldest first; durations tick every
     /// second.
     children: Vec<crate::sessions::ChildRow<'static>>,
+    /// How many rows `children` has (the default definition's header).
+    children_count: usize,
     /// Text of each textarea and the value of each select, by node id (set
     /// by the window).
     input: BTreeMap<String, String>,
