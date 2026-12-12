@@ -19,6 +19,10 @@ actions!(
         /// File > New Session… without a key in the definition: runs
         /// `begin_new_session`.
         NewSessionSheet,
+        /// nursery > Restart to Update (0.1.N)…: runs `apply_update`.
+        RestartToUpdate,
+        /// nursery > Check for Updates…: checks at once.
+        CheckForUpdates,
         /// Close the sheet (Esc).
         Dismiss,
         /// One text size step up (⌘+).
@@ -114,20 +118,80 @@ pub(super) fn new_session_key(definition: &Definition) -> Option<String> {
         .and_then(|k| shortcut::parse(&k).ok())
 }
 
+/// The update offered, as the app menu shows it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum UpdateMenu {
+    /// No item.
+    #[default]
+    None,
+    /// Restart to Update (`0.1.<N>`)…
+    Ready(String),
+    /// Installing Update…, disabled.
+    Installing,
+}
+
+/// What the app menu's update items show (set by the window, see
+/// `WindowView::app_menu_state`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AppMenuState {
+    pub update: UpdateMenu,
+    /// Check for Updates… can run: nursery runs from a release app bundle.
+    pub can_check: bool,
+    /// A check asked for with Check for Updates… is running.
+    pub checking: bool,
+}
+
+impl Global for AppMenuState {}
+
+/// Sets the menus again when `state` differs from the one they show.
+pub(super) fn set_app_menu_state(state: AppMenuState, definition: &Definition, cx: &mut App) {
+    if cx.try_global::<AppMenuState>() == Some(&state) {
+        return;
+    }
+    cx.set_global(state);
+    set_menus(definition, cx);
+}
+
 /// The app's menus. File > New Session… runs the definition's key for
 /// `begin_new_session` (and shows it) when it binds one. Binds the
 /// definition's keys first: macOS reads an item's key from the keymap when
 /// the menus are set.
+///
+/// The nursery menu has Check for Updates… (always there; disabled while a
+/// check runs or an update installs, and in builds that are not a release
+/// app bundle) and, while an update is offered, Restart to Update
+/// (0.1.N)… (Installing Update…, disabled, while it installs). The
+/// window's [`AppMenuState`] says which. An item is enabled only while
+/// the window handles its action too (macOS asks GPUI on opening a menu).
 pub fn set_menus(definition: &Definition, cx: &mut App) {
     bind_definition_keys(definition, cx);
     let new_session = match new_session_key(definition) {
         Some(key) => MenuItem::action("New Session…", DefinitionKey { key }),
         None => MenuItem::action("New Session…", NewSessionSheet),
     };
+    let state = cx.try_global::<AppMenuState>().cloned().unwrap_or_default();
+    let mut app_items = vec![
+        MenuItem::action("Check for Updates…", CheckForUpdates)
+            .disabled(!state.can_check || state.checking || state.update == UpdateMenu::Installing),
+    ];
+    match &state.update {
+        UpdateMenu::None => {}
+        UpdateMenu::Ready(version) => app_items.push(MenuItem::action(
+            format!("Restart to Update ({version})…"),
+            RestartToUpdate,
+        )),
+        UpdateMenu::Installing => {
+            app_items.push(MenuItem::action("Installing Update…", RestartToUpdate).disabled(true))
+        }
+    }
+    app_items.extend([
+        MenuItem::separator(),
+        MenuItem::action("Quit nursery", Quit),
+    ]);
     cx.set_menus(vec![
         Menu {
             name: "nursery".into(),
-            items: vec![MenuItem::action("Quit nursery", Quit)],
+            items: app_items,
             disabled: false,
         },
         Menu {

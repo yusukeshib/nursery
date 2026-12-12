@@ -90,27 +90,6 @@
             ]
           },
           {
-            "id": "sidebar-update",
-            "type": "column",
-            "padding_x": 18,
-            "padding_y": 8,
-            "gap": 6,
-            "separator": ["top"],
-            "visible": "$.view.update",
-            "children": [
-              { "id": "sidebar-update-text", "type": "text", "text": "Update available ({{ $.view.update.version }})", "style": "secondary", "truncate": true },
-              { "id": "sidebar-update-error", "type": "text", "text": "{{ $.view.update.error }}", "style": "error", "visible": "$.view.update.error" },
-              {
-                "id": "sidebar-update-actions",
-                "type": "row",
-                "children": [
-                  { "id": "sidebar-update-restart", "type": "button", "label": "Restart to Update", "variant": "bordered", "action": "apply_update", "visible": "!$.view.update.installing" },
-                  { "id": "sidebar-update-installing", "type": "button", "label": "Updating…", "variant": "bordered", "action": "apply_update", "disabled": "$.view.update.installing", "visible": "$.view.update.installing" }
-                ]
-              }
-            ]
-          },
-          {
             "id": "sidebar-bottom",
             "type": "row",
             "height": 40,
@@ -407,6 +386,27 @@
             ]
           },
           { "id": "update-toast-restart", "type": "button", "label": "Restart to Update", "variant": "default", "action": "apply_update", "visible": "!$.view.update.installing" }
+        ]
+      },
+      {
+        "id": "update-check-toast",
+        "type": "toast",
+        "visible": "$.view.update_check.toast",
+        "dismiss": "dismiss_update",
+        "children": [
+          { "id": "update-check-toast-current-icon", "type": "icon", "symbol": "check_circle", "style": "title", "visible": "$.view.update_check.up_to_date" },
+          { "id": "update-check-toast-failed-icon", "type": "icon", "symbol": "warning", "style": "title", "tint": "orange", "visible": "$.view.update_check.failed" },
+          { "id": "update-check-toast-current-text", "type": "text", "text": "nursery {{ $.view.update_check.version }} is up to date", "style": "title", "truncate": true, "visible": "$.view.update_check.up_to_date" },
+          {
+            "id": "update-check-toast-failed",
+            "type": "column",
+            "grow": true,
+            "visible": "$.view.update_check.failed",
+            "children": [
+              { "id": "update-check-toast-failed-text", "type": "text", "text": "Could not check for updates", "style": "title", "truncate": true },
+              { "id": "update-check-toast-error", "type": "text", "text": "{{ $.view.update_check.error }}", "style": "caption", "tint": "red", "truncate": true }
+            ]
+          }
         ]
       },
       {

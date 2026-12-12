@@ -357,9 +357,11 @@ pub enum ActionSpec {
     /// nursery.app) and restart nursery. Only from a click: nursery never
     /// restarts on its own.
     ApplyUpdate {},
-    /// Hide the update toast for the version in `$.view.update` (its
-    /// `toast` turns false) until a newer version is offered or nursery
-    /// restarts. The update stays offered (`$.view.update`).
+    /// Close the result of Check for Updates… when
+    /// `$.view.update_check` shows one; else hide the update toast for the
+    /// version in `$.view.update` (its `toast` turns false) until a newer
+    /// version is offered, nursery restarts or Check for Updates… finds
+    /// it again. The update stays offered (`$.view.update`).
     DismissUpdate {},
     /// Load the output before what the open read-only transcript shows
     /// (its `earlier` row), e.g. as the transcript list's

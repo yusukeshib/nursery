@@ -274,7 +274,12 @@ refused.
   shows the app update in one (`update-toast`): "nursery 0.1.N is
   ready" with Restart to Update (`apply_update`), "Installing nursery
   0.1.N…" while it installs, and the error after a failed install, with
-  Restart to Update to retry; ✕ runs `dismiss_update`.
+  Restart to Update to retry; ✕ runs `dismiss_update`. A second toast
+  (`update-check-toast`) shows the result of nursery > Check for
+  Updates… (`$.view.update_check`): "nursery 0.1.N is up to date" or why
+  the check failed; its ✕ runs `dismiss_update` too. The app menu's
+  Restart to Update (0.1.N)… and Check for Updates… items are the
+  window's, not the definition's.
 - **History**: the window keeps the sessions it showed, as a browser
   does, in memory: every change of the open session is a visit (a click
   in the sidebar, `open_adjacent_session`, a `babysit://` link, a new
@@ -330,9 +335,11 @@ refused.
   Session sheet) and `begin_rename` / `cancel_rename` (the Rename sheet,
   `title`: the session's title, by default the item's), `apply_update`
   (install the update in `$.view.update` and restart; see the README's
-  Updates) and `dismiss_update` (hide the update toast for that
-  version: `$.view.update.toast` turns false until a newer version is
-  offered or nursery restarts; the update stays offered). A name alone works
+  Updates) and `dismiss_update` (close the result of Check for Updates…
+  when `$.view.update_check` shows one, else hide the update toast for
+  that version: `$.view.update.toast` turns false until a newer version is
+  offered, nursery restarts or Check for Updates… finds it again; the
+  update stays offered). A name alone works
   for actions that need no argument (`"stop_session"`); otherwise write
   `{"name": "set_view", "value": "screen"}`. The schema (`Action` and
   `ActionSpec`, and `x-actions`) lists every action, its description and
@@ -389,8 +396,12 @@ refused.
   instead of `$.deck.notice`), the open `new_session` and `rename` sheets,
   `update` (a verified app update with `version`, `state` (`ready`,
   `installing`, `failed`), the booleans `ready`, `installing` and
-  `failed` for conditions, `toast` (not dismissed with `dismiss_update`)
-  and `error`, null while there is none), `ui` (the definition's load
+  `failed` for conditions, `toast` (not dismissed with `dismiss_update`,
+  and no `update_check` toast) and `error`, null while there is none),
+  `update_check` (Check for Updates… in the app menu: `state`
+  (`checking`, `up_to_date`, `failed`) with its booleans, `toast` (a
+  result to show), `version` (the running one, when up to date) and
+  `error`, null without a check or once its toast is closed), `ui` (the definition's load
   `status` and `errors`) and `history` (`can_go_back`, `can_go_forward`,
   see History). The window sets only `$.input` and `$.view`,
   which the engine never builds; the engine builds the rest. A test

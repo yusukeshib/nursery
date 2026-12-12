@@ -75,19 +75,21 @@ Decide details from these.
   names (`red`). Stop kills a session nursery started at once; for any
   other session (one nursery only reads) it first asks in a sheet, as a
   Mac app confirms a destructive action: “Stop “title”?” with Cancel
-  (Esc) and a destructive Stop button. When a verified update of the app is ready, a quiet
-  notice sits above the Filter field: "Update available (0.1.N)" in
-  secondary text and a bordered Restart to Update button. It stays until
-  clicked (nursery never restarts on its own); a failed install shows why
-  in red below the text. The same update also shows as a toast floating
+  (Esc) and a destructive Stop button. When a verified update of the app is ready, it
+  shows as a toast floating
   at the top center of the window, over the content (nothing moves): a
   pill on a translucent material (dark in dark mode, light in light mode)
   with a leading check icon, "nursery 0.1.N is ready", an accent Restart
   to Update button and a small round ✕. It shows "Installing nursery
   0.1.N…" while it installs and the error after a failed install (with
-  Restart to Update to retry). ✕ hides the toast for that version until a
-  newer one is ready or nursery restarts; the sidebar notice stays. At the
-  bottom, a Filter
+  Restart to Update to retry). nursery never restarts on its own. ✕ hides
+  the toast for that version until a newer one is ready or nursery
+  restarts; the update stays in the app menu as nursery > Restart to
+  Update (0.1.N)… (Installing Update…, disabled, while it installs), which
+  also retries a failed install. nursery > Check for Updates… (disabled
+  while a check runs, and in builds that do not update themselves) checks
+  at once; "nursery 0.1.N is up to date" or the error shows in the same
+  kind of toast. At the bottom, a Filter
   field and a menu that opens upward (kinds, Running Only, hosts, Reset).
 - **Header**: the session title with its color dot and one line of
   secondary text (host · kind · status; the id first when the session has
