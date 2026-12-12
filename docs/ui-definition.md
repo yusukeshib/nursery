@@ -446,7 +446,10 @@ refused.
   `$.current` (its transcript items, by `kind`; `$.current.stats` is
   pi's footer status line; item keys stay the same
   when earlier output is loaded, and `$.current.prepended` is how far the
-  items moved), `$.log` and
+  items moved), `$.children` (the running sessions started from the open
+  one: babysit 0.25.0 `parent` is its id, on any host; oldest first, with
+  `label`, `host_label` when another host, and a `duration` that ticks
+  every second), `$.log` and
   `$.screen` (process views), `$.filter`, `$.hosts`, `$.deck` (list errors,
   busy, the engine's notice, pending Stop), `$.input.<id>` (controls) and
   `$.view`, the window's own state: `notice` (an action the window could

@@ -1557,10 +1557,11 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 Some(Justify::End) => d.justify_end(),
                 Some(Justify::Start) | None => d,
             };
+            let compact = p.compact == Some(true);
             if style == PressStyle::Row || p.direction != Some(Direction::Column) {
                 // Taller with larger text (rows are never shorter than at
                 // the default size), and a touch target on a touch screen.
-                let height = if env.touch {
+                let height = if env.touch && !compact {
                     touch::ROW_HEIGHT
                 } else {
                     (ROW_HEIGHT * env.scale.max(1.)).round()
@@ -1570,9 +1571,10 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             if env.touch {
                 // An iOS list row: Body text, gray while pressed.
                 let pressed = pal.hover;
-                d = d
-                    .text_size(px(control_text_size(1.)))
-                    .active(move |s| s.bg(pressed));
+                if !compact {
+                    d = d.text_size(px(control_text_size(1.)));
+                }
+                d = d.active(move |s| s.bg(pressed));
             }
             let (mut d, mut inner) = track_hover(d, node, env);
             inner.dimmed = dimmed;

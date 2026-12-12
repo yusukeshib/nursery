@@ -190,6 +190,11 @@ pub struct Engine {
     waiting_timer: Option<(u64, Task<()>)>,
     /// What was published, and to whom.
     publishing: Publishing,
+    /// Now, in seconds since the epoch, for the durations of
+    /// `$.children`: set every second by the clock task.
+    clock: u64,
+    /// The clock task.
+    clock_task: Option<Task<()>>,
 }
 
 impl Engine {
@@ -222,6 +227,8 @@ impl Engine {
                 waiting: HashMap::new(),
                 waiting_timer: None,
                 publishing: Publishing::new(),
+                clock: now_secs(),
+                clock_task: None,
             })
         });
         {
@@ -248,6 +255,7 @@ impl Engine {
     fn start(&mut self) {
         self.start_publisher();
         self.start_list();
+        self.clock_task = Some(self.spawn_task(clock));
     }
 
     /// The tasks to drop when the engine stops.
@@ -257,6 +265,7 @@ impl Engine {
             tasks.extend(open.into_tasks());
         }
         tasks.extend(self.publishing.task.take());
+        tasks.extend(self.clock_task.take());
         tasks.extend(self.waiting_timer.take().map(|(_, t)| t));
         self.publishing.subscribers.clear();
         tasks
@@ -369,3 +378,28 @@ impl Engine {
 
 #[cfg(test)]
 mod tests;
+
+/// Now, in seconds since the epoch.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Sets [`Engine::clock`] every second; the data model changes with it
+/// only while the open session has running children (their durations).
+async fn clock(weak: Weak<RefCell<Engine>>) {
+    loop {
+        // At the next whole second, so every duration ticks together.
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_millis());
+        async_io::Timer::after(std::time::Duration::from_millis(1000 - u64::from(ms))).await;
+        let Some(e) = weak.upgrade() else { return };
+        let mut e = e.borrow_mut();
+        e.clock = now_secs();
+        if e.has_children() {
+            e.mark();
+        }
+    }
+}

@@ -69,6 +69,10 @@ pub struct DataModel {
     session: SessionData,
     /// The open session's transcript.
     current: CurrentData<'static>,
+    /// The running sessions started from the open one (whose babysit
+    /// `parent` is its id, on any host), oldest first; durations tick every
+    /// second.
+    children: Vec<crate::sessions::ChildRow<'static>>,
     /// Text of each textarea and the value of each select, by node id (set
     /// by the window).
     input: BTreeMap<String, String>,

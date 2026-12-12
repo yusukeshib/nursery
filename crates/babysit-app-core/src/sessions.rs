@@ -507,6 +507,141 @@ pub fn adjacent<'a>(
     rows.get(i)
 }
 
+/// A row of `$.children`: a running session started from the open one.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChildRow<'a> {
+    /// `host/id`.
+    key: String,
+    host: &'a str,
+    id: &'a str,
+    /// deck, pi_rpc (a subagent) or process.
+    session_kind: SessionKind,
+    /// One flag per kind.
+    deck: bool,
+    pi_rpc: bool,
+    process: bool,
+    /// The title (pi-babysit sets the tool call's description), else the
+    /// command on one line.
+    label: String,
+    /// The host as the sidebar names it, only when it is not the open
+    /// session's host.
+    host_label: Option<String>,
+    /// RFC 3339 start time.
+    started_at: Option<&'a str>,
+    /// How long it has run: `45s`, `3m 05s`, `2h 07m` (empty without a
+    /// start time).
+    duration: String,
+}
+
+/// The `$.children` rows: the running sessions in `list` whose `parent` is
+/// `open`'s id (on any host; ids are global), oldest first. `now`: seconds
+/// since the epoch.
+pub fn child_rows<'a>(
+    list: impl IntoIterator<Item = &'a SessionInfo>,
+    open: &SessionRef,
+    now: u64,
+) -> Vec<ChildRow<'a>> {
+    let mut rows: Vec<&SessionInfo> = list
+        .into_iter()
+        .filter(|s| is_running_child(s, open))
+        .collect();
+    rows.sort_by(|a, b| {
+        a.started_at
+            .cmp(&b.started_at)
+            .then_with(|| a.host.cmp(&b.host))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    rows.into_iter()
+        .map(|s| {
+            let kind = classify(s);
+            ChildRow {
+                key: format!("{}/{}", s.host, s.id),
+                host: &s.host,
+                id: &s.id,
+                session_kind: kind,
+                deck: kind == SessionKind::Deck,
+                pi_rpc: kind == SessionKind::PiRpc,
+                process: kind == SessionKind::Process,
+                label: match &s.title {
+                    Some(t) => one_line(t, 120),
+                    None => one_line(&command_text(&s.cmd), 120),
+                },
+                host_label: (s.host != open.host).then(|| host_label(&s.host)),
+                started_at: s.started_at.as_deref(),
+                duration: s
+                    .started_at
+                    .as_deref()
+                    .and_then(epoch_secs)
+                    .map(|t| duration_text(now.saturating_sub(t)))
+                    .unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
+/// `s` runs and was started from `open` (its `parent` is `open`'s id).
+pub fn is_running_child(s: &SessionInfo, open: &SessionRef) -> bool {
+    s.is_running()
+        && s.parent.as_deref() == Some(open.id.as_str())
+        && !(s.host == open.host && s.id == open.id)
+}
+
+/// `secs` as `45s`, `3m 05s` or `2h 07m`.
+pub fn duration_text(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+/// An RFC 3339 timestamp (`2026-12-10T19:08:16.078Z`, or with a `±HH:MM`
+/// offset) as seconds since the epoch.
+pub fn epoch_secs(t: &str) -> Option<u64> {
+    let b = t.as_bytes();
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let s = t.get(r)?;
+        if s.bytes().all(|c| c.is_ascii_digit()) {
+            s.parse().ok()
+        } else {
+            None
+        }
+    };
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, s) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    // Fractional seconds, then the offset.
+    let mut i = 19;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    let offset = match b.get(i)? {
+        b'Z' | b'z' if i + 1 == b.len() => 0,
+        sign @ (b'+' | b'-') if i + 6 == b.len() && b[i + 3] == b':' => {
+            let o = num(i + 1..i + 3)? * 3600 + num(i + 4..i + 6)? * 60;
+            if *sign == b'+' { o } else { -o }
+        }
+        _ => return None,
+    };
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + h * 3600 + mi * 60 + s - offset).ok()
+}
+
 /// How a host is named in the sidebar: `This Mac` for `local`, the node
 /// name for `ts://<name>`, else the SSH destination.
 pub fn host_label(host: &str) -> String {
@@ -631,6 +766,20 @@ mod tests {
         assert_eq!(ids(&[]), ["local/l1", "ts://a/a2", "ts://a/a1"]);
         assert_eq!(ids(&["ts://a".to_owned()]), ["local/l1"]);
         assert_eq!(ids(&["local".to_owned()]), ["ts://a/a2", "ts://a/a1"]);
+    }
+
+    #[test]
+    fn durations_and_timestamps() {
+        assert_eq!(duration_text(0), "0s");
+        assert_eq!(duration_text(45), "45s");
+        assert_eq!(duration_text(185), "3m 05s");
+        assert_eq!(duration_text(2 * 3600 + 7 * 60 + 59), "2h 07m");
+        assert_eq!(epoch_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(epoch_secs("2026-12-10T19:08:16.078Z"), Some(1_796_929_696));
+        assert_eq!(epoch_secs("2026-12-10T20:08:16+01:00"), Some(1_796_929_696));
+        assert_eq!(epoch_secs("2000-02-29T00:00:00Z"), Some(951_782_400));
+        assert_eq!(epoch_secs("2026-12-10 19:08"), None);
+        assert_eq!(epoch_secs("2026-12-10T19:08:16"), None);
     }
 
     #[test]

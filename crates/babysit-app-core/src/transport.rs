@@ -167,6 +167,9 @@ pub struct SessionInfo {
     pub cwd: Option<String>,
     /// Human-readable title, when the session has one.
     pub title: Option<String>,
+    /// Id of the session this one was started from (babysit 0.25.0:
+    /// the inherited `$BABYSIT_SESSION_ID`, on any host), when there is one.
+    pub parent: Option<String>,
     pub cmd: Vec<String>,
     pub raw: Value,
 }
@@ -197,6 +200,7 @@ impl SessionInfo {
             started_at: s("started_at"),
             cwd: s("cwd"),
             title: s("title").filter(|t| !t.trim().is_empty()),
+            parent: s("parent").filter(|p| !p.is_empty()),
             cmd: raw
                 .get("cmd")
                 .and_then(Value::as_array)

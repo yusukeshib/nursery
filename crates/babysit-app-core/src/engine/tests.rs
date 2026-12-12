@@ -4505,3 +4505,65 @@ fn reconnect_restarts_the_list_and_the_open_session() {
         "the same session stays open"
     );
 }
+
+#[test]
+fn children_are_the_running_sessions_started_from_the_open_one() {
+    let fake = Fake::new();
+    let child = |host: &str, id: &str, parent: &str, state: &str, cmd: Value, extra: Value| {
+        let mut row = json!({"id": id, "host": host, "state": state, "parent": parent,
+            "started_at": "2020-01-01T00:00:00Z", "cmd": cmd});
+        row.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        fake.put_row(row);
+    };
+    child(
+        "local",
+        "p1",
+        "s1",
+        "running",
+        json!(["sleep", "9"]),
+        json!({"title": "Wait a bit"}),
+    );
+    child(
+        "ts://h1",
+        "a1",
+        "s1",
+        "running",
+        json!(["pi", "--mode", "rpc"]),
+        json!({}),
+    );
+    child("local", "done", "s1", "exited", json!(["true"]), json!({}));
+    child(
+        "local",
+        "other",
+        "s2",
+        "running",
+        json!(["sleep", "9"]),
+        json!({}),
+    );
+    let deck = Deck::new(&fake);
+    assert_eq!(deck.data()["children"], json!([]));
+
+    deck.open("local", "s1");
+    let d = deck.data();
+    let rows = d["children"].as_array().unwrap();
+    let keys: Vec<&str> = rows.iter().map(|r| r["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["local/p1", "ts://h1/a1"]);
+    assert_eq!(rows[0]["label"], "Wait a bit");
+    assert_eq!(rows[0]["process"], true);
+    assert_eq!(rows[0]["host_label"], Value::Null);
+    assert_eq!(rows[1]["label"], "pi --mode rpc");
+    assert_eq!(rows[1]["pi_rpc"], true);
+    assert_eq!(rows[1]["host_label"], "h1");
+    assert!(rows[0]["duration"].as_str().unwrap().ends_with('m'));
+
+    deck.open("local", "s2");
+    let keys: Vec<Value> = deck.data()["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["key"].clone())
+        .collect();
+    assert_eq!(keys, [json!("local/other")]);
+}

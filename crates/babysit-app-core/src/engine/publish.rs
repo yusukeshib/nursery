@@ -93,6 +93,9 @@ struct PublishCache {
     rows: Vec<Option<RowId>>,
     sidebar: Option<SidebarInputs>,
     filter: Option<ListInputs>,
+    /// What `$.children` was built from: the list, the open session and
+    /// the clock.
+    children: Option<(u64, Option<SessionRef>, u64)>,
     /// The log's revision (`None`: no log), and whether its lines were
     /// left out.
     log: Option<(Option<(u64, u64)>, bool)>,
@@ -226,6 +229,7 @@ impl Engine {
             attention: self.attention_rows(),
         };
         let log = (self.log_revision(), self.replaying());
+        let children = (self.list.list_rev, self.current_ref(), self.clock);
         let mut shown = None;
         let mut ops = Vec::new();
         // In the order of `data()`'s keys, as the full diff has them.
@@ -238,6 +242,7 @@ impl Engine {
                 "sessions" if cache.sidebar.as_ref() == Some(&sidebar) => continue,
                 "filter" if cache.filter.as_ref() == Some(&list) => continue,
                 "log" if cache.log == Some(log) => continue,
+                "children" if cache.children.as_ref() == Some(&children) => continue,
                 _ => {}
             }
             let new = self.key_value(key, &mut shown);
@@ -247,6 +252,7 @@ impl Engine {
         cache.sidebar = Some(sidebar);
         cache.filter = Some(list);
         cache.log = Some(log);
+        cache.children = Some(children);
         ops
     }
 
