@@ -2563,12 +2563,25 @@ fn events_carry_the_session_header() {
         last_header(&mut rx, &mut header);
         header.is_some()
     });
-    assert_eq!(header.as_ref().unwrap().session, None);
+    let h = header.clone().unwrap();
+    assert_eq!(h.session, None);
+    assert_eq!(h.status, super::Status::None);
+    assert!(h.list_loaded, "Deck::new waits for the list");
     deck.open("local", "s1");
     wait_for("the open session", || {
         last_header(&mut rx, &mut header);
         header.as_ref().unwrap().session == Some(SessionRef::new("local", "s1"))
     });
+    let h = header.clone().unwrap();
+    assert_eq!(h.status, super::Status::Connecting);
+    assert!(!h.status.settled());
+    // Readiness (`ui render --live` waits for it) is typed too.
+    deck.inject(vec![Update::Reset { messages: vec![] }]);
+    wait_for("the live session", || {
+        last_header(&mut rx, &mut header);
+        header.as_ref().unwrap().status == super::Status::Live
+    });
+    assert!(header.unwrap().status.settled());
     // (Every publish checks the header against `$`: see `publish`.)
 }
 

@@ -48,10 +48,12 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     (`state`, `action`, `uses`), each with one response, and the events of
     `EngineHandle::subscribe`. A subscription gets a snapshot,
     then patches, each with the typed `SessionHeader` of its revision (the
-    open session, its title, how far earlier output moved the transcript,
+    open session, its status, whether the list has loaded, its title, how
+    far earlier output moved the transcript,
     whether earlier output can be loaded, the engine's notice, and every
     session the hosts list, which `$` has only filtered): what the
-    window acts on, so it never reads `$` by fixed paths. A patch can
+    window acts on (and `ui render --live`, which waits for the list and
+    the session to load), so neither reads `$` by fixed paths. A patch can
     carry only a new header (the listed sessions changed, `$` did not). Patches are
     `set` for a changed key, `splice` for the long lists
     (transcript items, sessions, log lines). Patches are coalesced (at most

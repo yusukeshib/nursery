@@ -14,6 +14,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -280,6 +281,12 @@ pub struct SessionHeader {
     /// The open session (`$.session.host` and `$.session.id` while
     /// `$.session.open`).
     pub session: Option<SessionRef>,
+    /// Its status (`$.session.status`): whether it has loaded what it
+    /// shows ([`Status::settled`]).
+    pub status: Status,
+    /// Every known host has reported its sessions or an error
+    /// (`$.deck.list_loaded`).
+    pub list_loaded: bool,
     /// Its title (`$.session.title`).
     pub title: Option<String>,
     /// How far the items of [`Self::ITEMS`] moved down since the session
@@ -300,6 +307,46 @@ pub struct SessionHeader {
 impl SessionHeader {
     /// The list whose items [`Self::prepended`] counts.
     pub const ITEMS: &'static str = "$.current.items";
+}
+
+/// The open session's status (`$.session.status`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// No session is open.
+    #[default]
+    None,
+    Connecting,
+    /// A read-only backlog is being read.
+    Loading,
+    Live,
+    Reconnecting,
+    Exited,
+    Error,
+}
+
+impl Status {
+    /// The session shows what there is to load: it is live, has ended or
+    /// failed (not opening, reading its backlog or reconnecting).
+    pub fn settled(self) -> bool {
+        match self {
+            Status::Live | Status::Exited | Status::Error => true,
+            Status::None | Status::Connecting | Status::Loading | Status::Reconnecting => false,
+        }
+    }
+
+    /// As `$.session.status` names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::None => "none",
+            Status::Connecting => "connecting",
+            Status::Loading => "loading",
+            Status::Live => "live",
+            Status::Reconnecting => "reconnecting",
+            Status::Exited => "exited",
+            Status::Error => "error",
+        }
+    }
 }
 
 /// One change of a patch. Paths are JSON pointers.
@@ -572,6 +619,8 @@ mod tests {
             ],
             header: SessionHeader {
                 session: Some(SessionRef::new("local", "s1")),
+                status: Status::Live,
+                list_loaded: true,
                 title: Some("Fix".into()),
                 prepended: 3,
                 can_load_earlier: true,
@@ -591,7 +640,8 @@ mod tests {
             json!({"event": "patch", "rev": 2, "ops": [
                 {"op": "set", "path": "/session", "value": {"open": true}},
                 {"op": "splice", "path": "/sessions", "start": 1, "delete": 0, "insert": [{"key": "a"}]},
-            ], "header": {"session": {"host": "local", "id": "s1"}, "title": "Fix",
+            ], "header": {"session": {"host": "local", "id": "s1"}, "status": "live",
+                "list_loaded": true, "title": "Fix",
                 "prepended": 3, "can_load_earlier": true, "notice": ["error", "failed"],
                 "listed": [{"host": "local", "id": "s1"}, {"host": "ts://a", "id": "s2"}]}})
         );
@@ -604,6 +654,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&snap).unwrap(),
             json!({"event": "snapshot", "rev": 0, "data": {}, "header": {"session": null,
+                "status": "none", "list_loaded": false,
                 "title": null, "prepended": 0, "can_load_earlier": false, "notice": null,
                 "listed": []}})
         );

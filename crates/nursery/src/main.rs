@@ -613,7 +613,7 @@ fn live_data(
     wait: Duration,
     uses: ui::DataUses,
 ) -> Result<serde_json::Value> {
-    use nursery_core::engine::protocol::{Action, Method};
+    use nursery_core::engine::protocol::{Action, Event, Method};
     let session = session
         .map(|s| {
             s.rsplit_once('/')
@@ -633,6 +633,8 @@ fn live_data(
         },
     );
     engine.set_uses(uses);
+    // Readiness comes from the typed header of the events, never from `$`.
+    let mut events = engine.subscribe();
     let result = (|| {
         let block = |m: Method| futures::executor::block_on(engine.call(m));
         if let Some(s) = &session {
@@ -643,19 +645,26 @@ fn live_data(
             .map_err(anyhow::Error::msg)?;
         }
         let deadline = std::time::Instant::now() + wait;
+        let mut header = engine::SessionHeader::default();
         loop {
-            let data = block(Method::State).map_err(anyhow::Error::msg)?;
-            let listed = data["deck"]["list_loaded"].as_bool() == Some(true);
-            let status = data["session"]["status"].as_str().unwrap_or("none");
-            let opened = session.is_none()
-                || !matches!(status, "none" | "connecting" | "loading" | "reconnecting");
-            if listed && opened {
+            while let Ok(event) = events.try_recv() {
+                header = match event {
+                    Event::Snapshot { header, .. } | Event::Patch { header, .. } => header,
+                };
+            }
+            let opened =
+                session.is_none() || (header.session == session && header.status.settled());
+            if header.list_loaded && opened {
                 // Let a live stream deliver what is already buffered.
                 std::thread::sleep(Duration::from_millis(500));
                 return block(Method::State).map_err(anyhow::Error::msg);
             }
             if std::time::Instant::now() >= deadline {
-                bail!("data not loaded after {wait:?} (list loaded: {listed}, session: {status})");
+                bail!(
+                    "data not loaded after {wait:?} (list loaded: {}, session: {})",
+                    header.list_loaded,
+                    header.status.as_str()
+                );
             }
             std::thread::sleep(Duration::from_millis(250));
         }

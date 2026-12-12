@@ -83,7 +83,7 @@ pub use actions::CONFIRM_DELAY;
 pub use data::render_data;
 pub use handle::EngineHandle;
 pub use open::{Connection, View};
-pub use protocol::{Action, Event, Method, Op, Request, Response, SessionHeader};
+pub use protocol::{Action, Event, Method, Op, Request, Response, SessionHeader, Status};
 
 /// How an engine runs.
 #[derive(Debug, Clone, Default)]
