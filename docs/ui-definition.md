@@ -364,7 +364,9 @@ refused.
   the arguments a known one rejects). `send_prompt`, `abort`, `dequeue`,
   `send_rpc`, `answer_dialog`, `set_view` and `load_earlier` act on the session the window
   shows open (from the engine's session header): the window adds it, and
-  the engine refuses the action when another session is open by then.
+  the engine refuses the action when another session is open by then,
+  silently (no notice: the action belongs to a session no longer shown;
+  the composer keeps the text of a prompt refused so).
   `send_prompt`, `abort`, `send_rpc` and `answer_dialog` are refused (with a transcript
   notice) unless the session is controlled and live
   (`$.session.connected`); the composer's text stays until the prompt is
