@@ -103,6 +103,26 @@ pub struct Node {
     pub children: Vec<Node>,
 }
 
+impl Node {
+    /// Whether the node is shown in `scope`, given that its ancestors are:
+    /// its `visible` condition holds and, for a `row` or `column`, its
+    /// `hidden` one does not (a hidden container keeps its room but shows
+    /// nothing and takes no input).
+    pub fn shown_in(&self, scope: path::Scope<'_>) -> bool {
+        let visible = self
+            .visible
+            .as_ref()
+            .is_none_or(|c| path::condition(c, scope));
+        let hidden = match &self.kind {
+            NodeKind::Row(p) | NodeKind::Column(p) => {
+                p.hidden.as_ref().is_some_and(|c| path::condition(c, scope))
+            }
+            _ => false,
+        };
+        visible && !hidden
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum NodeKind {
     Row(ContainerProps),

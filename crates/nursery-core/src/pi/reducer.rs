@@ -43,9 +43,10 @@ pub struct Transcript {
     pub state: Option<Value>,
     /// Last `get_session_stats` data (see [`crate::pi::stats`]).
     pub session_stats: Option<Value>,
-    /// The `usage` of the latest assistant message (its cache hit rate is
-    /// pi's `CH`).
-    pub last_usage: Option<Value>,
+    /// What the transcript tells about the status line: the latest
+    /// assistant message's `usage` (its cache hit rate is pi's `CH`), the
+    /// context it used and its model (see [`crate::pi::stats`]).
+    pub observed: crate::pi::stats::Observed,
     /// Extension `setStatus` / `setWidget` / `setTitle` state.
     pub extension: ExtensionState,
     /// Pending steering and follow-up messages (`queue_update`).
@@ -332,6 +333,7 @@ impl Transcript {
         self.items
             .retain(|i| matches!(i.body, ItemBody::Notice { .. }));
         self.in_flight = None;
+        self.observed = Default::default();
         for m in messages {
             let record = Record::from_value(json!({"type": "message_end", "message": m}));
             match &record.kind {
@@ -572,10 +574,12 @@ impl Transcript {
     }
 
     fn message_end(&mut self, msg: &Message, raw: &Value) {
-        if msg.role == "assistant"
-            && let Some(u) = raw.get("usage").filter(|u| u.is_object())
-        {
-            self.last_usage = Some(u.clone());
+        match msg.role.as_str() {
+            "assistant" => self.observed.assistant(raw),
+            // The first message after a compaction (a `get_messages`
+            // snapshot).
+            "compactionSummary" => self.observed.compacted(),
+            _ => {}
         }
         if msg.role == "toolResult"
             && let Some(id) = raw.get("toolCallId").and_then(Value::as_str)
@@ -1067,7 +1071,12 @@ pub fn apply(t: &mut Transcript, line: &Line) {
         Kind::ToolExecutionEnd(x) => t.tool_event(x, ExecPhase::End),
         Kind::ExtensionUiRequest(req) => t.extension_ui(req, &record.raw),
         Kind::QueueUpdate(q) => t.queue_update(q),
-        Kind::Unknown => t.push_unknown(record.raw.clone()),
+        Kind::Unknown => {
+            if is_compaction(&record.raw) {
+                t.observed.compacted();
+            }
+            t.push_unknown(record.raw.clone())
+        }
         Kind::Malformed { error } => {
             t.push_raw(record.raw.clone(), format!("could not parse: {error}"))
         }
@@ -1144,6 +1153,14 @@ pub fn open_dialogs<'a>(lines: impl IntoIterator<Item = &'a Line>) -> Vec<OpenDi
             _ => None,
         })
         .collect()
+}
+
+/// A `compaction_end` event of a compaction that happened (not aborted,
+/// with a result).
+fn is_compaction(raw: &Value) -> bool {
+    raw.get("type").and_then(Value::as_str) == Some("compaction_end")
+        && raw.get("aborted").and_then(Value::as_bool) != Some(true)
+        && raw.get("result").is_some_and(Value::is_object)
 }
 
 /// The first non-empty line of `s`, trimmed, at most `max` characters

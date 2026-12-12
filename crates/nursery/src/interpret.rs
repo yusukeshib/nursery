@@ -264,6 +264,14 @@ fn container(base: Div, props: &ContainerProps, env: &Env, cx: &App) -> Div {
     if props.mono {
         d = d.font_family(MONO_FONT);
     }
+    // Laid out, not painted: GPUI paints nothing of a hidden element and
+    // registers none of its listeners.
+    if env.condition(&props.hidden) {
+        d = d.invisible();
+    }
+    if props.overlay {
+        d = d.absolute().top_0().left_0().size_full();
+    }
     if props.drag {
         d = d.on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, cx| {
             // On text, a press selects it instead.
@@ -325,9 +333,11 @@ fn container_node(
             .clone()
             .map(|view| resize_handle(node, width, limits, view, env));
     }
-    d.children(children(node, env, cx))
-        .children(handle)
-        .into_any_element()
+    let d = d.children(children(node, env, cx)).children(handle);
+    // Window tests find containers by node id to compare where they are.
+    #[cfg(test)]
+    let d = d.id(env.element_id(&node.id)).test_support();
+    d.into_any_element()
 }
 
 fn resize_handle(

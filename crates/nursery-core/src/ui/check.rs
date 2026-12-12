@@ -849,6 +849,18 @@ impl Checker {
                         Some("a container in `layout`".into()),
                     );
                 }
+                if let Some(cond) = &c.hidden {
+                    self.condition(&format!("{p}/hidden"), cond, ctx);
+                }
+                for (key, set) in [("hidden", c.hidden.is_some()), ("overlay", c.overlay)] {
+                    if set && ty == "scroll" {
+                        self.error(
+                            &format!("{p}/{key}"),
+                            format!("`{key}` applies to `row` and `column` only"),
+                            Some("a row or column".into()),
+                        );
+                    }
+                }
                 match ty.as_str() {
                     "row" => NodeKind::Row(c),
                     "column" => NodeKind::Column(c),
@@ -1831,6 +1843,28 @@ mod tests {
             "{:#?}",
             c.issues
         );
+    }
+
+    #[test]
+    fn hidden_and_overlay_are_for_rows_and_columns() {
+        let text = r#"{"version": 1, "layout": {"id": "root", "type": "column", "children": [
+            {"id": "a", "type": "row", "hidden": "!$.session.writable"},
+            {"id": "b", "type": "column", "overlay": true},
+            {"id": "c", "type": "scroll", "hidden": "$.session.open", "overlay": true},
+            {"id": "d", "type": "row", "hidden": "$.session.nope"}
+        ]}}"#;
+        let c = check(text);
+        let e = |s: &str| (Severity::Error, s.to_owned());
+        assert_eq!(
+            pointers(text),
+            vec![
+                e("/layout/children/2/hidden"),
+                e("/layout/children/2/overlay"),
+                // An unknown path, as in any condition.
+                (Severity::Warning, "/layout/children/3/hidden".to_owned()),
+            ]
+        );
+        assert!(!c.ok());
     }
 
     #[test]

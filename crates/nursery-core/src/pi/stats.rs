@@ -13,6 +13,13 @@
 //! - the model id and, for reasoning models, the thinking level
 //!   (`get_state`), and ` (auto)` while auto-compaction is on.
 //!
+//! Until pi has answered `get_session_stats` (a deck session right after it
+//! opens, a read-only session whose output holds no answer yet), the line
+//! shows what the transcript itself tells ([`Observed`]): the context the
+//! latest assistant message used, as pi's `getContextUsage` counts it, and
+//! its model. The usage totals and the cost are left out: a read-only
+//! transcript may hold only part of the session.
+//!
 //! Every number is formatted as pi formats it ([`format_tokens`], one
 //! decimal for percentages, three for the cost). pi adds ` (sub)` to the
 //! cost while the model's provider is used through a subscription, which
@@ -66,13 +73,68 @@ pub fn cache_hit_rate(usage: &Value) -> Option<f64> {
     (prompt > 0.0).then(|| get("cacheRead") / prompt * 100.0)
 }
 
+/// pi's context tokens of an assistant message's `usage`
+/// (`calculateContextTokens`): its `totalTokens`, else the sum of its parts.
+fn context_tokens(usage: &Value) -> u64 {
+    let get = |k: &str| num(usage.get(k));
+    match get("totalTokens") {
+        0 => get("input") + get("output") + get("cacheRead") + get("cacheWrite"),
+        total => total,
+    }
+}
+
+/// What the transcript itself tells about the status line, as pi's footer
+/// reads it from the session's entries: the latest assistant message's
+/// `usage` (pi's `CH`), the context it used and its model. Kept by the
+/// reducer for every kind of session, the same way.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Observed {
+    /// The `usage` of the latest assistant message.
+    pub usage: Option<Value>,
+    /// The context tokens of the latest assistant message that counts for
+    /// pi's context usage (not aborted or failed, more than 0 tokens);
+    /// `Some(None)` after a compaction, until the next such message.
+    pub context_tokens: Option<Option<u64>>,
+    /// The `model` id of the latest assistant message.
+    pub model: Option<String>,
+}
+
+impl Observed {
+    /// Takes in an assistant message (its `message` object).
+    pub fn assistant(&mut self, message: &Value) {
+        if let Some(u) = message.get("usage").filter(|u| u.is_object()) {
+            self.usage = Some(u.clone());
+            let stop = message.get("stopReason").and_then(Value::as_str);
+            let tokens = context_tokens(u);
+            if !matches!(stop, Some("aborted" | "error")) && tokens > 0 {
+                self.context_tokens = Some(Some(tokens));
+            }
+        }
+        if let Some(m) = message
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+        {
+            self.model = Some(m.to_owned());
+        }
+    }
+
+    /// The session was compacted: the context is unknown until the next
+    /// assistant message (as pi shows it).
+    pub fn compacted(&mut self) {
+        self.context_tokens = Some(None);
+    }
+}
+
 /// pi's footer status line, from pi's `get_session_stats` and `get_state`
 /// (asked when a deck session opens and after each assistant message and
-/// run; read-only sessions show what their output holds), formatted as
+/// run; read-only sessions show the latest answers their output holds,
+/// asked by their parent) and the transcript ([`Observed`]), formatted as
 /// pi formats it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, JsonSchema)]
 pub struct StatsData {
-    /// pi has answered `get_session_stats` (else the texts are empty).
+    /// There is a line to show: pi has answered `get_session_stats`, or
+    /// the transcript has an assistant message (else the texts are empty).
     pub available: bool,
     /// `↑945k ↓2.6M R645M W7.6M CH98.8% $246.322 54.6%/1.0M (auto)`:
     /// input, output, cache read and cache write tokens, the latest
@@ -87,7 +149,8 @@ pub struct StatsData {
     pub model_text: String,
     /// `text` and `model_text` on one line.
     pub line: String,
-    /// Context usage in percent; null right after a compaction.
+    /// Context usage in percent; null when unknown (right after a
+    /// compaction, or without the context window).
     pub context_percent: Option<f64>,
     /// Over 70 % (pi shows it as a warning) / over 90 % (as an error).
     pub context_warning: bool,
@@ -96,18 +159,108 @@ pub struct StatsData {
 
 /// `$.current.stats`: the footer's parts and texts. `stats`: the data of
 /// the last `get_session_stats` response; `state`: of the last `get_state`;
-/// `usage`: the latest assistant message's usage. Without `stats` it is not
-/// `available` (and the texts are empty).
-pub fn data(stats: Option<&Value>, state: Option<&Value>, usage: Option<&Value>) -> StatsData {
-    let Some(stats) = stats else {
-        return StatsData::default();
+/// `observed`: what the transcript tells. Without `stats` the line has the
+/// context usage and the model from `observed` (and the window and the
+/// thinking level from `state`); without either it is not `available` (and
+/// the texts are empty).
+pub fn data(stats: Option<&Value>, state: Option<&Value>, observed: &Observed) -> StatsData {
+    let model = state.and_then(|s| s.get("model")).filter(|m| m.is_object());
+    let auto = state
+        .and_then(|s| s.get("autoCompactionEnabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let auto = if auto { " (auto)" } else { "" };
+    let model_window = model
+        .and_then(|m| m.get("contextWindow"))
+        .and_then(Value::as_f64);
+    let (usage_text, context_text, percent) = match stats {
+        Some(stats) => from_stats(stats, model, observed.usage.as_ref(), model_window, auto),
+        None if observed.context_tokens.is_none() && observed.model.is_none() => {
+            return StatsData::default();
+        }
+        None => {
+            let window = model_window.map_or(0, |w| w.max(0.0) as u64);
+            let (context_text, percent) = match observed.context_tokens {
+                Some(Some(tokens)) if window > 0 => {
+                    let p = tokens as f64 / window as f64 * 100.0;
+                    (context_text(Some(p), window, auto), Some(p))
+                }
+                Some(None) if window > 0 => (context_text(None, window, auto), None),
+                Some(Some(tokens)) => (format!("{} context{auto}", format_tokens(tokens)), None),
+                Some(None) => (format!("? context{auto}"), None),
+                None => (String::new(), None),
+            };
+            (String::new(), context_text, percent)
+        }
     };
+
+    let model_text = match model.and_then(|m| m.get("id")).and_then(Value::as_str) {
+        Some(id) => {
+            let reasoning = model
+                .and_then(|m| m.get("reasoning"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let thinking = state
+                .and_then(|s| s.get("thinkingLevel"))
+                .and_then(Value::as_str)
+                .unwrap_or("off");
+            if !reasoning {
+                id.to_owned()
+            } else if thinking == "off" {
+                format!("{id} • thinking off")
+            } else {
+                format!("{id} • {thinking}")
+            }
+        }
+        // Not asked yet (or a read-only session's parent has not): the
+        // model of the latest assistant message, without the thinking
+        // level it does not tell.
+        None => observed
+            .model
+            .clone()
+            .unwrap_or_else(|| "no-model".to_owned()),
+    };
+    let text = [usage_text.as_str(), context_text.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let p = percent.unwrap_or(0.0);
+    StatsData {
+        available: true,
+        line: format!("{text}  {model_text}"),
+        text,
+        usage_text,
+        context_text,
+        model_text,
+        context_percent: percent,
+        context_warning: p > 70.0 && p <= 90.0,
+        context_error: p > 90.0,
+    }
+}
+
+/// The context usage / window as pi shows it (`54.6%/1.0M (auto)`, `?/200k`).
+fn context_text(percent: Option<f64>, window: u64, auto: &str) -> String {
+    match percent {
+        Some(p) => format!("{}%/{}{auto}", js_fixed(p, 1), format_tokens(window)),
+        None => format!("?/{}{auto}", format_tokens(window)),
+    }
+}
+
+/// The usage totals and cost, the context usage text and percent of a
+/// `get_session_stats` answer.
+fn from_stats(
+    stats: &Value,
+    model: Option<&Value>,
+    usage: Option<&Value>,
+    model_window: Option<f64>,
+    auto: &str,
+) -> (String, String, Option<f64>) {
     let tokens = stats.get("tokens");
     let t = |k: &str| num(tokens.and_then(|t| t.get(k)));
     let (input, output, cache_read, cache_write) =
         (t("input"), t("output"), t("cacheRead"), t("cacheWrite"));
     let cost = stats.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
-    let model = state.and_then(|s| s.get("model")).filter(|m| m.is_object());
     let provider = model
         .and_then(|m| m.get("provider"))
         .and_then(Value::as_str);
@@ -140,11 +293,7 @@ pub fn data(stats: Option<&Value>, state: Option<&Value>, usage: Option<&Value>)
     let window = context
         .and_then(|c| c.get("contextWindow"))
         .and_then(Value::as_f64)
-        .or_else(|| {
-            model
-                .and_then(|m| m.get("contextWindow"))
-                .and_then(Value::as_f64)
-        })
+        .or(model_window)
         .map_or(0, |w| w.max(0.0) as u64);
     // No context usage at all: 0 (pi's default); a null percent (just
     // after a compaction): unknown.
@@ -153,50 +302,11 @@ pub fn data(stats: Option<&Value>, state: Option<&Value>, usage: Option<&Value>)
         Some(Some(p)) => Some(p.as_f64().unwrap_or(0.0)),
         _ => Some(0.0),
     };
-    let auto = state
-        .and_then(|s| s.get("autoCompactionEnabled"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let auto = if auto { " (auto)" } else { "" };
-    let usage_text = parts.join(" ");
-    let context_text = match percent {
-        Some(p) => format!("{}%/{}{auto}", js_fixed(p, 1), format_tokens(window)),
-        None => format!("?/{}{auto}", format_tokens(window)),
-    };
-    parts.push(context_text.clone());
-
-    let model_id = model
-        .and_then(|m| m.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or("no-model");
-    let reasoning = model
-        .and_then(|m| m.get("reasoning"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let thinking = state
-        .and_then(|s| s.get("thinkingLevel"))
-        .and_then(Value::as_str)
-        .unwrap_or("off");
-    let model_text = if !reasoning {
-        model_id.to_owned()
-    } else if thinking == "off" {
-        format!("{model_id} • thinking off")
-    } else {
-        format!("{model_id} • {thinking}")
-    };
-    let text = parts.join(" ");
-    let p = percent.unwrap_or(0.0);
-    StatsData {
-        available: true,
-        line: format!("{text}  {model_text}"),
-        text,
-        usage_text,
-        context_text,
-        model_text,
-        context_percent: percent,
-        context_warning: p > 70.0 && p <= 90.0,
-        context_error: p > 90.0,
-    }
+    (
+        parts.join(" "),
+        context_text(percent, window, auto),
+        percent,
+    )
 }
 
 #[cfg(test)]
@@ -205,7 +315,59 @@ mod tests {
     use serde_json::json;
 
     fn status(stats: Option<&Value>, state: Option<&Value>, usage: Option<&Value>) -> Value {
-        serde_json::to_value(data(stats, state, usage)).unwrap()
+        let observed = Observed {
+            usage: usage.cloned(),
+            ..Observed::default()
+        };
+        serde_json::to_value(data(stats, state, &observed)).unwrap()
+    }
+
+    /// Before `get_session_stats`: the context usage and the model of the
+    /// latest assistant message that counts (pi's `getContextUsage`), the
+    /// window and thinking level from `get_state` when it is known.
+    #[test]
+    fn before_session_stats_from_the_transcript() {
+        let mut o = Observed::default();
+        assert_eq!(data(None, None, &o), StatsData::default());
+        o.assistant(&json!({"role": "assistant", "model": "claude-opus-5-5",
+            "usage": {"input": 10, "output": 2_000, "cacheRead": 44_000, "cacheWrite": 4_000}}));
+        let v = data(None, None, &o);
+        assert!(v.available);
+        assert_eq!(v.usage_text, "");
+        assert_eq!(v.text, "50k context (auto)");
+        assert_eq!(v.model_text, "claude-opus-5-5");
+        assert_eq!(v.context_percent, None);
+        // `totalTokens` counts when present; an aborted or failed message,
+        // or one of 0 tokens, does not count (its model does).
+        o.assistant(
+            &json!({"role": "assistant", "model": "m2", "stopReason": "aborted",
+            "usage": {"input": 1, "totalTokens": 1}}),
+        );
+        o.assistant(&json!({"role": "assistant", "model": "m2",
+            "usage": {"input": 0, "output": 0}}));
+        assert_eq!(o.context_tokens, Some(Some(50_010)));
+        assert_eq!(o.model.as_deref(), Some("m2"));
+        o.assistant(&json!({"role": "assistant", "model": "claude-opus-5-5",
+            "usage": {"input": 1, "totalTokens": 160_000}}));
+        // With get_state: the window (percent and pi's thresholds), the
+        // model with its thinking level, the auto-compaction mark.
+        let v = data(None, Some(&state("anthropic", false)), &o);
+        assert_eq!(v.text, "80.0%/200k");
+        assert_eq!(v.context_text, v.text);
+        assert_eq!(v.model_text, "claude-opus-5-5 • high");
+        assert!(v.context_warning);
+        // After a compaction: unknown until the next assistant message.
+        o.compacted();
+        assert_eq!(
+            data(None, Some(&state("anthropic", true)), &o).text,
+            "?/200k (auto)"
+        );
+        assert_eq!(data(None, None, &o).text, "? context (auto)");
+        // pi's answer replaces it all.
+        let v = data(Some(&stats()), Some(&state("anthropic", false)), &o);
+        assert_eq!(v.text, "↑945k ↓2.6M R645M W7.6M CH0.0% $246.322 54.6%/1.0M");
+        // Its model id stands in for a missing get_state.
+        assert_eq!(data(Some(&stats()), None, &o).model_text, "claude-opus-5-5");
     }
 
     #[test]

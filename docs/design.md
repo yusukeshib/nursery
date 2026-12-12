@@ -117,12 +117,23 @@ Decide details from these.
   result (e.g. `read` of a screenshot) show below the header even while it
   is collapsed, as in pi's TUI. Clicking an image opens a preview sheet
   with the image as large as fits the window (its aspect kept); Esc, a
-  click outside the image or the close button closes it. A read-only
-  session shows a note where the composer would be, and so does a
-  session nursery started once it has ended (exited, killed or dead):
-  "This session has ended.", with its transcript still readable. A
-  session that runs keeps its composer, disabled with the reason while it
-  connects or reconnects.
+  click outside the image or the close button closes it.
+- **Read-only sessions look like the ones nursery controls**: a pi
+  subagent (driven by its parent) has the same header (its kind reads
+  `pi`), transcript, extension widgets, status line and dialog cards, each
+  in the same place. Only the composer row is a note instead
+  ("Read-only: this subagent is driven by its parent session."), drawn
+  over the composer's row, which stays laid out but hidden, so nothing
+  else moves whatever the text size; the queue has no `⌥↑` hint. A
+  session nursery started has the same note once it has ended (exited,
+  killed or dead): "This session has ended.", with its transcript still
+  readable. A session that runs keeps its composer, disabled with the
+  reason while it connects or reconnects. What differs on purpose: a
+  read-only transcript is read from the end of the output (its earlier
+  part loads on scrolling up), and while its last 256 KiB are replayed
+  the view shows `loading history… N%` instead of a transcript scrolling
+  by; a dialog's answer controls write, so a read-only session shows what
+  the dialog offers and who answers instead (below).
 - **Extension dialogs** are cards in the transcript: an orange warning
   symbol while pi waits, the title and message, then the answer controls
   of pi's dialog: one push button per option (select), a text field with
@@ -162,8 +173,13 @@ Decide details from these.
   hyperlinks are links (accent color) that open on a click (a
   `babysit://open` link opens its session in the window, `local` being
   the host of the session that shows it; other links open with the
-  system). A read-only session shows the line under its note while there
-  is something to show.
+  system). A read-only session has the line in the same place, from the
+  latest `get_session_stats` and `get_state` answers its output holds
+  (its parent asks for them). Until pi has answered (a session just
+  opened, a subagent whose output holds no answer yet), the line shows
+  what the transcript tells: the context the latest assistant message
+  used (as a percentage of the window once `get_state` gave it, else as
+  tokens, `46k context`) and its model.
 
 ## Focus, selection and drops
 

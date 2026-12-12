@@ -1,7 +1,7 @@
 //! Queries over the definition's layout: its textareas, selects and
 //! virtual lists, which nodes are shown, and its sheets.
 
-use nursery_core::ui::path::{self, Scope};
+use nursery_core::ui::path::Scope;
 use nursery_core::ui::{ActionProp, Node, NodeKind, SelectProps, TextareaProps};
 
 /// A virtual list of a layout: id, follow tail, items, `on_reach_start`.
@@ -30,11 +30,10 @@ pub(super) fn collect(
     }
 }
 
-/// Whether `node` and its ancestors (the caller checked those) are shown.
+/// Whether `node` and its ancestors (the caller checked those) are shown:
+/// what a `hidden` container holds is not (it takes no focus or keys).
 fn node_shown(node: &Node, scope: Scope<'_>) -> bool {
-    node.visible
-        .as_ref()
-        .is_none_or(|c| path::condition(c, scope))
+    node.shown_in(scope)
 }
 
 /// Whether a `sheet` node of the layout is shown.

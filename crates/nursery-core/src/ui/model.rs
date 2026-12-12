@@ -210,6 +210,17 @@ pub struct ContainerProps {
     /// dragged over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drop_files: Option<String>,
+    /// `row` and `column`: a condition (`path` / `!path`). While it holds,
+    /// the container keeps its place and size but is not drawn, and
+    /// nothing in it takes clicks, keys or focus (unlike `visible`, which
+    /// removes it from the layout). With an `overlay` sibling it lets
+    /// something else take exactly its room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<String>,
+    /// `row` and `column`: drawn over its parent container, filling it,
+    /// outside the parent's flow (it takes no room and no gap of its own).
+    #[serde(default)]
+    pub overlay: bool,
 }
 
 /// Width limits of a `resizable` container, in logical pixels.

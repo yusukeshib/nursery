@@ -1180,7 +1180,8 @@ fn status_line_from_stats_state_and_the_latest_usage() {
             .iter()
             .all(|i| !matches!(i.body, ItemBody::Notice { .. }))
     );
-    // A pi without get_session_stats: no line, and no notice.
+    // A pi without get_session_stats: no notice, and only what the
+    // transcript tells (the latest assistant message's context).
     apply(
         &mut t,
         &line(
@@ -1188,12 +1189,64 @@ fn status_line_from_stats_state_and_the_latest_usage() {
                      "error": "Unknown command"}),
         ),
     );
-    assert_eq!(t.to_value()["stats"]["available"], false);
+    let s = &t.to_value()["stats"];
+    assert_eq!(s["text"], "0.0%/1.0M");
+    assert_eq!(s["model_text"], "m • high");
     assert!(
         t.items
             .iter()
             .all(|i| !matches!(i.body, ItemBody::Notice { .. }))
     );
+}
+
+/// Before any `get_session_stats` answer the status line has the context
+/// usage and the model of the latest assistant message, from a snapshot
+/// (`get_messages`, a deck session) or from events (a replayed one) alike;
+/// a compaction makes the context unknown until the next message.
+#[test]
+fn status_line_from_the_latest_assistant_usage() {
+    let assistant = |model: &str, tokens: u64| {
+        json!({"role": "assistant", "content": [], "model": model, "provider": "anthropic",
+               "usage": {"input": 2, "output": 3, "cacheRead": tokens, "cacheWrite": 0}})
+    };
+    let footer = |t: &Transcript| t.to_value()["footer"]["text"].clone();
+    let model = |t: &Transcript| t.to_value()["stats"]["model_text"].clone();
+
+    let mut snapshot = Transcript::new();
+    snapshot.reset_from_messages(&[
+        json!({"role": "user", "content": "hi"}),
+        assistant("m1", 1_000),
+        assistant("m2", 45_995),
+    ]);
+    let mut events = Transcript::new();
+    for m in [assistant("m1", 1_000), assistant("m2", 45_995)] {
+        apply(
+            &mut events,
+            &line(json!({"type": "message_end", "message": m})),
+        );
+    }
+    for t in [&snapshot, &events] {
+        assert_eq!(footer(t), "46k context (auto)");
+        assert_eq!(model(t), "m2");
+    }
+
+    apply(
+        &mut events,
+        &line(
+            json!({"type": "compaction_end", "reason": "threshold", "aborted": false,
+                     "result": {"summary": "s", "tokensBefore": 46_000}}),
+        ),
+    );
+    assert_eq!(footer(&events), "? context (auto)");
+    snapshot.reset_from_messages(&[
+        json!({"role": "compactionSummary", "summary": "s", "tokensBefore": 46_000}),
+    ]);
+    assert_eq!(footer(&snapshot), "? context (auto)");
+    apply(
+        &mut events,
+        &line(json!({"type": "message_end", "message": assistant("m2", 9_995)})),
+    );
+    assert_eq!(footer(&events), "10k context (auto)");
 }
 
 #[test]

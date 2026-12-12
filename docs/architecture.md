@@ -218,11 +218,19 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   `get_session_stats` when it syncs, `get_session_stats` after each
   assistant `message_end`, and `get_state` and `get_session_stats` after
   each `agent_settled`; never on a timer. The reducer keeps the last
-  stats and state and the latest assistant `usage`, and `pi::stats`
+  stats and state and what the transcript tells (`pi::stats::Observed`:
+  the latest assistant `usage`, the context tokens of the latest one that
+  counts, unknown after a compaction, and its model), and `pi::stats`
   formats them as pi 1.9.0's footer does (`↑945k ↓2.6M R645M W7.6M
-  CH98.8% $246.322 54.6%/1.0M`, model • thinking). A read-only session
-  shows it only when its output holds a `get_session_stats` response
-  (asked by its parent). pi's ` (sub)` after the cost needs pi's auth
+  CH98.8% $246.322 54.6%/1.0M`, model • thinking), for every kind of
+  session alike. A read-only session's replay applies every response its
+  output holds (its parent asks for the stats and state after each
+  assistant message), so the line shows the latest answer in what was
+  read: the last 256 KiB and any earlier output loaded since (the
+  transcript is rebuilt in output order). Before any answer the line has
+  only the context usage and the model, from the transcript (a read-only
+  transcript may hold only part of the session, so no totals or cost).
+  pi's ` (sub)` after the cost needs pi's auth
   store, which RPC does not expose; nursery adds it only for the
   `kimi-coding` provider, which pi marks without the store.
 - **Color tags** are nursery's, not babysit's: one color per session in

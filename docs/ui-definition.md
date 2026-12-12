@@ -121,6 +121,18 @@ refused.
   `ui check` reports an id that is not a textarea of `layout`, and
   `drop_files` inside a template. The default definition drops onto its
   `main` column, into the composer.
+- **Hidden and overlaid containers**: a `row` or `column` can have
+  `"hidden": "<condition>"`. While it holds, the container keeps its
+  place and size in the layout but is not drawn, and nothing in it takes
+  clicks, keys or focus (a textarea in it is not the composer); `visible`
+  instead removes a node from the layout. A `row` or `column` with
+  `"overlay": true` is drawn over its parent container, filling it, and
+  takes no room (or gap) of its own. Together they let one node take
+  exactly the room of another: the default definition keeps the
+  composer's row laid out but hidden for a session nursery cannot write
+  to, and shows the read-only note over it, so the rest of the window
+  stays where it is whatever the text size. `ui check` reports either on
+  a `scroll`.
 - **The composer**: the first textarea with `autofocus` has keyboard focus
   whenever it is shown and enabled, no sheet (and no image preview) is
   open and no other textarea has focus; printable keys typed while focus

@@ -862,11 +862,9 @@ async fn drive<T: Transport>(
             Framer::new(offset)
         }
         None => {
+            // The header shows the state (`connecting…`), as for a
+            // read-only session; the transcript gets no notice for it.
             send(Update::State(ConnState::Connecting));
-            send(Update::Notice {
-                level: NoticeLevel::Info,
-                text: format!("connecting to {} on {}", session.id, session.host),
-            });
             let status = status_with_retries(transport, &session, updates).await?;
             if !status.is_running() {
                 send(Update::State(ConnState::Exited(status)));
