@@ -277,12 +277,8 @@ pub enum PressStyle {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PressableProps {
+    /// Run on a click (the first click of a double click only).
     pub action: ActionProp,
-    /// Run on a double click, after `action` ran for its first click
-    /// (e.g. open a session, then rename it). The double click runs
-    /// nothing else.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub double_action: Option<ActionProp>,
     /// Look (default `row`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<PressStyle>,

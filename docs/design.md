@@ -92,8 +92,8 @@ skipped.
   Finder shows tags after a file name (a long title is cut before the
   dot). Finished sessions are dimmed. A `+` appears when the pointer is over a
   host header and opens the New Session sheet for that host. A session
-  row has no buttons: a click opens the session, a double click opens it
-  and then the Rename sheet (as Finder renames an item), and a right click (or Control-click) on it opens its
+  row has no buttons: a click opens the session (a double click
+  does the same, once), and a right click (or Control-click) on it opens its
   context menu: Rename… (the Rename sheet), Stop (while the session runs),
   a separator and Finder's row of color dots (Red,
   Orange, Yellow, Green, Blue, Purple, Gray). A session has at most one

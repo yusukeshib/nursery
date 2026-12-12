@@ -3153,3 +3153,54 @@ fn hosts_sheet(cx: &mut TestAppContext) {
     action(cx, &view, json!("cancel_hosts"), None);
     assert_eq!(data(cx, &view)["view"]["hosts_sheet"], false);
 }
+
+/// A double click on a session row opens the session once and does not
+/// start Rename (the row's context menu has Rename…).
+#[gpui_kit::test]
+fn a_double_click_on_a_session_row_does_not_rename(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    settle(cx, &view, "the rows", |v, _| {
+        v.data()["sessions"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|r| r["id"] == "s1"))
+    });
+    redraw(cx, &view);
+    let key = data(cx, &view)["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "s1")
+        .unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = format!("sessions-{key}-session-row");
+    let at = cx.update(|window, _| {
+        find(window, &[], &id.clone().into())
+            .unwrap_or_else(|| panic!("{id} is drawn"))
+            .bounds()
+            .center()
+    });
+    for click_count in [1, 2] {
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::none(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::none(),
+            click_count,
+        });
+    }
+    settle(cx, &view, "s1", |v, _| v.data()["session"]["id"] == "s1");
+    idle(cx);
+    redraw(cx, &view);
+    assert_eq!(data(cx, &view)["view"]["rename"], Value::Null);
+}
