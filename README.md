@@ -181,22 +181,29 @@ Links with another action or without a
 
 ## Releases
 
-Every push to `main` publishes a release (`.github/workflows/release.yml`,
-on an arm64 macOS runner):
+Every push to `main` publishes a release once its CI run succeeds
+(`.github/workflows/release.yml`, started by the CI workflow's completion,
+on an arm64 macOS runner); a commit that fails CI is never published, as
+installed apps offer every release as an update:
 
 - Version `0.1.<N>`, N = the number of commits on `main`
   (`git rev-list --count HEAD`); tag `v0.1.<N>`. The app's
   `CFBundleShortVersionString` is `0.1.<N>` and `CFBundleVersion` is `N`;
   `Cargo.toml` keeps its version. When the tag exists already, the run
-  publishes nothing, so re-runs are safe.
+  publishes nothing, so re-runs are safe. The release is built from the
+  commit CI checked; when CI runs finish out of order, an older release
+  published after a newer one is not marked as the latest.
 - `scripts/release.sh` builds the release, bundles `nursery.app`, signs it
   with the Developer ID Application identity (team `4TZUUASNPN`, hardened
   runtime, no entitlements), packs it into a DMG with an `/Applications`
   link, signs the DMG, notarizes it with `notarytool`, staples the ticket
   to the DMG and checks both with `spctl`. The workflow then creates the
   GitHub Release with the DMG attached.
-- Pull requests that change the release tooling build an unsigned DMG in
-  CI to check the macOS build and packaging.
+- Pull requests that change the release tooling or what the macOS build
+  depends on (`scripts/patch-deps.sh`, `patches/`, the Cargo manifests,
+  `Cargo.lock`, `rust-toolchain.toml`) build an unsigned DMG in CI to
+  check the macOS build and packaging; so does a manual run of the
+  workflow.
 
 Repository secrets the workflow needs (without them the run fails at its
 "Signing secrets" step and publishes nothing):
@@ -210,7 +217,8 @@ Repository secrets the workflow needs (without them the run fails at its
 | `APPLE_API_ISSUER_ID` | the issuer ID of the App Store Connect team |
 
 Instead of the API key, notarization can use an Apple ID: `APPLE_ID`,
-`APPLE_APP_PASSWORD` (an app-specific password) and `APPLE_TEAM_ID`.
+`APPLE_APP_PASSWORD` (an app-specific password) and `APPLE_TEAM_ID`,
+stored as a `notarytool` profile in a temporary keychain.
 
 Locally, `scripts/release.sh --unsigned` builds
 `target/release/dist/nursery-<version>-arm64-unsigned.dmg` (ad-hoc app,

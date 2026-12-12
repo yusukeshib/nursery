@@ -24,9 +24,17 @@
 # Notarization, one of:
 #   APPLE_API_KEY (base64 .p8), APPLE_API_KEY_ID, APPLE_API_ISSUER_ID
 #   (App Store Connect API key; preferred).
-#   APPLE_ID, APPLE_APP_PASSWORD (app-specific password), APPLE_TEAM_ID.
+#   APPLE_ID, APPLE_APP_PASSWORD (app-specific password), APPLE_TEAM_ID:
+#   stored as a notarytool profile in a temporary keychain that is deleted
+#   on exit.
 #
-# Secret values are never printed.
+# Secret values are never printed. The API key and the certificate go
+# through files that only this user can read, but two secrets are command
+# line arguments for a moment, where other processes on the machine can
+# read them (`ps`): MACOS_CERTIFICATE_PASSWORD while `security import` runs
+# (it takes the password no other way), and APPLE_APP_PASSWORD while
+# `notarytool store-credentials` stores it. The long `notarytool submit`
+# reads the stored profile instead.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -100,6 +108,7 @@ version=$NURSERY_VERSION
 
 work=$(mktemp -d)
 keychain=""
+keychain_password=""
 original_keychains=""
 # shellcheck disable=SC2329 # invoked by the EXIT trap
 cleanup() {
@@ -111,6 +120,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The temporary keychain (with a random password) for the imported
+# certificate and the notarization profile; created once, deleted on exit.
+create_keychain() {
+  [ -n "$keychain" ] && return
+  original_keychains=$(security list-keychains -d user | tr '\n' ' ')
+  keychain="$work/nursery-signing.keychain-db"
+  keychain_password=$(openssl rand -hex 24)
+  security create-keychain -p "$keychain_password" "$keychain"
+  security set-keychain-settings -lut 21600 "$keychain"
+  security unlock-keychain -p "$keychain_password" "$keychain"
+}
+
 # --- Signing identity ---------------------------------------------------------
 
 identity=""
@@ -120,13 +141,7 @@ setup_identity() {
     return
   fi
   step "Importing the Developer ID certificate into a temporary keychain"
-  keychain="$work/nursery-signing.keychain-db"
-  local password
-  password=$(openssl rand -hex 24)
-  original_keychains=$(security list-keychains -d user | tr '\n' ' ')
-  security create-keychain -p "$password" "$keychain"
-  security set-keychain-settings -lut 21600 "$keychain"
-  security unlock-keychain -p "$password" "$keychain"
+  create_keychain
   (umask 077 && printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$work/cert.p12") ||
     die "MACOS_CERTIFICATE is not valid base64"
   security import "$work/cert.p12" -k "$keychain" -f pkcs12 \
@@ -142,7 +157,7 @@ setup_identity() {
     echo "warning: could not download the Developer ID G2 intermediate" >&2
   fi
   security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
-    -k "$password" "$keychain" >/dev/null
+    -k "$keychain_password" "$keychain" >/dev/null
   eval "security list-keychains -d user -s \"\$keychain\" $original_keychains"
   identity=$(security find-identity -v -p codesigning "$keychain" |
     awk -v team="($team_id)" 'index($0, "\"Developer ID Application:") && index($0, team) { print $2; exit }')
@@ -228,8 +243,15 @@ if [ "$notary" = api ]; then
   notary_auth=(--key "$work/AuthKey.p8" --key-id "$APPLE_API_KEY_ID"
     --issuer "$APPLE_API_ISSUER_ID")
 else
-  notary_auth=(--apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD"
-    --team-id "$APPLE_TEAM_ID")
+  # The app-specific password is on a command line only for this short
+  # call, not for the whole `submit --wait`.
+  step "Storing the notarization credentials in the temporary keychain"
+  create_keychain
+  xcrun notarytool store-credentials nursery --keychain "$keychain" \
+    --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
+    --password "$APPLE_APP_PASSWORD" >/dev/null ||
+    die "could not store the notarization credentials (wrong APPLE_ID, APPLE_TEAM_ID or APPLE_APP_PASSWORD?)"
+  notary_auth=(--keychain-profile nursery --keychain "$keychain")
 fi
 
 step "Notarizing the DMG (waits for Apple)"
