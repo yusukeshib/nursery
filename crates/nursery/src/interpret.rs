@@ -234,13 +234,14 @@ fn container(base: Div, props: &ContainerProps, env: &Env, cx: &App) -> Div {
     if let Some(v) = props.padding_y {
         d = d.py(px(v));
     }
-    if props.grow {
+    let fill = env.condition(&props.fill);
+    if props.grow || fill {
         d = d.flex_1().min_h_0().min_w_0();
     }
     if props.wrap {
         d = d.flex_wrap();
     }
-    if let Some(w) = props.width {
+    if let Some(w) = props.width.filter(|_| !fill) {
         d = d.w(px(w)).flex_none().min_h_0();
     }
     if let Some(h) = props.height {
@@ -335,7 +336,8 @@ fn container_node(
 ) -> AnyElement {
     let mut d = container(base, props, env, cx);
     let mut handle = None;
-    if let (Some(limits), Some(default)) = (props.resizable, props.width) {
+    let fill = env.condition(&props.fill);
+    if let (Some(limits), Some(default), false) = (props.resizable, props.width, fill) {
         let width = limits.clamp(env.widths.get(&node.id).copied().unwrap_or(default));
         d = d.w(px(width)).relative();
         handle = env
@@ -1260,6 +1262,8 @@ fn sheet(node: &Node, p: &SheetProps, env: &Env, cx: &App) -> AnyElement {
         .flex()
         .flex_col()
         .items_center()
+        // A narrow window (a phone) keeps the sheet inside it.
+        .px(px(12.))
         .bg(pal.backdrop);
     if let Some(a) = &p.dismiss
         && let Some(h) = env.on_action(a)
@@ -1270,6 +1274,7 @@ fn sheet(node: &Node, p: &SheetProps, env: &Env, cx: &App) -> AnyElement {
         .id(env.element_id(&format!("{}-card", node.id)))
         .mt(px(TITLEBAR_HEIGHT))
         .w(px(p.width.unwrap_or(440.)))
+        .max_w(relative(1.))
         .flex()
         .flex_col()
         .gap(px(p.gap.unwrap_or(12.)))

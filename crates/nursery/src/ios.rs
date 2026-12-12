@@ -59,6 +59,20 @@ pub fn run() {
         cx.spawn(async move |cx| {
             use futures::StreamExt as _;
             let (handle, view) = opening.await?;
+            // iOS drops a suspended app's connections: back in the
+            // foreground, connect again at once instead of after the retry
+            // backoff (up to a minute).
+            {
+                let view = view.clone();
+                cx.update(|cx| {
+                    cx.on_app_lifecycle(move |phase, cx| {
+                        if phase == AppLifecyclePhase::Foreground {
+                            view.update(cx, |v, cx| v.reconnect(cx));
+                        }
+                    })
+                    .detach();
+                });
+            }
             // A link from outside: `local` is no host here, so it is
             // reported as not found.
             while let Some(url) = url_rx.next().await {

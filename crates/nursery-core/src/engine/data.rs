@@ -362,7 +362,7 @@ pub struct DeckData<'a> {
     hosts_error: Option<&'a str>,
     /// Hosts the user added (`add_host`, removed with `remove_host`),
     /// saved in the state file.
-    configured_hosts: &'a [String],
+    configured_hosts: Vec<ConfiguredHostData<'a>>,
     /// Every known host (`local` and `babysit hosts`) has reported its list
     /// or an error at least once.
     list_loaded: bool,
@@ -372,6 +372,15 @@ pub struct DeckData<'a> {
     notice: Option<NoticeData<'a>>,
     /// A Stop waiting for its confirming click.
     confirm_stop: Option<ConfirmStopData<'a>>,
+}
+
+/// An item of `$.deck.configured_hosts`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfiguredHostData<'a> {
+    /// As `add_host` took it (`ts://<name>` where there is no `local`).
+    host: &'a str,
+    /// The host as the sidebar names it.
+    label: String,
 }
 
 /// `$.deck.notice`.
@@ -664,7 +673,15 @@ impl Engine {
         to_value(DeckData {
             list_error: self.list.list_error.as_deref(),
             hosts_error: self.list.hosts_error.as_deref(),
-            configured_hosts: &self.list.configured_hosts,
+            configured_hosts: self
+                .list
+                .configured_hosts
+                .iter()
+                .map(|h| ConfiguredHostData {
+                    host: h,
+                    label: sessions::host_label(h),
+                })
+                .collect(),
             list_loaded: self.list.list_loaded,
             busy: self.busy.as_deref(),
             notice: self.notice.as_ref().map(|n| NoticeData {

@@ -19,10 +19,36 @@
         "type": "column",
         "width": 260,
         "resizable": { "min": 200, "max": 480 },
+        "fill": "$.view.compact",
+        "visible": "!$.view.hide_list",
         "surface": "sidebar",
         "separator": ["right"],
         "children": [
-          { "id": "sidebar-titlebar", "type": "row", "height": 52, "drag": true },
+          { "id": "sidebar-titlebar", "type": "row", "height": 52, "drag": true, "visible": "!$.view.touch" },
+          {
+            "id": "sidebar-touch-bar",
+            "type": "row",
+            "height": 44,
+            "padding_x": 14,
+            "gap": 8,
+            "align": "center",
+            "visible": "$.view.touch",
+            "children": [
+              { "id": "sidebar-touch-title", "type": "text", "text": "Sessions", "style": "title", "grow": true },
+              { "id": "sidebar-hosts", "type": "button", "icon": "globe", "variant": "borderless", "tooltip": "Hosts", "action": "begin_hosts" }
+            ]
+          },
+          {
+            "id": "no-hosts",
+            "type": "column",
+            "padding": 18,
+            "gap": 10,
+            "visible": "!$.hosts",
+            "children": [
+              { "id": "no-hosts-text", "type": "text", "text": "Add a babysit host on your tailnet to see its sessions. The other hosts it knows are found through it.", "style": "secondary" },
+              { "id": "no-hosts-add", "type": "button", "label": "Add Host…", "variant": "default", "action": "begin_hosts" }
+            ]
+          },
           {
             "id": "list-error",
             "type": "row",
@@ -138,6 +164,7 @@
         "id": "main",
         "type": "column",
         "grow": true,
+        "visible": "!$.view.hide_session",
         "surface": "content",
         "drop_files": "input",
         "children": [
@@ -156,11 +183,13 @@
                 "type": "row",
                 "gap": 2,
                 "align": "center",
+                "visible": "!$.view.touch",
                 "children": [
                   { "id": "go-back", "type": "button", "icon": "chevron_left", "variant": "borderless", "tooltip": "Back (⌘[ or ⌘←)", "action": "go_back", "disabled": "!$.view.history.can_go_back" },
                   { "id": "go-forward", "type": "button", "icon": "chevron_right", "variant": "borderless", "tooltip": "Forward (⌘] or ⌘→)", "action": "go_forward", "disabled": "!$.view.history.can_go_forward" }
                 ]
               },
+              { "id": "show-list", "type": "button", "icon": "chevron_left", "variant": "borderless", "tooltip": "Sessions", "action": "show_list", "visible": "$.view.compact" },
               {
                 "id": "header-titles",
                 "type": "column",
@@ -193,7 +222,27 @@
                   { "id": "view-screen-off", "type": "button", "label": "Screen", "variant": "borderless", "action": { "name": "set_view", "value": "screen" }, "visible": "!$.session.view_screen" }
                 ]
               },
-              { "id": "header-ui-error", "type": "text", "text": "ui.json has errors", "style": "error", "visible": "$.view.ui.errors" }
+              { "id": "header-ui-error", "type": "text", "text": "ui.json has errors", "style": "error", "visible": "$.view.ui.errors" },
+              {
+                "id": "session-touch-menu",
+                "type": "row",
+                "visible": "$.view.touch",
+                "children": [
+                  {
+                    "id": "session-menu",
+                    "type": "menu_button",
+                    "icon": "ellipsis",
+                    "tooltip": "Session",
+                    "visible": "$.session.open",
+                    "items": [
+                      { "label": "Rename…", "action": "begin_rename" },
+                      { "label": "Stop", "action": "stop_session", "visible": "$.session.can_stop" },
+                      { "separator": true },
+                      { "tag": "$.session.tag", "action": "set_tag" }
+                    ]
+                  }
+                ]
+              }
             ]
           },
           {
@@ -404,6 +453,46 @@
             "children": [
               { "id": "update-check-toast-failed-text", "type": "text", "text": "Could not check for updates", "style": "title", "truncate": true },
               { "id": "update-check-toast-error", "type": "text", "text": "{{ $.view.update_check.error }}", "style": "caption", "tint": "red", "truncate": true }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "hosts-sheet",
+        "type": "sheet",
+        "visible": "$.view.hosts_sheet",
+        "dismiss": "cancel_hosts",
+        "focus": "hosts-new",
+        "children": [
+          { "id": "hosts-heading", "type": "text", "text": "Hosts", "style": "title" },
+          { "id": "hosts-help", "type": "text", "text": "A babysit host on your tailnet, as ts://<name> or <name>, reached through the Tailscale app. The other hosts it knows are found through it.", "style": "secondary" },
+          { "id": "hosts-new", "type": "textarea", "placeholder": "ts://name", "max_rows": 1, "submit": { "name": "add_host", "value": "{{ $.input.hosts-new }}" } },
+          {
+            "id": "hosts-buttons",
+            "type": "row",
+            "gap": 8,
+            "align": "center",
+            "children": [
+              {
+                "id": "hosts-remove-menu",
+                "type": "row",
+                "grow": true,
+                "children": [
+                  {
+                    "id": "hosts-remove",
+                    "type": "menu_button",
+                    "icon": "ellipsis",
+                    "tooltip": "Remove a Host",
+                    "visible": "$.deck.configured_hosts",
+                    "items": [
+                      { "header": "Remove" },
+                      { "label": "{{ item.label }}", "for_each": "$.deck.configured_hosts", "action": { "name": "remove_host", "value": "{{ item.host }}" } }
+                    ]
+                  }
+                ]
+              },
+              { "id": "hosts-cancel", "type": "button", "label": "Done", "variant": "bordered", "action": "cancel_hosts" },
+              { "id": "hosts-add", "type": "button", "label": "Add", "variant": "default", "action": { "name": "add_host", "value": "{{ $.input.hosts-new }}" } }
             ]
           }
         ]

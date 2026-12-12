@@ -989,6 +989,9 @@ impl Checker {
                 if let Some(cond) = &c.hidden {
                     self.condition(&format!("{p}/hidden"), cond, ctx);
                 }
+                if let Some(cond) = &c.fill {
+                    self.condition(&format!("{p}/fill"), cond, ctx);
+                }
                 if c.wrap && ty != "row" {
                     self.warning(
                         &format!("{p}/wrap"),
