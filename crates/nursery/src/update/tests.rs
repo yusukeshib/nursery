@@ -365,19 +365,19 @@ fn wait_for_next_returns_early_only_when_an_activation_is_due() {
     let (tx, rx) = mpsc::channel();
     tx.send(Request::Activated).unwrap();
     let start = Instant::now();
-    assert!(!wait_for_next(&rx, long, None, None));
+    assert_eq!(wait_for_next(&rx, long, None, None), Wake::Due);
     assert!(start.elapsed() < Duration::from_secs(5));
     // Not due: the activation is dropped and the wait runs out.
     let short = Duration::from_millis(200);
     tx.send(Request::Activated).unwrap();
     let start = Instant::now();
-    assert!(!wait_for_next(&rx, short, Some(now), Some(now)));
+    assert_eq!(wait_for_next(&rx, short, Some(now), Some(now)), Wake::Due);
     assert!(start.elapsed() >= short);
     assert!(rx.try_recv().is_err());
     // No window any more: still waits.
     drop(tx);
     let start = Instant::now();
-    assert!(!wait_for_next(&rx, short, None, None));
+    assert_eq!(wait_for_next(&rx, short, None, None), Wake::Due);
     assert!(start.elapsed() >= short);
 }
 
@@ -389,20 +389,457 @@ fn check_now_returns_at_once_and_is_manual() {
     let (checker, rx) = Checker::channel();
     assert!(checker.check_now());
     let start = Instant::now();
-    assert!(wait_for_next(
-        &rx,
-        Duration::from_secs(60),
-        Some(now),
-        Some(now)
-    ));
+    assert_eq!(
+        wait_for_next(&rx, Duration::from_secs(60), Some(now), Some(now)),
+        Wake::CheckNow
+    );
     assert!(start.elapsed() < Duration::from_secs(5));
     // Before the first check: activations are dropped, a request is not.
     checker.activated();
     checker.check_now();
     let start = Instant::now();
-    assert!(wait_for_first(&rx));
+    assert_eq!(wait_for_first(&rx), Wake::CheckNow);
     assert!(start.elapsed() < Duration::from_secs(5));
     // The thread is gone: no report will come.
     drop(rx);
     assert!(!checker.check_now());
+}
+
+/// An install that cannot reach its staged app asks for it to be staged
+/// again ([`Checker::restage`]); the thread wakes for it.
+#[test]
+fn restage_wakes_the_thread_at_once() {
+    let now = SystemTime::now();
+    let (checker, rx) = Checker::channel();
+    assert!(checker.restage());
+    let start = Instant::now();
+    assert_eq!(
+        wait_for_next(&rx, Duration::from_secs(60), Some(now), Some(now)),
+        Wake::Restage
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+    checker.restage();
+    assert_eq!(wait_for_first(&rx), Wake::Restage);
+}
+
+// ---------------------------------------------------------------------------
+// Checks and their reports
+
+fn release(build: u64) -> Release {
+    Release {
+        build,
+        version: format!("0.1.{build}"),
+        asset: format!("nursery-0.1.{build}-arm64.dmg"),
+        url: format!("https://example.com/nursery-0.1.{build}-arm64.dmg"),
+        size: 4,
+        sha256: Some("ab12".into()),
+    }
+}
+
+fn staged(build: u64) -> Staged {
+    Staged {
+        build,
+        version: format!("0.1.{build}"),
+        app: PathBuf::from(format!("/cache/0.1.{build}/nursery.app")),
+    }
+}
+
+fn reject(build: u64, why: &str) -> Result<Option<Staged>, Failure> {
+    Err(Failure::Reject(build, anyhow!("{why}")))
+}
+
+#[test]
+fn check_stages_only_a_newer_release() {
+    let none = HashMap::new();
+    let staged_7 = |r: &Release| Ok(staged(r.build));
+    assert_eq!(
+        check(5, &none, Ok(Some(release(7))), staged_7).unwrap(),
+        Some(staged(7))
+    );
+    let never = |_: &Release| -> Result<Staged, Failure> { panic!("nothing to stage") };
+    assert_eq!(check(7, &none, Ok(Some(release(7))), never).unwrap(), None);
+    assert_eq!(check(7, &none, Ok(None), never).unwrap(), None);
+    assert!(matches!(
+        check(7, &none, Err(anyhow!("offline")), never),
+        Err(Failure::Retry(_))
+    ));
+}
+
+/// A rejected latest build is not downloaded again, but the check says so
+/// instead of finding nothing newer.
+#[test]
+fn check_reports_a_rejected_latest_build_again() {
+    let rejected = HashMap::from([(7, "signed by team X, not 4TZUUASNPN".to_owned())]);
+    let never =
+        |_: &Release| -> Result<Staged, Failure> { panic!("rejected builds are not staged") };
+    match check(5, &rejected, Ok(Some(release(7))), never) {
+        Err(Failure::Reject(7, e)) => {
+            assert_eq!(format!("{e:#}"), "signed by team X, not 4TZUUASNPN")
+        }
+        other => panic!("{other:?}"),
+    }
+    // Older than the running build: nothing newer, rejected or not.
+    assert_eq!(
+        check(8, &rejected, Ok(Some(release(7))), never).unwrap(),
+        None
+    );
+}
+
+/// Check for Updates… with a rejected latest build reports why; periodic
+/// checks stay quiet. The reason is the first one.
+#[test]
+fn a_manual_check_reports_a_rejected_build() {
+    let mut checks = Checks::new(5);
+    let (report, wait) = checks.finish(reject(7, "bad signature"), false);
+    assert_eq!(report, None);
+    assert_eq!(wait, INTERVAL);
+    assert_eq!(
+        checks.rejected.get(&7).map(String::as_str),
+        Some("bad signature")
+    );
+    // The next manual check finds the same build rejected.
+    let again = check(
+        checks.offered,
+        &checks.rejected,
+        Ok(Some(release(7))),
+        |_| panic!("rejected builds are not staged"),
+    );
+    let (report, _) = checks.finish(again, true);
+    assert_eq!(
+        report,
+        Some(Report::Failed(
+            "0.1.7 failed verification: bad signature".into()
+        ))
+    );
+    assert_eq!(checks.offered, 5);
+}
+
+#[test]
+fn checks_report_new_builds_and_manual_results() {
+    let mut checks = Checks::new(5);
+    // Nothing newer: only a manual check hears it, with the running version.
+    assert_eq!(checks.finish(Ok(None), false), (None, INTERVAL));
+    assert_eq!(
+        checks.finish(Ok(None), true).0,
+        Some(Report::UpToDate {
+            version: "0.1.5".into()
+        })
+    );
+    // A verified build is reported by any check and becomes the offered one.
+    let (report, _) = checks.finish(Ok(Some(staged(7))), false);
+    assert_eq!(report, Some(Report::Ready(staged(7))));
+    assert_eq!(checks.offered, 7);
+    // Failed checks back off; a manual one reports the error.
+    let offline = || Err(Failure::Retry(anyhow!("offline")));
+    assert_eq!(checks.finish(offline(), false), (None, RETRY));
+    assert_eq!(
+        checks.finish(offline(), true),
+        (Some(Report::Failed("offline".into())), INTERVAL)
+    );
+    assert_eq!(checks.finish(Ok(None), false), (None, INTERVAL));
+    assert_eq!(checks.retry, RETRY);
+}
+
+/// After a restage request the offered build is offered again by the next
+/// check.
+#[test]
+fn restage_offers_the_same_build_again() {
+    let mut checks = Checks::new(5);
+    checks.finish(Ok(Some(staged(7))), false);
+    let never = |_: &Release| -> Result<Staged, Failure> { panic!("already offered") };
+    assert_eq!(
+        check(
+            checks.offered,
+            &checks.rejected,
+            Ok(Some(release(7))),
+            never
+        )
+        .unwrap(),
+        None
+    );
+    checks.restage();
+    let result = check(
+        checks.offered,
+        &checks.rejected,
+        Ok(Some(release(7))),
+        |r| Ok(staged(r.build)),
+    );
+    assert_eq!(
+        checks.finish(result, false).0,
+        Some(Report::Ready(staged(7)))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Downloads and the cache directory
+
+#[test]
+fn a_missing_or_short_download_is_retried() {
+    let dir = TempDir::new("download");
+    let release = release(7);
+    let hash = |_: &Path| Ok("AB12".to_owned());
+    let file = dir.path().join("dmg");
+    // Gone (another process removed it): retry, not reject.
+    assert!(matches!(
+        check_download(&release, &file, &hash),
+        Err(Failure::Retry(_))
+    ));
+    // Cut short.
+    std::fs::write(&file, b"abc").unwrap();
+    assert!(matches!(
+        check_download(&release, &file, &hash),
+        Err(Failure::Retry(_))
+    ));
+    // The size and the hash (in any case) of the release.
+    std::fs::write(&file, b"abcd").unwrap();
+    assert!(check_download(&release, &file, &hash).is_ok());
+    // Hashing failed: retry.
+    let broken = |_: &Path| Err(anyhow!("shasum failed"));
+    assert!(matches!(
+        check_download(&release, &file, &broken),
+        Err(Failure::Retry(_))
+    ));
+}
+
+#[test]
+fn a_download_of_another_file_rejects_the_build() {
+    let dir = TempDir::new("download-bad");
+    let release = release(7);
+    let file = dir.path().join("dmg");
+    std::fs::write(&file, b"abcd").unwrap();
+    let other = |_: &Path| Ok("ffff".to_owned());
+    match check_download(&release, &file, &other) {
+        Err(Failure::Reject(7, e)) => assert!(format!("{e}").contains("SHA-256"), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    std::fs::write(&file, b"abcde").unwrap();
+    let hash = |_: &Path| Ok("ab12".to_owned());
+    assert!(matches!(
+        check_download(&release, &file, &hash),
+        Err(Failure::Reject(7, _))
+    ));
+}
+
+#[test]
+fn leftover_names_carry_the_pid() {
+    assert_eq!(leftover("mount-123"), Some((Leftover::Mount, Some(123))));
+    assert_eq!(
+        leftover(&part_name("nursery-0.1.7-arm64.dmg", 42)),
+        Some((Leftover::Part, Some(42)))
+    );
+    // Names of older versions, without a pid.
+    assert_eq!(
+        leftover("nursery-0.1.7-arm64.dmg.part"),
+        Some((Leftover::Part, None))
+    );
+    assert_eq!(leftover("nursery-0.1.7-arm64.dmg"), None);
+    assert_eq!(leftover("0.1.7"), None);
+    assert_eq!(leftover(".lock"), None);
+}
+
+/// Only the leftovers of processes that no longer run are cleaned up:
+/// another nursery's download or mount in progress stays.
+#[test]
+fn leftovers_of_live_processes_are_kept() {
+    let dir = TempDir::new("leftovers");
+    for name in [
+        "mount-100",
+        "mount-200",
+        "nursery-0.1.7-arm64.dmg.100.part",
+        "nursery-0.1.7-arm64.dmg.200.part",
+        "nursery-0.1.6-arm64.dmg.part",
+        "nursery-0.1.7-arm64.dmg",
+        ".lock",
+    ] {
+        std::fs::write(dir.path().join(name), b"").unwrap();
+    }
+    std::fs::create_dir(dir.path().join("0.1.7")).unwrap();
+    let alive = |pid: u32| pid == 100;
+    let mut found: Vec<(String, Leftover)> = leftovers(dir.path(), &alive)
+        .into_iter()
+        .map(|(p, k)| (p.file_name().unwrap().to_string_lossy().into_owned(), k))
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        found,
+        [
+            ("mount-200".to_owned(), Leftover::Mount),
+            ("nursery-0.1.6-arm64.dmg.part".to_owned(), Leftover::Part),
+            (
+                "nursery-0.1.7-arm64.dmg.200.part".to_owned(),
+                Leftover::Part
+            ),
+        ]
+    );
+}
+
+#[test]
+fn this_process_is_alive() {
+    assert!(process_alive(std::process::id()));
+    assert!(!process_alive(0));
+    assert!(!process_alive(u32::MAX));
+}
+
+#[test]
+fn other_versions_are_removed_under_the_lock() {
+    let dir = TempDir::new("versions");
+    for name in [
+        "nursery-0.1.6-arm64.dmg",
+        "nursery-0.1.7-arm64.dmg",
+        "nursery-0.1.7-arm64.dmg.100.part",
+        "notes.txt",
+    ] {
+        std::fs::write(dir.path().join(name), b"").unwrap();
+    }
+    for name in ["0.1.6", "0.1.7"] {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    let lock = CacheLock::acquire(dir.path(), &|_| {}).unwrap();
+    remove_other_versions(&lock, &release(7));
+    assert_eq!(
+        entries(dir.path()),
+        [
+            ".lock",
+            "0.1.7",
+            "notes.txt",
+            "nursery-0.1.7-arm64.dmg",
+            "nursery-0.1.7-arm64.dmg.100.part"
+        ]
+    );
+}
+
+/// The cache lock is exclusive between open files (as between processes):
+/// a second taker waits until the first lets go, and hears that it waits.
+#[test]
+fn the_cache_lock_waits_for_its_holder() {
+    let dir = TempDir::new("lock");
+    let held = CacheLock::acquire(dir.path(), &|_| {}).unwrap();
+    let path = dir.path().to_path_buf();
+    let (tx, rx) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let progress_tx = tx.clone();
+        let lock = CacheLock::acquire(&path, &move |line| {
+            progress_tx.send(format!("waiting: {line}")).unwrap();
+        })
+        .unwrap();
+        tx.send("locked".to_owned()).unwrap();
+        drop(lock);
+    });
+    let first = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(first.starts_with("waiting:"), "{first}");
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    drop(held);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "locked");
+    waiter.join().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Installing
+
+/// A staged app that is gone (the cache was cleared) is an install error
+/// that asks for the update to be staged again; the bundle is unchanged.
+#[test]
+fn an_install_whose_staged_app_is_gone_asks_to_stage_it_again() {
+    let dir = TempDir::new("install-gone");
+    let bundle = dir.path().join("Applications/nursery.app");
+    write_app(&bundle, "5", "old");
+    let cache = dir.path().join("cache");
+    // The whole cache directory is gone.
+    let staged = Staged {
+        build: 7,
+        version: "0.1.7".into(),
+        app: cache.join("0.1.7/nursery.app"),
+    };
+    let err = install(&bundle, &staged).unwrap_err();
+    assert!(matches!(err, InstallError::Staged(_)), "{err:?}");
+    // Only the staged app is gone.
+    std::fs::create_dir_all(cache.join("0.1.7")).unwrap();
+    let err = install(&bundle, &staged).unwrap_err();
+    assert!(matches!(err, InstallError::Staged(_)), "{err:?}");
+    assert!(format!("{:#}", err.into_error()).contains("is gone"));
+    assert_eq!(binary(&bundle), "old");
+    assert_eq!(entries(&dir.path().join("Applications")), ["nursery.app"]);
+}
+
+/// The bundle's directory is the problem, not the staged app: no restage.
+#[test]
+fn an_install_into_a_missing_directory_is_another_error() {
+    let dir = TempDir::new("install-dir");
+    let staged = staged(7);
+    let err = install(&dir.path().join("missing/nursery.app"), &staged).unwrap_err();
+    assert!(matches!(err, InstallError::Other(_)), "{err:?}");
+}
+
+/// Where the file system can, the swap is one exchange: both directories
+/// exist at every moment.
+#[cfg(target_os = "linux")]
+#[test]
+fn exchange_swaps_two_directories() {
+    let dir = TempDir::new("exchange");
+    let a = dir.path().join("a.app");
+    let b = dir.path().join("b.app");
+    write_app(&a, "1", "a");
+    write_app(&b, "2", "b");
+    match exchange(&a, &b) {
+        Ok(()) => {
+            assert_eq!(binary(&a), "b");
+            assert_eq!(binary(&b), "a");
+        }
+        // A file system without RENAME_EXCHANGE: swap takes the two-step
+        // path (covered by the swap tests).
+        Err(e) if exchange_unsupported(&e) => {}
+        Err(e) => panic!("{e}"),
+    }
+    // Something missing: an error, nothing moved.
+    let err = exchange(&a, &dir.path().join("missing.app")).unwrap_err();
+    assert!(!exchange_unsupported(&err), "{err}");
+    assert_eq!(entries(dir.path()), ["a.app", "b.app"]);
+}
+
+// ---------------------------------------------------------------------------
+// Restarting
+
+#[test]
+fn relaunch_passes_the_environment_and_arguments() {
+    let env = |var: &str| (var == "HOME").then(|| OsString::from("/Users/me"));
+    let bundle = Path::new("/Applications/nursery.app");
+    let args = [OsString::from("--ui"), OsString::from("/tmp/ui.json")];
+    let cmd = relaunch_command(bundle, env, &args);
+    assert_eq!(cmd.get_program(), OPEN);
+    let got: Vec<_> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "-n",
+            "--env",
+            "HOME=/Users/me",
+            "/Applications/nursery.app",
+            "--args",
+            "--ui",
+            "/tmp/ui.json"
+        ]
+    );
+    // No arguments: no --args.
+    let cmd = relaunch_command(bundle, |_| None, &[]);
+    let got: Vec<_> = cmd.get_args().collect();
+    assert_eq!(got, ["-n", "/Applications/nursery.app"]);
+}
+
+#[test]
+fn relaunch_keeps_only_the_ui_definition_made_absolute() {
+    let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+    let cwd = Path::new("/Users/me/src");
+    assert_eq!(
+        relaunch_args(args(&["--ui", "ui.json", "--session", "abc"]), cwd),
+        args(&["--ui", "/Users/me/src/ui.json"])
+    );
+    assert_eq!(
+        relaunch_args(args(&["--host", "h", "--ui=/etc/ui.json"]), cwd),
+        args(&["--ui", "/etc/ui.json"])
+    );
+    assert!(relaunch_args(args(&["--session", "abc"]), cwd).is_empty());
+    assert!(relaunch_args(args(&[]), cwd).is_empty());
 }

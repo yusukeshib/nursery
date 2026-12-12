@@ -69,7 +69,11 @@ check.
   `4TZUUASNPN` and identifier `com.yusukeshib.nursery` (`codesign -dv`),
   Gatekeeper accepts it as notarized (`spctl -a -t exec`), and its
   `CFBundleVersion` is N. A build that fails any check is deleted and never
-  offered.
+  offered (Check for Updates… then says why). A download that fails or is
+  cut short, or a copy that fails, is retried at the next check. Several
+  nursery processes (the app, `nursery update`) share the directory: each
+  downloads into a file of its own, and staging, removing other versions
+  and installing take turns under a lock on its `.lock` file.
 - **Check now**: nursery > Check for Updates… checks at once instead of
   waiting for the next check. A newer release is downloaded, verified and
   offered as below; otherwise a toast says "nursery 0.1.N is up to date",
@@ -85,13 +89,17 @@ check.
   again, while the menu item stays. While it installs the toast says so
   and the menu item reads Installing Update…, disabled; a failed install
   shows its error in the toast (shown again if it was closed), and the
-  toast's button or the menu item retries. nursery never restarts on its
-  own. The click copies the update next to
-  the running bundle, checks its signature again, moves the old bundle
-  aside, moves the new one into place and removes the old one (the old
-  bundle is put back when a step fails, and the notice says why), then
-  opens it with `open -n` (passing
-  on `HOME` and `NURSERY_BABYSIT`) and quits.
+  toast's button or the menu item retries. A newer version that became
+  ready during the install is offered instead of the error. When the
+  staged update is gone (the cache was cleared, or another nursery
+  replaced it), nursery stages it again and offers it anew. nursery never
+  restarts on its own. The click copies the update next to the running
+  bundle, checks its signature again and swaps the two bundles in one
+  step (on APFS; elsewhere it moves the old bundle aside, moves the new
+  one into place and puts the old one back when that fails) and removes
+  the old one; the notice says why a step failed. Then it opens the new
+  bundle with `open -n` (passing on `HOME`, `NURSERY_BABYSIT` and the
+  `--ui` it was started with) and quits.
 
 The same updater runs from the command line:
 
@@ -107,9 +115,11 @@ download, checks and swap are the app's. The bundle's directory must be
 writable by the user running it (no password prompt); otherwise it says so
 and changes nothing. When that bundle is running
 (a process whose executable is exactly its `Contents/MacOS/nursery`),
-`nursery update` sends it SIGTERM, waits up to 5 s and reopens it with
-`open`; `--no-restart` leaves it running (it uses the update from its next
-start). `--json` prints one JSON object. Errors exit with 2.
+`nursery update` sends it SIGTERM, which the app takes as Quit (it stops
+its attach processes), waits up to 5 s and reopens it with `open`
+(without the arguments it was started with); `--no-restart` leaves it
+running (it uses the update from its next start). `--json` prints one
+JSON object. Errors exit with 2.
 
 ## Build and run
 
@@ -171,22 +181,29 @@ Links with another action or without a
 
 ## Releases
 
-Every push to `main` publishes a release (`.github/workflows/release.yml`,
-on an arm64 macOS runner):
+Every push to `main` publishes a release once its CI run succeeds
+(`.github/workflows/release.yml`, started by the CI workflow's completion,
+on an arm64 macOS runner); a commit that fails CI is never published, as
+installed apps offer every release as an update:
 
 - Version `0.1.<N>`, N = the number of commits on `main`
   (`git rev-list --count HEAD`); tag `v0.1.<N>`. The app's
   `CFBundleShortVersionString` is `0.1.<N>` and `CFBundleVersion` is `N`;
   `Cargo.toml` keeps its version. When the tag exists already, the run
-  publishes nothing, so re-runs are safe.
+  publishes nothing, so re-runs are safe. The release is built from the
+  commit CI checked; when CI runs finish out of order, an older release
+  published after a newer one is not marked as the latest.
 - `scripts/release.sh` builds the release, bundles `nursery.app`, signs it
   with the Developer ID Application identity (team `4TZUUASNPN`, hardened
   runtime, no entitlements), packs it into a DMG with an `/Applications`
   link, signs the DMG, notarizes it with `notarytool`, staples the ticket
   to the DMG and checks both with `spctl`. The workflow then creates the
   GitHub Release with the DMG attached.
-- Pull requests that change the release tooling build an unsigned DMG in
-  CI to check the macOS build and packaging.
+- Pull requests that change the release tooling or what the macOS build
+  depends on (`scripts/patch-deps.sh`, `patches/`, the Cargo manifests,
+  `Cargo.lock`, `rust-toolchain.toml`) build an unsigned DMG in CI to
+  check the macOS build and packaging; so does a manual run of the
+  workflow.
 
 Repository secrets the workflow needs (without them the run fails at its
 "Signing secrets" step and publishes nothing):
@@ -200,7 +217,8 @@ Repository secrets the workflow needs (without them the run fails at its
 | `APPLE_API_ISSUER_ID` | the issuer ID of the App Store Connect team |
 
 Instead of the API key, notarization can use an Apple ID: `APPLE_ID`,
-`APPLE_APP_PASSWORD` (an app-specific password) and `APPLE_TEAM_ID`.
+`APPLE_APP_PASSWORD` (an app-specific password) and `APPLE_TEAM_ID`,
+stored as a `notarytool` profile in a temporary keychain.
 
 Locally, `scripts/release.sh --unsigned` builds
 `target/release/dist/nursery-<version>-arm64-unsigned.dmg` (ad-hoc app,

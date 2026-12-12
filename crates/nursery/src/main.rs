@@ -6,6 +6,7 @@ extern crate gpui_kit as gpui;
 mod definition;
 mod interpret;
 mod menu;
+mod sigterm;
 mod style;
 mod update;
 mod window;
@@ -68,7 +69,7 @@ enum Command {
         #[arg(long)]
         check: bool,
         /// The bundle to update (default: the bundle this executable is in,
-        /// else ~/Applications/nursery.app, else /Applications/nursery.app).
+        /// else /Applications/nursery.app, else ~/Applications/nursery.app).
         #[arg(long)]
         app: Option<PathBuf>,
         /// Do not quit and reopen a running nursery; it uses the update
@@ -246,6 +247,15 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
             store.status_path().display()
         );
     }
+    // SIGTERM (`nursery update`, `kill`) quits as Quit does, so the quit
+    // handlers below run. Installed before the app runs: a SIGTERM that
+    // comes earlier waits for it.
+    let (sigterm_tx, sigterm_rx) = futures::channel::oneshot::channel::<()>();
+    if let Err(e) = sigterm::on_sigterm(move || {
+        let _ = sigterm_tx.send(());
+    }) {
+        eprintln!("nursery: SIGTERM will not quit cleanly: {e}");
+    }
     let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
     // `babysit://` links (the bundle declares the scheme). Registered before
     // `run`: a URL that launches the app can arrive before it finishes
@@ -271,6 +281,12 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
         cx.on_app_quit(move |_| {
             on_quit.kill_attached();
             async {}
+        })
+        .detach();
+        cx.spawn(async move |cx| {
+            if sigterm_rx.await.is_ok() {
+                cx.update(|cx| cx.quit());
+            }
         })
         .detach();
         let transport = SharedTransport::new(cli);

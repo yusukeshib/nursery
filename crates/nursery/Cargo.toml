@@ -22,6 +22,8 @@ base64 = "0.22"
 imagesize = "0.15"
 clap = { version = "4", features = ["derive"] }
 futures.workspace = true
+# The SIGTERM handler, the pid check and the atomic bundle swap of updates.
+libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 # GPUI Kit on official gpui =0.3.0, upstream main pinned by rev. Its macros

@@ -85,7 +85,8 @@ Decide details from these.
   with a leading check icon, "nursery 0.1.N is ready", an accent Restart
   to Update button and a small round ✕. It shows "Installing nursery
   0.1.N…" while it installs and the error after a failed install (with
-  Restart to Update to retry). nursery never restarts on its own. ✕ hides
+  Restart to Update to retry), or a newer version that became ready
+  meanwhile. nursery never restarts on its own. ✕ hides
   the toast for that version until a newer one is ready or nursery
   restarts; the update stays in the app menu as nursery > Restart to
   Update (0.1.N)… (Installing Update…, disabled, while it installs), which

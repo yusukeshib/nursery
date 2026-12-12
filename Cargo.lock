@@ -5044,6 +5044,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "imagesize",
+ "libc",
  "nursery-core",
  "serde",
  "serde_json",

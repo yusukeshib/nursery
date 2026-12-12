@@ -1,18 +1,28 @@
 name: Release
 
-# Every push to main publishes v0.1.<N> (N = commits on main) as a GitHub
-# Release with a signed, notarized and stapled DMG for Apple silicon.
-# Pull requests that change the release tooling build an unsigned DMG to
-# check that the macOS build and packaging still work.
+# Every push to main whose CI run succeeds publishes v0.1.<N> (N = commits
+# on main) as a GitHub Release with a signed, notarized and stapled DMG for
+# Apple silicon: installed apps offer it as an update, so a commit that
+# fails CI is never published. Pull requests that change the release
+# tooling or what the macOS build depends on build an unsigned DMG to check
+# that the macOS build and packaging still work, as does a manual run.
 
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
   pull_request:
     paths:
       - .github/workflows/release.yml
       - scripts/release.sh
       - scripts/bundle.sh
+      - scripts/patch-deps.sh
+      - patches/**
+      - Cargo.toml
+      - Cargo.lock
+      - crates/*/Cargo.toml
+      - rust-toolchain.toml
   workflow_dispatch:
 
 permissions:
@@ -27,18 +37,33 @@ env:
 
 jobs:
   release:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    # Publishing: only after CI succeeded for a push to main of this
+    # repository, and for exactly the commit CI checked.
+    if: >-
+      github.event_name != 'workflow_run' || (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: macos-15 # arm64
     timeout-minutes: 120
     permissions:
       contents: write
     steps:
+      # A workflow_run event's own commit is the latest on main, which may
+      # be newer than the one CI checked.
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0 # the version counts every commit on main
 
+      # `latest`: CI runs of two pushes can finish out of order; an older
+      # build published after a newer one must not become the latest
+      # release that the apps read.
       - name: Version
         id: version
+        env:
+          PUBLISHING: ${{ github.event_name == 'workflow_run' }}
         run: |
           n=$(git rev-list --count HEAD)
           tag="v0.1.$n"
@@ -46,19 +71,29 @@ jobs:
             echo "number=$n"
             echo "version=0.1.$n"
             echo "tag=$tag"
+            echo "sha=$(git rev-parse HEAD)"
           } >> "$GITHUB_OUTPUT"
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+          if [ "$PUBLISHING" != true ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
             echo "publish=false" >> "$GITHUB_OUTPUT"
             echo "::notice::$tag already exists; nothing to publish"
           else
             echo "publish=true" >> "$GITHUB_OUTPUT"
             echo "will publish $tag"
           fi
+          newest=$(git ls-remote --tags origin 'refs/tags/v0.1.*' |
+            sed -n 's|.*refs/tags/v0\.1\.\([0-9][0-9]*\)$|\1|p' | sort -n | tail -n 1)
+          if [ -n "$newest" ] && [ "$newest" -gt "$n" ]; then
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          fi
 
       # Fails here, before the build, when the secrets are not configured:
       # an unsigned release is never published.
       - name: Signing secrets
-        if: github.event_name != 'pull_request' && steps.version.outputs.publish == 'true'
+        if: steps.version.outputs.publish == 'true'
         env:
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -72,20 +107,20 @@ jobs:
 
       # rust-toolchain.toml selects the toolchain.
       - name: Toolchain
-        if: github.event_name == 'pull_request' || steps.version.outputs.publish == 'true'
+        if: github.event_name != 'workflow_run' || steps.version.outputs.publish == 'true'
         run: rustup show active-toolchain || rustup toolchain install
 
       - name: Patched dependencies
-        if: github.event_name == 'pull_request' || steps.version.outputs.publish == 'true'
+        if: github.event_name != 'workflow_run' || steps.version.outputs.publish == 'true'
         run: scripts/patch-deps.sh
 
       - uses: Swatinem/rust-cache@v2
-        if: github.event_name == 'pull_request' || steps.version.outputs.publish == 'true'
+        if: github.event_name != 'workflow_run' || steps.version.outputs.publish == 'true'
         with:
           shared-key: release
 
       - name: Build unsigned DMG
-        if: github.event_name == 'pull_request'
+        if: github.event_name != 'workflow_run'
         env:
           NURSERY_VERSION: ${{ steps.version.outputs.version }}
           NURSERY_BUILD_NUMBER: ${{ steps.version.outputs.number }}
@@ -93,7 +128,7 @@ jobs:
 
       - name: Build, sign and notarize DMG
         id: dmg
-        if: github.event_name != 'pull_request' && steps.version.outputs.publish == 'true'
+        if: steps.version.outputs.publish == 'true'
         env:
           NURSERY_VERSION: ${{ steps.version.outputs.version }}
           NURSERY_BUILD_NUMBER: ${{ steps.version.outputs.number }}
@@ -108,14 +143,17 @@ jobs:
         run: scripts/release.sh
 
       - name: Publish release
-        if: github.event_name != 'pull_request' && steps.version.outputs.publish == 'true'
+        if: steps.version.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
           VERSION: ${{ steps.version.outputs.version }}
+          SHA: ${{ steps.version.outputs.sha }}
+          LATEST: ${{ steps.version.outputs.latest }}
           DMG: ${{ steps.dmg.outputs.dmg }}
         run: |
           gh release create "$TAG" "$DMG" \
-            --target "$GITHUB_SHA" \
+            --target "$SHA" \
+            --latest="$LATEST" \
             --title "nursery $VERSION" \
             --generate-notes
