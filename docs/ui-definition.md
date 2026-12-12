@@ -334,7 +334,10 @@ refused.
   (`kind`, optional `type` and `when`) wins. `type` is the record type of a
   `raw` item, the role of a `message` and the tool name of a `tool` (e.g.
   `{"kind": "tool", "type": "my_tool"}` before the generic tool
-  template). Items without a template show as
+  template); items of other kinds have no type. `ui check` warns about a
+  `type` on such a kind, and about a template that an earlier one always
+  takes the items of (the same kind or `*`, no `type` or the same one,
+  and no `when`). Items without a template show as
   a collapsed raw-JSON row, so new pi record types stay visible.
 - **Actions** (a name, or an object with `name` and arguments):
   `send_prompt`, `abort`, `dequeue`, `send_rpc`, `answer_dialog`, `open_session`,

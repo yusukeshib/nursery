@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 
+use super::data::type_field;
 use super::path::{self, Scope};
 use super::{Node, TemplateMatch};
 
@@ -27,10 +28,8 @@ pub fn select_template<'a>(
         let m = &t.matcher;
         (m.kind == "*" || m.kind == kind)
             && m.record_type.as_ref().is_none_or(|ty| {
-                let actual = item
-                    .get("type")
-                    .or_else(|| item.get("role"))
-                    .or_else(|| item.get("tool_name"))
+                let actual = type_field(kind)
+                    .and_then(|f| item.get(f))
                     .and_then(Value::as_str);
                 actual == Some(ty.as_str())
             })
@@ -77,6 +76,11 @@ mod tests {
         );
         assert_eq!(
             name(json!({"kind": "tool", "tool_name": "bash"})).as_deref(),
+            Some("tool")
+        );
+        // `type` is the tool name for tools: another field does not count.
+        assert_eq!(
+            name(json!({"kind": "tool", "type": "my_tool", "tool_name": "bash"})).as_deref(),
             Some("tool")
         );
         assert_eq!(

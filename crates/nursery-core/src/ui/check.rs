@@ -1401,6 +1401,9 @@ pub fn check(text: &str) -> Checked {
     let mut templates = Vec::new();
     // The actions of each template in `templates`.
     let mut template_actions = Vec::new();
+    // The valid matches so far, by template index, to find a template
+    // that an earlier one always takes the items of.
+    let mut matches: Vec<(usize, TemplateMatch)> = Vec::new();
     match obj.get("templates") {
         None => {}
         Some(Value::Array(arr)) => {
@@ -1465,6 +1468,10 @@ pub fn check(text: &str) -> Checked {
                         ),
                         Some(format!("*, {}", known_kinds().join(", "))),
                     );
+                }
+                if let Some(m) = &matcher {
+                    template_match(&mut c, &p, m, &shapes, &matches);
+                    matches.push((i, m.clone()));
                 }
                 let what = match kind {
                     Some("*") => "a list item of any kind".to_owned(),
@@ -1537,6 +1544,59 @@ pub fn check(text: &str) -> Checked {
             _ => None,
         },
         issues: c.issues,
+    }
+}
+
+/// Warns about a template match at `p` that never applies: a `type` on a
+/// kind whose items have none (see [`data::type_field`]), or a match that
+/// an earlier one (`earlier`) covers, since the first match wins. `shapes`:
+/// the items of its kind (none when the kind is unknown, which is
+/// reported already).
+fn template_match(
+    c: &mut Checker,
+    p: &str,
+    m: &TemplateMatch,
+    shapes: &[&Shape],
+    earlier: &[(usize, TemplateMatch)],
+) {
+    if shapes.is_empty() {
+        return;
+    }
+    let typed = |kind: &str| kind == "*" || data::type_field(kind).is_some();
+    if m.record_type.is_some() && !typed(&m.kind) {
+        c.warning(
+            &format!("{p}/match/type"),
+            format!(
+                "items of kind `{}` have no type; `match.type` never matches them",
+                m.kind
+            ),
+            Some("`type` on raw (record type), message (role) or tool (tool name)".into()),
+        );
+        return;
+    }
+    let covers = |e: &TemplateMatch| {
+        e.when.is_none()
+            && (e.kind == "*" || e.kind == m.kind)
+            && (e.record_type.is_none() || e.record_type == m.record_type)
+            && (e.record_type.is_none() || typed(&e.kind))
+    };
+    if let Some((j, _)) = earlier.iter().find(|(_, e)| covers(e)) {
+        let items = if m.kind == "*" {
+            "every item".to_owned()
+        } else {
+            format!("every `{}` item", m.kind)
+        };
+        let items = match &m.record_type {
+            Some(ty) => format!("{items} of type `{ty}`"),
+            None => items,
+        };
+        c.warning(
+            &format!("{p}/match"),
+            format!("never used: {items} matches /templates/{j} first"),
+            Some(format!(
+                "this template before /templates/{j}, or a narrower match"
+            )),
+        );
     }
 }
 
@@ -2036,6 +2096,65 @@ mod tests {
                 "/templates/0/layout/value",
             ]
         );
+    }
+
+    #[test]
+    fn type_fields_are_fields_of_their_kinds() {
+        let typed: Vec<&str> = known_kinds()
+            .into_iter()
+            .filter(|k| data::type_field(k).is_some())
+            .collect();
+        assert_eq!(typed, ["message", "raw", "tool"]);
+        for kind in typed {
+            let field = data::type_field(kind).unwrap();
+            for shape in item_kinds(kind) {
+                assert!(
+                    shape.at(&[Segment::Key(field.into())]).is_some(),
+                    "{kind} items have no `{field}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn templates_that_never_apply_are_warnings() {
+        let text = r#"{"version": 1, "layout": {"id": "r", "type": "column"}, "templates": [
+            {"name": "deck", "match": {"kind": "session", "type": "deck"}, "layout": {"id": "a", "type": "text", "text": "x"}},
+            {"name": "bash", "match": {"kind": "tool", "type": "bash"}, "layout": {"id": "b", "type": "text", "text": "x"}},
+            {"name": "busy", "match": {"kind": "tool", "when": "item.running"}, "layout": {"id": "c", "type": "text", "text": "x"}},
+            {"name": "tool", "match": {"kind": "tool"}, "layout": {"id": "d", "type": "text", "text": "x"}},
+            {"name": "bash2", "match": {"kind": "tool", "type": "bash"}, "layout": {"id": "e", "type": "text", "text": "x"}},
+            {"name": "any", "match": {"kind": "*"}, "layout": {"id": "f", "type": "text", "text": "x"}},
+            {"name": "user", "match": {"kind": "user"}, "layout": {"id": "g", "type": "text", "text": "x"}},
+            {"name": "any2", "match": {"kind": "*", "type": "x"}, "layout": {"id": "h", "type": "text", "text": "x"}}
+        ]}"#;
+        let found: Vec<(String, String)> = check(text)
+            .issues
+            .into_iter()
+            .map(|i| {
+                assert_eq!(i.severity, Severity::Warning, "{i:?}");
+                (i.pointer, i.message)
+            })
+            .collect();
+        let expected = [
+            (
+                "/templates/0/match/type",
+                "items of kind `session` have no type; `match.type` never matches them",
+            ),
+            (
+                "/templates/4/match",
+                "never used: every `tool` item of type `bash` matches /templates/1 first",
+            ),
+            (
+                "/templates/6/match",
+                "never used: every `user` item matches /templates/5 first",
+            ),
+            (
+                "/templates/7/match",
+                "never used: every item of type `x` matches /templates/5 first",
+            ),
+        ];
+        assert_eq!(found, expected.map(|(p, m)| (p.to_owned(), m.to_owned())));
     }
 
     #[test]

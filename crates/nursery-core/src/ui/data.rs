@@ -317,6 +317,19 @@ impl UiData {
     }
 }
 
+/// The field of a list item that a template's `match.type` is compared
+/// with, by the item's kind: the record type of a `raw` item, the role of
+/// a `message` and the tool name of a `tool`. Items of other kinds have
+/// none, so a `type` never matches them.
+pub fn type_field(kind: &str) -> Option<&'static str> {
+    match kind {
+        "raw" => Some("type"),
+        "message" => Some("role"),
+        "tool" => Some("tool_name"),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shape
 
