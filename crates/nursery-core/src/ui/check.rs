@@ -1783,6 +1783,32 @@ mod tests {
         assert!(c.ok());
     }
 
+    /// The node with id `id` in `n`, if any.
+    fn find<'a>(n: &'a Node, id: &str) -> Option<&'a Node> {
+        if n.id == id {
+            return Some(n);
+        }
+        n.children.iter().find_map(|c| find(c, id))
+    }
+
+    /// design.md: a dialog's Cancel is on its own line below the other
+    /// controls, for every kind of dialog.
+    #[test]
+    fn default_dialogs_have_cancel_on_its_own_line() {
+        let d = check(DEFAULT_DEFINITION).definition.unwrap();
+        let pending = d
+            .templates
+            .iter()
+            .find_map(|t| find(&t.layout, "ext-pending"))
+            .unwrap();
+        let last = pending.children.last().unwrap();
+        assert!(find(last, "ext-cancel").is_some());
+        assert!(matches!(&last.kind, NodeKind::Row(_)));
+        assert_eq!(last.children.len(), 1);
+        let buttons = find(pending, "ext-buttons").unwrap();
+        assert!(find(buttons, "ext-cancel").is_none());
+    }
+
     /// The optional fields a definition reads; definitions that read them
     /// are valid and get them.
     #[test]
