@@ -1607,3 +1607,174 @@ fn scan_dialogs_of_earlier_output() {
     assert!(scan_dialogs(&only, true).open[0].in_run);
     assert!(!scan_dialogs(&only, false).open[0].in_run);
 }
+
+fn text_delta(delta: &str) -> Value {
+    json!({"type": "message_update", "assistantMessageEvent":
+        {"type": "text_delta", "contentIndex": 0, "delta": delta}})
+}
+
+fn assistant_start() -> Value {
+    json!({"type": "message_start", "message": {"role": "assistant", "content": []}})
+}
+
+fn assistant_end(text: &str) -> Value {
+    json!({"type": "message_end", "message": {"role": "assistant",
+        "content": [{"type": "text", "text": text}], "stopReason": "stop"}})
+}
+
+fn user_message(kind: &str, text: &str) -> Value {
+    json!({"type": kind, "message": {"role": "user", "content": text}})
+}
+
+fn replay_values(records: &[Value]) -> Transcript {
+    let lines: Vec<Line> = records.iter().map(|r| line(r.clone())).collect();
+    replay(&lines)
+}
+
+/// `(text, streaming)` of every assistant item.
+fn assistant_states(t: &Transcript) -> Vec<(String, bool)> {
+    t.items
+        .iter()
+        .filter(|i| matches!(i.body, ItemBody::Assistant { .. }))
+        .map(|i| {
+            let v = i.to_value();
+            (
+                v["text"].as_str().unwrap().to_owned(),
+                v["streaming"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn message_start_after_its_updates_takes_over_the_placeholder() {
+    let t = replay_values(&[
+        json!({"type": "agent_start"}),
+        text_delta("Hel"),
+        assistant_start(),
+        text_delta("lo"),
+    ]);
+    assert_eq!(assistant_states(&t), [("Hello".to_owned(), true)]);
+    assert_eq!(t.items[0].to_value()["placeholder"], false);
+    let t = replay_values(&[
+        json!({"type": "agent_start"}),
+        text_delta("Hel"),
+        assistant_start(),
+        text_delta("lo"),
+        assistant_end("Hello"),
+    ]);
+    // No placeholder stays streaming (a lone `…`) above the message.
+    assert_eq!(assistant_states(&t), [("Hello".to_owned(), false)]);
+}
+
+#[test]
+fn other_message_during_assistant_stream_keeps_its_item() {
+    // A message of another role starting while the assistant streams must
+    // not leave the assistant item streaming beside a new placeholder.
+    let t = replay_values(&[
+        json!({"type": "agent_start"}),
+        assistant_start(),
+        text_delta("Hel"),
+        user_message("message_start", "steer"),
+        user_message("message_end", "steer"),
+        text_delta("lo"),
+        assistant_end("Hello"),
+    ]);
+    assert_eq!(assistant_states(&t), [("Hello".to_owned(), false)]);
+    assert_eq!(kinds(&t), ["assistant", "user"]);
+    // Its end, before the other message ends, keeps that one open.
+    let t = replay_values(&[
+        json!({"type": "agent_start"}),
+        assistant_start(),
+        user_message("message_start", "steer"),
+        assistant_end("Hello"),
+        user_message("message_end", "steer"),
+    ]);
+    assert_eq!(assistant_states(&t), [("Hello".to_owned(), false)]);
+    assert_eq!(kinds(&t), ["assistant", "user"]);
+}
+
+#[test]
+fn steering_between_assistant_messages_leaves_nothing_streaming() {
+    let t = replay_values(&[
+        json!({"type": "agent_start"}),
+        assistant_start(),
+        text_delta("one"),
+        assistant_end("one"),
+        user_message("message_start", "steer"),
+        user_message("message_end", "steer"),
+        assistant_start(),
+        text_delta("two"),
+    ]);
+    assert_eq!(
+        assistant_states(&t),
+        [("one".to_owned(), false), ("two".to_owned(), true)]
+    );
+    assert_eq!(kinds(&t), ["assistant", "user", "assistant"]);
+}
+
+#[test]
+fn unended_assistant_message_stops_streaming_when_the_next_starts() {
+    let t = replay_values(&[
+        json!({"type": "agent_start"}),
+        assistant_start(),
+        text_delta("lost"),
+        assistant_start(),
+        text_delta("next"),
+    ]);
+    assert_eq!(
+        assistant_states(&t),
+        [("lost".to_owned(), false), ("next".to_owned(), true)]
+    );
+}
+
+#[test]
+fn mid_run_snapshot_then_stream_leaves_one_streaming_message() {
+    let mut t = Transcript::new();
+    t.streaming = true;
+    t.reset_from_messages(&[
+        json!({"role": "user", "content": "hi"}),
+        json!({"role": "assistant", "content": [{"type": "text", "text": "earlier"}]}),
+    ]);
+    for r in [text_delta("Hel"), text_delta("lo")] {
+        apply(&mut t, &line(r));
+    }
+    assert_eq!(
+        assistant_states(&t),
+        [("earlier".to_owned(), false), ("Hello".to_owned(), true)]
+    );
+    apply(&mut t, &line(assistant_end("Hello")));
+    assert_eq!(
+        assistant_states(&t),
+        [("earlier".to_owned(), false), ("Hello".to_owned(), false)]
+    );
+}
+
+#[test]
+fn streaming_tool_call_only_message_shows_no_lone_ellipsis() {
+    let mut t = replay_values(&[json!({"type": "agent_start"}), assistant_start()]);
+    // Before any content: shown streaming (`…`).
+    assert_eq!(t.items[0].to_value()["has_content"], true);
+    for r in [
+        json!({"type": "message_update", "assistantMessageEvent":
+            {"type": "toolcall_start", "contentIndex": 0, "id": "c1", "toolName": "bash"}}),
+        json!({"type": "message_update", "assistantMessageEvent":
+            {"type": "toolcall_delta", "contentIndex": 0, "delta": "{\"command\""}}),
+    ] {
+        apply(&mut t, &line(r));
+    }
+    let a = t.items[0].to_value();
+    assert_eq!(a["streaming"], true);
+    // The tool item below shows the progress; the message has nothing else.
+    assert_eq!(a["has_content"], false);
+    assert_eq!(kinds(&t), ["assistant", "tool"]);
+    // A message with text before its tool call still shows.
+    let t = replay_values(&[
+        json!({"type": "agent_start"}),
+        assistant_start(),
+        text_delta("Running it"),
+        json!({"type": "message_update", "assistantMessageEvent":
+            {"type": "toolcall_start", "contentIndex": 1, "id": "c1", "toolName": "bash"}}),
+    ]);
+    assert_eq!(t.items[0].to_value()["has_content"], true);
+}

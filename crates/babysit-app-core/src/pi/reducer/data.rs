@@ -62,8 +62,9 @@ pub struct UserItem<'a> {
 pub struct AssistantItem<'a> {
     key: u64,
     kind: AssistantKind,
-    /// Has text, thinking or an error, or is streaming (false for a
-    /// message that only holds tool calls).
+    /// Has text, thinking or an error, or is streaming and has no tool
+    /// call yet (false for a message that only holds tool calls, streaming
+    /// or not).
     has_content: bool,
     text: String,
     thinking: String,
@@ -631,10 +632,15 @@ impl Item {
                 ItemData::Assistant(AssistantItem {
                     key,
                     kind: AssistantKind,
+                    // A streaming message shows that it streams until a
+                    // tool call starts: from there its tool item shows
+                    // the progress, and a message without text or
+                    // thinking would show only a lone `…` above it.
                     has_content: !text.is_empty()
                         || !thinking.is_empty()
                         || error.is_some()
-                        || *streaming,
+                        || (*streaming
+                            && !blocks.iter().any(|b| matches!(b, Block::ToolCall { .. }))),
                     text,
                     thinking,
                     blocks: uses
