@@ -223,7 +223,10 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   other sessions wait.
 - **Switching back to a deck session**: the synced transcript of a deck
   session switched away from is kept with its offset and command ids, for
-  the last 8 sessions (least recently used dropped). Reopened while its
+  the last 8 sessions (least recently used dropped), once the dialogs
+  found before its snapshot were reported (left before, it is not kept,
+  and the next open loads a snapshot and reads the output before it
+  again). Reopened while its
   row still runs and has the same start, it shows that transcript at once
   (reconnecting), attaches from the offset without waiting for `status`,
   and applies the lines since then; no `get_messages`. A `status` running
@@ -243,7 +246,8 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   the position; the transcript is
   rebuilt from what it was built from: the raw lines read so far, which
   the engine keeps as bytes (not parsed), and the notices and the
-  session's end. Items are keyed by the offset of the line that made
+  session's end; its dialogs keep the expiry they had (when nursery saw
+  them is not in the output). Items are keyed by the offset of the line that made
   them, so they keep their keys (and expanded blocks) across the rebuild,
   and `$.current.prepended` says exactly how far the shown items moved. A
   process's Log view reads the last 1 MiB and keeps at most 64 KiB of a

@@ -105,7 +105,8 @@ pub enum Action {
         cwd: Option<String>,
     },
     /// Kill a session. A session that is not a deck session needs a second,
-    /// confirming call with no other action in between, at least
+    /// confirming call with no other action than [`Action::LoadEarlier`]
+    /// (which a list scrolled to its start runs) in between, at least
     /// [`super::CONFIRM_DELAY`] after the first (an earlier one is the second
     /// click of a double-click and is ignored). The first call sets
     /// `$.deck.confirm_stop` (the default definition's confirmation sheet).
@@ -128,7 +129,8 @@ pub enum Action {
     /// texts taken from the queue, for the client to put back in its
     /// editor: `{"steering": [...], "follow_up": [...]}` (empty when
     /// `clear_queue` failed, which is a transcript notice). An error only
-    /// when neither command was written.
+    /// when no texts were taken and `abort` was not written (whether
+    /// `clear_queue` was or not).
     Abort {
         host: String,
         id: String,
@@ -198,6 +200,36 @@ pub enum Action {
 }
 
 impl Action {
+    /// The action writes to, starts, stops or renames a session: an engine
+    /// that only observes (`ui render --live`) refuses it. Every action is
+    /// classified here, without a catch-all, so a new one must be.
+    pub fn writes_session(&self) -> bool {
+        match self {
+            Action::NewSession { .. }
+            | Action::StopSession { .. }
+            | Action::RenameSession { .. }
+            | Action::SendPrompt { .. }
+            | Action::Abort { .. }
+            | Action::Dequeue { .. }
+            | Action::SendRpc { .. }
+            | Action::AnswerDialog { .. } => true,
+            // Reading sessions, and nursery's own state (the filter,
+            // collapsed hosts and color tags are in `state.json`).
+            Action::OpenSession { .. }
+            | Action::OpenLink { .. }
+            | Action::OpenAdjacentSession { .. }
+            | Action::RestoreSession
+            | Action::CancelStop
+            | Action::SetFilter { .. }
+            | Action::ToggleFilter { .. }
+            | Action::ResetFilter
+            | Action::ToggleHost { .. }
+            | Action::SetTag { .. }
+            | Action::SetView { .. }
+            | Action::LoadEarlier { .. } => false,
+        }
+    }
+
     /// The session an action on the open session names.
     pub fn open_session_target(&self) -> Option<(&str, &str)> {
         match self {
@@ -466,6 +498,59 @@ mod tests {
                 serde_json::from_value::<Action>(bad.clone()).is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn writing_actions_are_those_that_write_start_stop_or_rename() {
+        let writing = [
+            "new_session",
+            "stop_session",
+            "rename_session",
+            "send_prompt",
+            "abort",
+            "dequeue",
+            "send_rpc",
+            "answer_dialog",
+        ];
+        let s = json!({"host": "local", "id": "s1"});
+        let with = |name: &str, extra: Value| {
+            let mut v = s.clone();
+            v["name"] = json!(name);
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            action(v)
+        };
+        let cases = [
+            with("open_session", json!({})),
+            with("open_link", json!({})),
+            action(json!({"name": "open_adjacent_session", "direction": "next"})),
+            with("rename_session", json!({"title": "t"})),
+            action(json!({"name": "restore_session"})),
+            action(json!({"name": "new_session", "host": "local"})),
+            with("stop_session", json!({})),
+            action(json!({"name": "cancel_stop"})),
+            with("send_prompt", json!({"text": "hi"})),
+            with("abort", json!({})),
+            with("dequeue", json!({})),
+            with("send_rpc", json!({"rpc": {"type": "get_state"}})),
+            with(
+                "answer_dialog",
+                json!({"request_id": "q", "answer": "cancelled"}),
+            ),
+            action(json!({"name": "set_filter", "field": "query", "value": "x"})),
+            action(json!({"name": "toggle_filter", "field": "running_only"})),
+            action(json!({"name": "reset_filter"})),
+            action(json!({"name": "toggle_host", "host": "local"})),
+            with("set_tag", json!({"color": "red"})),
+            with("set_view", json!({"view": "log"})),
+            with("load_earlier", json!({})),
+        ];
+        for a in cases {
+            let name = serde_json::to_value(&a).unwrap()["name"].clone();
+            let name = name.as_str().unwrap();
+            assert_eq!(a.writes_session(), writing.contains(&name), "{name}");
         }
     }
 

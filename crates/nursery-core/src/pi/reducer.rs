@@ -15,7 +15,7 @@
 pub mod data;
 pub mod preview;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use schemars::JsonSchema;
@@ -494,6 +494,39 @@ impl Transcript {
                 && let Some(timeout) = dialog_timeout(raw)
             {
                 *expires_at = Some(now.saturating_add(timeout.saturating_sub(*elapsed)));
+                item.rev = next_rev();
+            }
+        }
+    }
+
+    /// Gives the pending dialogs without an expiry the one the same dialog
+    /// (by request id) has in `old`, the transcript this one replaces,
+    /// rebuilt from the same output and more: when nursery saw a dialog is
+    /// not in the output, so [`Transcript::stamp_dialogs`] would give it a
+    /// fresh timeout from now, and one that had timed out would wait again.
+    pub fn carry_dialog_stamps(&mut self, old: &Transcript) {
+        let stamps: HashMap<&str, u64> = old
+            .items
+            .iter()
+            .filter_map(|i| match &i.body {
+                ItemBody::ExtensionDialog {
+                    request_id,
+                    expires_at: Some(at),
+                    ..
+                } => Some((request_id.as_str(), *at)),
+                _ => None,
+            })
+            .collect();
+        for item in &mut self.items {
+            if let ItemBody::ExtensionDialog {
+                request_id,
+                response: None,
+                expires_at: expires_at @ None,
+                ..
+            } = &mut item.body
+                && let Some(at) = stamps.get(request_id.as_str())
+            {
+                *expires_at = Some(*at);
                 item.rev = next_rev();
             }
         }

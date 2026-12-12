@@ -1,8 +1,10 @@
 //! The transcripts of deck sessions switched away from, to show them again
 //! at once when they are reopened and resume them from where they stopped
-//! (see [`crate::sync::Start::resume`]) instead of loading a snapshot.
+//! (see [`crate::pi::sync::Start::resume`]) instead of loading a snapshot.
 //!
-//! Only synced transcripts of deck sessions that run are kept, the last
+//! Only synced transcripts of deck sessions that run, whose dialogs were
+//! reported (a resumed transcript never reads the output before its
+//! offset), are kept, the last
 //! [`CAPACITY`] switched away from. An entry is taken out when its session
 //! opens again: the open session is never in the cache.
 

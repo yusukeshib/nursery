@@ -164,6 +164,11 @@ impl Engine {
                 Ok(s) => {
                     e.notify(NoticeLevel::Info, format!("started {} on {}", s.id, s.host));
                     let started = json!({"host": s.host, "id": s.id});
+                    // The user's latest open: a session still waiting for
+                    // its row must not replace this one when the row comes
+                    // or the wait ends. (Not in `open_session_as`, which
+                    // also reopens the open session as its row's kind.)
+                    e.pending_open = None;
                     // `pi --mode rpc` in namespace pi-rpc: a deck session.
                     // Its row comes with the host's next list event.
                     e.open_session_as(s, SessionKind::Deck);
@@ -180,9 +185,9 @@ impl Engine {
 
     /// Kills `session` (`babysit kill`). Only ever runs from an explicit
     /// action. A session that is not a deck session needs a second,
-    /// confirming Stop (no other action in between), at least
-    /// [`CONFIRM_DELAY`] after the first: a sooner one is the second click
-    /// of a double-click, and is ignored (the Stop stays pending). While
+    /// confirming Stop (no other action than `load_earlier` in between), at
+    /// least [`CONFIRM_DELAY`] after the first: a sooner one is the second
+    /// click of a double-click, and is ignored (the Stop stays pending). While
     /// it waits, `$.deck.confirm_stop` names it (the default definition
     /// asks in a sheet).
     pub(super) fn stop_session(&mut self, session: SessionRef, reply: Reply) {
