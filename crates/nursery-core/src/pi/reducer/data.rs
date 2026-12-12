@@ -403,7 +403,7 @@ impl Transcript {
         crate::pi::stats::data(
             self.session_stats.as_ref(),
             self.state.as_ref(),
-            self.last_usage.as_ref(),
+            &self.observed,
         )
     }
 
@@ -496,10 +496,10 @@ impl Transcript {
             tint: None,
             quiet: false,
         };
-        if stats.available {
-            if !stats.usage_text.is_empty() {
-                spans.push(plain(format!("{} ", stats.usage_text)));
-            }
+        if !stats.usage_text.is_empty() {
+            spans.push(plain(format!("{} ", stats.usage_text)));
+        }
+        if !stats.context_text.is_empty() {
             spans.push(SpanData {
                 tint: if stats.context_error {
                     Some(Tint::Red)

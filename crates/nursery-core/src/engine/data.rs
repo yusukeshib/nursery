@@ -70,7 +70,9 @@ pub struct SessionData {
     open: bool,
     /// The host as the sidebar names it (`This Mac`, node name, ...).
     host_label: String,
-    /// `pi`, `pi (read-only)` or `process (read-only)`.
+    /// `pi` (deck and pi_rpc sessions alike: the header looks the same
+    /// whether nursery controls the session or only reads it; the
+    /// composer area says which) or `process`.
     kind_label: &'static str,
     /// The transcript view is shown and its history has loaded.
     show_transcript: bool,
@@ -81,6 +83,10 @@ pub struct SessionData {
     /// Synced and attached to a deck session that runs: commands can be
     /// sent (status `live`).
     connected: bool,
+    /// `writable` but not `connected`: the composer shows, and commands
+    /// cannot be sent yet (connecting, reconnecting, or an engine that
+    /// only observes).
+    disconnected: bool,
     /// The output stream is attached (any kind; `connected` also needs
     /// `writable`).
     live: bool,
@@ -158,6 +164,7 @@ impl SessionData {
             can_stop: false,
             running: false,
             connected: false,
+            disconnected: false,
             live: false,
             connecting: false,
             loading: false,
@@ -234,14 +241,14 @@ impl Connection {
             open: true,
             host_label: sessions::host_label(&self.host),
             kind_label: match self.kind {
-                SessionKind::Deck => "pi",
-                SessionKind::PiRpc => "pi (read-only)",
-                SessionKind::Process => "process (read-only)",
+                SessionKind::Deck | SessionKind::PiRpc => "pi",
+                SessionKind::Process => "process",
             },
             show_transcript: view == View::Transcript && status != Status::Loading,
             can_stop: !exited && !stop_pending,
             running: !exited,
             connected,
+            disconnected: writable && !connected,
             live,
             connecting: status == Status::Connecting,
             loading: status == Status::Loading,

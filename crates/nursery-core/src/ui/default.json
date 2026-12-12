@@ -298,54 +298,12 @@
             ]
           },
           {
-            "id": "read-only-note-open",
-            "type": "column",
-            "visible": "$.session.open",
-            "children": [
-              {
-                "id": "read-only-note",
-                "type": "column",
-                "separator": ["top"],
-                "padding_x": 16,
-                "padding_y": 10,
-                "gap": 4,
-                "align": "center",
-                "visible": "!$.session.writable",
-                "children": [
-                  {
-                    "id": "read-only-kind",
-                    "type": "column",
-                    "gap": 4,
-                    "align": "center",
-                    "visible": "$.session.read_only",
-                    "children": [
-                      { "id": "read-only-pi", "type": "text", "text": "Read-only: this subagent is driven by its parent session.", "style": "tertiary", "visible": "!$.session.is_process" },
-                      { "id": "read-only-process", "type": "text", "text": "Read-only: nursery did not start this process.", "style": "tertiary", "visible": "$.session.is_process" }
-                    ]
-                  },
-                  { "id": "session-ended", "type": "text", "text": "This session has ended.", "style": "tertiary", "visible": "!$.session.read_only" },
-                  {
-                    "id": "read-only-status",
-                    "type": "row",
-                    "gap": 12,
-                    "align": "center",
-                    "visible": "$.current.footer.text",
-                    "children": [
-                      { "id": "read-only-spans", "type": "spans", "value": "$.current.footer.spans", "style": "numeric", "grow": true },
-                      { "id": "read-only-model", "type": "text", "text": "{{ $.current.stats.model_text }}", "style": "numeric", "truncate": true, "visible": "$.current.stats.available" }
-                    ]
-                  }
-                ]
-              }
-            ]
-          },
-          {
             "id": "composer-area",
             "type": "column",
             "separator": ["top"],
             "padding": 12,
             "gap": 8,
-            "visible": "$.session.writable",
+            "visible": "$.session.open",
             "children": [
               {
                 "id": "queue",
@@ -354,34 +312,61 @@
                 "visible": "$.current.queue.pending",
                 "children": [
                   { "id": "queue-text", "type": "text", "text": "{{ $.current.queue.text }}", "style": "caption" },
-                  { "id": "queue-hint", "type": "text", "text": "↳ ⌥↑ to edit all queued messages", "style": "caption" }
+                  { "id": "queue-hint", "type": "text", "text": "↳ ⌥↑ to edit all queued messages", "style": "caption", "visible": "$.session.writable" }
                 ]
               },
               { "id": "extension-widgets-above", "type": "text", "text": "{{ $.current.extension.widgets_above_text }}", "style": "code_tertiary", "visible": "$.current.extension.widgets_above_text" },
-              { "id": "not-connected-text", "type": "text", "text": "Not connected ({{ $.session.status_text }}). Messages cannot be sent.", "style": "secondary", "visible": "!$.session.connected" },
+              { "id": "not-connected-text", "type": "text", "text": "Not connected ({{ $.session.status_text }}). Messages cannot be sent.", "style": "secondary", "visible": "$.session.disconnected" },
               {
-                "id": "composer",
-                "type": "row",
-                "gap": 8,
-                "align": "end",
+                "id": "composer-slot",
+                "type": "column",
                 "children": [
                   {
-                    "id": "input",
-                    "type": "textarea",
-                    "placeholder": "Message pi",
-                    "submit": "send_prompt",
-                    "max_rows": 8,
-                    "grow": true,
-                    "autofocus": true,
-                    "disabled": "!$.session.connected",
-                    "keys": [
-                      { "key": "escape", "action": "abort", "when": "$.session.can_abort" },
-                      { "key": "alt-up", "action": "dequeue" }
+                    "id": "composer",
+                    "type": "row",
+                    "gap": 8,
+                    "align": "end",
+                    "hidden": "!$.session.writable",
+                    "children": [
+                      {
+                        "id": "input",
+                        "type": "textarea",
+                        "placeholder": "Message pi",
+                        "submit": "send_prompt",
+                        "max_rows": 8,
+                        "grow": true,
+                        "autofocus": true,
+                        "disabled": "!$.session.connected",
+                        "keys": [
+                          { "key": "escape", "action": "abort", "when": "$.session.can_abort" },
+                          { "key": "alt-up", "action": "dequeue" }
+                        ]
+                      },
+                      { "id": "send", "type": "button", "label": "Send", "variant": "default", "action": { "name": "send_prompt", "input": "input" }, "visible": "!$.current.streaming", "disabled": "!$.session.connected" },
+                      { "id": "steer", "type": "button", "label": "Steer", "variant": "bordered", "action": { "name": "send_prompt", "input": "input" }, "visible": "$.current.streaming", "disabled": "!$.session.connected" },
+                      { "id": "abort", "type": "button", "label": "Interrupt", "variant": "bordered", "tooltip": "Interrupt the current run (Esc, ⌘.); queued messages return to the composer", "action": "abort", "shortcut": "cmd-.", "visible": "$.session.can_abort" }
                     ]
                   },
-                  { "id": "send", "type": "button", "label": "Send", "variant": "default", "action": { "name": "send_prompt", "input": "input" }, "visible": "!$.current.streaming", "disabled": "!$.session.connected" },
-                  { "id": "steer", "type": "button", "label": "Steer", "variant": "bordered", "action": { "name": "send_prompt", "input": "input" }, "visible": "$.current.streaming", "disabled": "!$.session.connected" },
-                  { "id": "abort", "type": "button", "label": "Interrupt", "variant": "bordered", "tooltip": "Interrupt the current run (Esc, ⌘.); queued messages return to the composer", "action": "abort", "shortcut": "cmd-.", "visible": "$.session.can_abort" }
+                  {
+                    "id": "read-only-note",
+                    "type": "row",
+                    "overlay": true,
+                    "align": "center",
+                    "justify": "center",
+                    "visible": "!$.session.writable",
+                    "children": [
+                      {
+                        "id": "read-only-kind",
+                        "type": "row",
+                        "visible": "$.session.read_only",
+                        "children": [
+                          { "id": "read-only-pi", "type": "text", "text": "Read-only: this subagent is driven by its parent session.", "style": "tertiary", "visible": "!$.session.is_process" },
+                          { "id": "read-only-process", "type": "text", "text": "Read-only: nursery did not start this process.", "style": "tertiary", "visible": "$.session.is_process" }
+                        ]
+                      },
+                      { "id": "session-ended", "type": "text", "text": "This session has ended.", "style": "tertiary", "visible": "!$.session.read_only" }
+                    ]
+                  }
                 ]
               },
               { "id": "extension-widgets-below", "type": "text", "text": "{{ $.current.extension.widgets_below_text }}", "style": "code_tertiary", "visible": "$.current.extension.widgets_below_text" },
@@ -390,6 +375,7 @@
                 "type": "row",
                 "gap": 12,
                 "align": "center",
+                "visible": "!$.session.is_process",
                 "children": [
                   { "id": "status-spans", "type": "spans", "value": "$.current.footer.spans", "style": "numeric", "grow": true },
                   { "id": "status-model", "type": "text", "text": "{{ $.current.stats.model_text }}", "style": "numeric", "truncate": true, "visible": "$.current.stats.available" }

@@ -35,7 +35,8 @@ struct Log {
 }
 
 /// A transport without processes. A deck session's attachment answers
-/// `get_messages` when told to ([`Fake::sync`]). Each host's `babysit
+/// `get_messages` when told to ([`Fake::sync`]); the open session (deck or
+/// read-only) prints what [`Fake::output`] gives it. Each host's `babysit
 /// events` stream sends `hello` and a snapshot, and a new snapshot whenever
 /// its rows change.
 #[derive(Clone)]
@@ -168,18 +169,6 @@ impl AsyncWrite for Recorder {
     }
 }
 
-struct Silent;
-
-impl AsyncRead for Silent {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _: &mut TaskContext<'_>,
-        _: &mut [u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Poll::Pending
-    }
-}
-
 impl Transport for Fake {
     async fn status(&self, _: &SessionRef) -> Result<SessionStatus> {
         Ok(SessionStatus {
@@ -203,9 +192,16 @@ impl Transport for Fake {
             guard: Box::new(()),
         })
     }
+    /// A read-only session's output: what [`Fake::output`] prints, like an
+    /// attachment's.
     fn log(&self, _: &SessionRef, _since: u64, _follow: bool) -> Result<LogStream> {
+        let (tx, rx) = mpsc::unbounded();
+        *self.output.lock().unwrap() = Some(tx);
         Ok(LogStream {
-            reader: Box::pin(Silent),
+            reader: Box::pin(Reader {
+                rx,
+                pending: Vec::new(),
+            }),
             guard: Box::new(()),
         })
     }
@@ -354,7 +350,14 @@ fn lists_follow_the_engine(cx: &mut TestAppContext) {
         .unwrap();
     action(cx, &view, json!("open_session"), Some(row));
     settle(cx, &view, "s1 open", |v, _| {
-        v.data()["session"]["id"] == "s1" && items_len(v.data(), "/current/items") > 0
+        v.data()["session"]["id"] == "s1"
+            && fake.log(|l| l.writes.iter().any(|w| w["type"] == "get_messages"))
+    });
+    fake.sync();
+    fake.output(&json!({"type": "message_end", "message": {"role": "user",
+        "content": [{"type": "text", "text": "hello"}]}}));
+    settle(cx, &view, "an item", |v, _| {
+        items_len(v.data(), "/current/items") > 0
     });
     settle(cx, &view, "the transcript list", |v, _| {
         v.list_item_count("transcript") == items_len(v.data(), "/current/items")
@@ -1928,6 +1931,8 @@ fn reaching_the_start_runs_the_lists_action(cx: &mut TestAppContext) {
     let fake = Fake::new();
     let (view, cx) = open_window(cx, &fake, None);
     live_s1(cx, &view, &fake);
+    fake.output(&json!({"type": "message_end", "message": {"role": "user",
+        "content": [{"type": "text", "text": "hello"}]}}));
     settle(cx, &view, "an item", |v, _| {
         v.list_item_count("transcript") > 0
     });
@@ -2286,4 +2291,181 @@ fn dialogs_answer_with_their_own_fields(cx: &mut TestAppContext) {
     settle(cx, &view, "no fields", |v, _| {
         v.data()["session"]["id"] == "s2" && v.item_inputs.is_empty()
     });
+}
+
+/// A read-only pi session looks like a deck session with the same
+/// transcript: the header, the transcript, the extension widgets and the
+/// status line have the same data and are drawn in the same places. Only
+/// the composer row is a note instead, drawn over the composer's room.
+/// (A dialog's answer controls, which write, are not compared: a
+/// read-only session shows what the dialog offers instead.)
+#[gpui_kit::test]
+fn a_read_only_session_looks_like_a_deck_session(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    let fake = Fake::new();
+    {
+        // A subagent with the deck session's title.
+        let mut rows = fake.rows.lock().unwrap();
+        rows.push(
+            SessionInfo::from_value(json!({"id": "sub1", "host": "local",
+                "namespace": "pi/parent", "title": "Same", "state": "running",
+                "started_at": "2020-01-01T00:00:00Z", "cmd": ["pi", "--mode", "rpc"]}))
+            .unwrap(),
+        );
+        let s1 = rows.iter_mut().find(|r| r.id == "s1").unwrap();
+        let mut raw = s1.raw.clone();
+        raw["title"] = json!("Same");
+        *s1 = SessionInfo::from_value(raw).unwrap();
+    }
+    let (view, cx) = open_window(cx, &fake, None);
+    action(
+        cx,
+        &view,
+        json!({"name": "set_filter", "field": "kinds", "value": "deck,pi_rpc"}),
+        None,
+    );
+    // The same output; the responses answer the deck driver's commands
+    // (its ids) or the subagent's parent.
+    let print = |fake: &Fake, ids: Option<(Value, Value)>| {
+        let (state_id, stats_id) = ids.unwrap_or((json!("parent-1"), json!("parent-2")));
+        for line in [
+            json!({"type": "message_end", "message": {"role": "user",
+                "content": [{"type": "text", "text": "hello"}]}}),
+            json!({"type": "message_end", "message": {"role": "assistant",
+                "content": [{"type": "text", "text": "hi there"}], "stopReason": "stop",
+                "model": "claude-x", "provider": "anthropic",
+                "usage": {"input": 10, "output": 20, "cacheRead": 50_000, "cacheWrite": 100}}}),
+            json!({"type": "extension_ui_request", "id": "w1", "method": "setWidget",
+                "widgetKey": "a", "widgetLines": ["widget above"]}),
+            json!({"type": "extension_ui_request", "id": "w2", "method": "setWidget",
+                "widgetKey": "b", "widgetLines": ["below 1", "below 2"],
+                "widgetPlacement": "belowEditor"}),
+            json!({"type": "extension_ui_request", "id": "w3", "method": "setStatus",
+                "statusKey": "s", "statusText": "status text"}),
+            json!({"type": "response", "command": "get_state", "id": state_id, "success": true,
+                "data": {"model": {"id": "claude-x", "provider": "anthropic", "reasoning": true,
+                    "contextWindow": 200_000}, "thinkingLevel": "high", "isStreaming": false}}),
+            json!({"type": "response", "command": "get_session_stats", "id": stats_id,
+                "success": true, "data": {"tokens": {"input": 10, "output": 20,
+                    "cacheRead": 50_000, "cacheWrite": 100}, "cost": 0.25,
+                    "contextUsage": {"contextWindow": 200_000, "percent": 25.07}}}),
+        ] {
+            fake.output(&line);
+        }
+    };
+    let ready = |v: &WindowView, _: &App| {
+        v.data()["current"]["footer"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("25.1%/200k"))
+            && v.data()["current"]["items"]
+                .as_array()
+                .is_some_and(|i| i.iter().any(|i| i["kind"] == "assistant"))
+    };
+    // Where the window draws the parts of the view (containers are found by
+    // node id), and the transcript items by kind, in order.
+    type Drawn = Vec<(String, Option<gpui_kit::Bounds<gpui_kit::Pixels>>)>;
+    let drawn = |cx: &mut VisualTestContext| -> Drawn {
+        redraw(cx, &view);
+        let d = data(cx, &view);
+        let mut ids: Vec<(String, String)> = [
+            "header",
+            "header-titles",
+            "transcript-area",
+            "composer-area",
+            "composer",
+            "read-only-note",
+            "status-line",
+        ]
+        .iter()
+        .map(|id| (id.to_string(), id.to_string()))
+        .collect();
+        for item in d["current"]["items"].as_array().unwrap() {
+            let (kind, key) = (item["kind"].as_str().unwrap(), &item["key"]);
+            ids.push((kind.to_owned(), format!("transcript-{key}-{kind}")));
+        }
+        cx.update(|window, _| {
+            ids.into_iter()
+                .map(|(name, id)| {
+                    let b = find(window, &[], &id.into()).map(|e| e.bounds());
+                    (name, b)
+                })
+                .collect()
+        })
+    };
+
+    live_s1(cx, &view, &fake);
+    let id_of = |ty: &str| {
+        fake.log(|l| {
+            l.writes
+                .iter()
+                .rev()
+                .find(|w| w["type"] == ty)
+                .map(|w| w["id"].clone())
+                .unwrap()
+        })
+    };
+    print(
+        &fake,
+        Some((id_of("get_state"), id_of("get_session_stats"))),
+    );
+    settle(cx, &view, "the deck session's output", ready);
+    let deck = drawn(cx);
+    let deck_data = data(cx, &view);
+
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "local", "session": "sub1"}),
+        None,
+    );
+    settle(cx, &view, "the subagent", |v, _| {
+        v.data()["session"]["id"] == "sub1" && v.data()["session"]["status"] == "live"
+    });
+    print(&fake, None);
+    settle(cx, &view, "the subagent's output", ready);
+    let sub = drawn(cx);
+    let sub_data = data(cx, &view);
+
+    // The same data for the header and the footer.
+    for key in [
+        "/session/kind_label",
+        "/session/status_text",
+        "/session/label",
+        "/session/title",
+        "/session/host_label",
+        "/current/stats",
+        "/current/footer",
+        "/current/extension",
+        "/current/streaming",
+        "/current/queue",
+    ] {
+        assert_eq!(deck_data.pointer(key), sub_data.pointer(key), "{key}");
+    }
+    assert_eq!(
+        sub_data["current"]["stats"]["line"],
+        "↑10 ↓20 R50k W100 CH99.8% $0.250 25.1%/200k (auto)  claude-x • high"
+    );
+    assert_eq!(
+        sub_data["current"]["extension"]["widgets_above_text"],
+        "widget above"
+    );
+
+    // Everything is in the same place; the note is where the composer row
+    // was, and as high.
+    let at = |all: &Drawn, name: &str| {
+        all.iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, b)| *b)
+            .unwrap_or_else(|| panic!("{name} is not drawn: {all:#?}"))
+    };
+    assert_eq!(at(&deck, "composer"), at(&sub, "read-only-note"));
+    let same = |all: &Drawn| {
+        all.iter()
+            .filter(|(n, _)| n != "composer" && n != "read-only-note")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert!(same(&deck).iter().all(|(_, b)| b.is_some()), "{deck:#?}");
+    assert_eq!(same(&deck), same(&sub));
+    assert!(deck.iter().any(|(n, _)| n == "assistant"));
 }

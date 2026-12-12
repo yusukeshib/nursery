@@ -560,10 +560,10 @@ fn disabled(data: &Value, id: &str) -> bool {
 }
 
 /// A node of the built-in layout is shown with `data`: its `visible`
-/// condition and its ancestors' hold.
+/// condition and its ancestors' hold, and none of them is `hidden`.
 fn shown(data: &Value, id: &str) -> bool {
     fn walk(n: &Node, id: &str, scope: Scope<'_>) -> Option<bool> {
-        let visible = n.visible.as_ref().is_none_or(|c| path::condition(c, scope));
+        let visible = n.shown_in(scope);
         if n.id == id {
             return Some(visible);
         }
@@ -654,16 +654,10 @@ fn open_switch_and_back_keeps_one_driver() {
     let d = deck.data();
     assert_eq!(d["session"]["id"], b["id"]);
     assert_eq!(d["session"]["status"], "connecting");
-    // Only B's own "connecting" notice; nothing of A.
+    // Nothing of A (the header says it is connecting, as for a read-only
+    // session: no notice in the transcript).
     let items = d["current"]["items"].as_array().unwrap();
-    assert_eq!(items.len(), 1, "{items:?}");
-    assert_eq!(items[0]["kind"], "notice");
-    assert!(
-        items[0]["text"]
-            .as_str()
-            .unwrap()
-            .contains(b_ref.id.as_str())
-    );
+    assert!(items.is_empty(), "{items:?}");
     assert_eq!(row(&d, &a_ref.host, &a_ref.id)["selected"], false);
     assert_eq!(row(&d, &b_ref.host, &b_ref.id)["selected"], true);
     assert_eq!(deck.driver_session(), Some(b_ref.clone()));
@@ -3227,14 +3221,15 @@ fn switching_back_shows_the_kept_transcript_and_resumes_it() {
     let types = types_since(&fake, &a, writes);
     assert_eq!(types[..2], ["get_state", "get_session_stats"]);
     assert!(!types.contains(&"get_messages".to_owned()), "{types:?}");
-    // Nothing doubled, and no second "connecting to" notice.
+    // Nothing doubled, and no "connecting to" notice (the header says
+    // it connects).
     let texts: Vec<Value> = items(&d).iter().map(|i| i["text"].clone()).collect();
     assert_eq!(texts.iter().filter(|t| *t == "from A").count(), 1);
     let connecting = texts
         .iter()
         .filter(|t| t.as_str().is_some_and(|t| t.starts_with("connecting to")))
         .count();
-    assert_eq!(connecting, 1, "{texts:?}");
+    assert_eq!(connecting, 0, "{texts:?}");
     assert_eq!(fake.open(), 1);
 
     // B was synced too (by the time A opened again it was kept): back to B
@@ -3317,4 +3312,233 @@ fn switching_back_loads_a_snapshot_when_the_kept_transcript_cannot_resume() {
         );
         assert_eq!(d["session"]["status"], "live", "{case}");
     }
+}
+
+/// Every node id of the built-in layout (not the templates).
+fn layout_ids() -> Vec<String> {
+    fn walk(n: &Node, out: &mut Vec<String>) {
+        out.push(n.id.clone());
+        for c in &n.children {
+            walk(c, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&builtin().layout, &mut out);
+    out
+}
+
+fn stats_rec(input: u64, percent: f64) -> Vec<u8> {
+    rec(
+        json!({"type": "response", "command": "get_session_stats", "id": "parent-9",
+        "success": true, "data": {"tokens": {"input": input, "output": 0, "cacheRead": 0,
+            "cacheWrite": 0}, "cost": 0, "contextUsage": {"contextWindow": 200_000,
+            "percent": percent}}}),
+    )
+}
+
+fn usage_rec(text: &str, tokens: u64) -> Vec<u8> {
+    rec(
+        json!({"type": "message_end", "message": {"role": "assistant",
+        "content": [{"type": "text", "text": text}], "stopReason": "stop",
+        "model": "claude-x", "provider": "anthropic",
+        "usage": {"input": 1, "output": 1, "cacheRead": tokens - 2, "cacheWrite": 0}}}),
+    )
+}
+
+/// A read-only pi session (a subagent) and a deck session with the same
+/// transcript have the same header and footer data, and the built-in
+/// layout shows the same nodes for them except the composer, which the
+/// read-only one has a note instead of.
+#[test]
+fn a_read_only_session_has_the_data_of_a_deck_session() {
+    let records = [
+        json!({"type": "message_end", "message": {"role": "user",
+            "content": [{"type": "text", "text": "hello"}]}}),
+        json!({"type": "message_end", "message": {"role": "assistant",
+            "content": [{"type": "text", "text": "hi"}], "stopReason": "stop",
+            "model": "claude-x", "provider": "anthropic",
+            "usage": {"input": 5, "output": 5, "cacheRead": 990, "cacheWrite": 0}}}),
+        json!({"type": "extension_ui_request", "id": "w1", "method": "setWidget",
+            "widgetKey": "a", "widgetLines": ["above"]}),
+        json!({"type": "extension_ui_request", "id": "w2", "method": "setWidget",
+            "widgetKey": "b", "widgetLines": ["below 1", "below 2"],
+            "widgetPlacement": "belowEditor"}),
+        json!({"type": "extension_ui_request", "id": "w3", "method": "setStatus",
+            "statusKey": "s", "statusText": "status"}),
+        json!({"type": "queue_update", "steering": ["steer me"], "followUp": []}),
+        json!({"type": "extension_ui_request", "id": "req-1", "method": "confirm",
+            "title": "Proceed?"}),
+        json!({"type": "response", "command": "get_state", "id": "x-1", "success": true,
+            "data": {"model": {"id": "claude-x", "provider": "anthropic", "reasoning": true,
+                "contextWindow": 200_000}, "thinkingLevel": "high", "isStreaming": false}}),
+        json!({"type": "response", "command": "get_session_stats", "id": "x-2",
+            "success": true, "data": {"tokens": {"input": 5, "output": 5, "cacheRead": 990,
+                "cacheWrite": 0}, "cost": 0.01,
+                "contextUsage": {"contextWindow": 200_000, "percent": 0.5}}}),
+    ];
+    let fake = Fake::new();
+    fake.put_row(row_json("sub", "pi/parent", PI, "running", "running"));
+    fake.set_output(
+        &SessionRef::new("local", "sub"),
+        records.iter().flat_map(|r| rec(r.clone())).collect(),
+    );
+    let deck = Deck::new(&fake);
+
+    deck.open("local", "s1");
+    deck.inject(
+        std::iter::once(Update::Reset { messages: vec![] })
+            .chain(records.iter().map(|r| line(r.clone())))
+            .collect(),
+    );
+    let controlled = deck.data();
+    assert_eq!(controlled["session"]["status_text"], "live");
+
+    deck.open("local", "sub");
+    let read_only = deck.wait_data("the subagent's transcript", |d| {
+        d["session"]["status"] == "live" && items(d).len() == items(&controlled).len()
+    });
+    assert_eq!(read_only["session"]["kind"], "pi_rpc");
+
+    for key in [
+        "open",
+        "host_label",
+        "kind_label",
+        "show_transcript",
+        "running",
+        "live",
+        "status",
+        "status_text",
+        "loading",
+        "exited",
+        "is_process",
+        "view",
+        "can_stop",
+        "stop_label",
+    ] {
+        assert_eq!(
+            controlled["session"][key], read_only["session"][key],
+            "$.session.{key}"
+        );
+    }
+    assert_eq!(read_only["session"]["kind_label"], "pi");
+    for key in [
+        "stats",
+        "footer",
+        "extension",
+        "queue",
+        "streaming",
+        "state",
+    ] {
+        assert_eq!(
+            controlled["current"][key], read_only["current"][key],
+            "$.current.{key}"
+        );
+    }
+    assert_eq!(read_only["current"]["stats"]["available"], true);
+    // The same items (their keys come from where their lines are).
+    let unkeyed = |d: &Value| {
+        items(d)
+            .into_iter()
+            .map(|mut i| {
+                i.as_object_mut().unwrap().remove("key");
+                i
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(unkeyed(&controlled), unkeyed(&read_only));
+
+    // Only the composer's nodes and the note's differ.
+    let differ: Vec<String> = layout_ids()
+        .into_iter()
+        .filter(|id| shown(&controlled, id) != shown(&read_only, id))
+        .collect();
+    assert_eq!(
+        differ,
+        [
+            "queue-hint",
+            "composer",
+            "input",
+            "send",
+            "read-only-note",
+            "read-only-kind",
+            "read-only-pi",
+        ]
+    );
+    assert_composer(&controlled, true);
+    assert_composer(&read_only, false);
+    for id in [
+        "header",
+        "header-subtitle",
+        "transcript",
+        "extension-widgets-above",
+        "extension-widgets-below",
+        "status-line",
+        "status-spans",
+        "status-model",
+        "queue-text",
+    ] {
+        assert!(shown(&read_only, id), "{id}");
+    }
+}
+
+/// A read-only session's status line shows the latest `get_session_stats`
+/// answer its output holds (asked by its parent), in what was read first
+/// and in what loading earlier output added; before any, the context usage
+/// and the model of the latest assistant message.
+#[test]
+fn read_only_stats_come_from_the_latest_answer_read() {
+    let step = crate::tail::TRANSCRIPT_STEP_BYTES as usize;
+    let pad = |out: &mut Vec<u8>, until: usize| {
+        let mut n = 0;
+        while out.len() < until {
+            out.extend(user_rec(&format!("filler {n} {}", "x".repeat(200))));
+            n += 1;
+        }
+    };
+    let text = |d: &Value| d["current"]["stats"]["text"].clone();
+    let model = |d: &Value| d["current"]["stats"]["model_text"].clone();
+
+    // An answer in the earlier output only: what the transcript tells
+    // first, the answer once the earlier output is loaded.
+    let fake = Fake::new();
+    fake.put_row(row_json("sub", "pi/parent", PI, "running", "running"));
+    let mut out = usage_rec("early", 20_000);
+    out.extend(stats_rec(3_000, 10.0));
+    pad(&mut out, step * 3 / 2);
+    out.extend(usage_rec("late", 30_000));
+    fake.set_output(&SessionRef::new("local", "sub"), out);
+    let deck = Deck::new(&fake);
+    deck.open("local", "sub");
+    let d = deck.wait_data("the tail", |d| {
+        d["session"]["status"] == "live" && has_text(d, "late")
+    });
+    assert!(!has_text(&d, "early"));
+    assert_eq!(text(&d), "30k context (auto)");
+    assert_eq!(model(&d), "claude-x");
+    assert_eq!(d["current"]["footer"]["text"], "30k context (auto)");
+    deck.act(json!({"name": "load_earlier"})).unwrap();
+    let d = deck.data();
+    assert!(has_text(&d, "early"));
+    assert_eq!(text(&d), "↑3.0k 10.0%/200k (auto)");
+
+    // Answers in both parts: the later one, before and after loading.
+    let fake = Fake::new();
+    fake.put_row(row_json("sub", "pi/parent", PI, "running", "running"));
+    let mut out = usage_rec("early", 20_000);
+    out.extend(stats_rec(3_000, 10.0));
+    pad(&mut out, step * 3 / 2);
+    out.extend(usage_rec("late", 30_000));
+    out.extend(stats_rec(4_000, 15.0));
+    out.extend(user_rec("after the answer"));
+    fake.set_output(&SessionRef::new("local", "sub"), out);
+    let deck = Deck::new(&fake);
+    deck.open("local", "sub");
+    let d = deck.wait_data("the tail", |d| {
+        d["session"]["status"] == "live" && has_text(d, "after the answer")
+    });
+    assert_eq!(text(&d), "↑4.0k 15.0%/200k (auto)");
+    deck.act(json!({"name": "load_earlier"})).unwrap();
+    let d = deck.data();
+    assert!(has_text(&d, "early"));
+    assert_eq!(text(&d), "↑4.0k 15.0%/200k (auto)");
 }
