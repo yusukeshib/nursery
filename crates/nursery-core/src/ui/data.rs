@@ -110,6 +110,10 @@ struct ViewData {
     /// A verified update of nursery.app is ready (only when nursery runs
     /// from its app bundle).
     update: Option<UpdateData>,
+    /// A check the user asked for with Check for Updates… (app menu) and
+    /// its result, null without one (and once a newer version is offered:
+    /// then `update` shows it).
+    update_check: Option<UpdateCheckData>,
     /// The definition's load status.
     ui: UiData,
     /// The window's history of sessions shown (`go_back`, `go_forward`).
@@ -153,10 +157,32 @@ struct UpdateData {
     /// `state` is failed: the last `apply_update` failed (see `error`).
     failed: bool,
     /// The update toast is shown: not dismissed (`dismiss_update`) for
-    /// this version since nursery started.
+    /// this version since nursery started (or Check for Updates… or a
+    /// failed install showed it again), and `update_check` has no toast.
     toast: bool,
     /// Why the last `apply_update` failed (nursery keeps running the old
     /// version), null otherwise.
+    error: Option<String>,
+}
+
+/// `$.view.update_check`.
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct UpdateCheckData {
+    /// `checking`, `up_to_date` or `failed`.
+    state: String,
+    /// `state` is checking: the check runs.
+    checking: bool,
+    /// `state` is up_to_date: nothing newer than the running version.
+    up_to_date: bool,
+    /// `state` is failed (see `error`).
+    failed: bool,
+    /// Its toast is shown: it has a result, not closed yet
+    /// (`dismiss_update`).
+    toast: bool,
+    /// The running version (`0.1.<N>`) when up to date, null otherwise.
+    version: Option<String>,
+    /// Why the check failed, null otherwise.
     error: Option<String>,
 }
 

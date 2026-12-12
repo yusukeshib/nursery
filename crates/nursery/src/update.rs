@@ -5,7 +5,8 @@
 //! `scripts/release.sh`); otherwise nothing here runs. A background thread
 //! asks the GitHub API for the latest release shortly after launch, then
 //! every 30 minutes, and when the window becomes active after 30 minutes
-//! without a check (see [`Checker`]). When its build number N (tag `v0.1.<N>`) is greater than
+//! without a check, or at once for Check for Updates… in the app menu,
+//! which reports its result either way (see [`Checker`]). When its build number N (tag `v0.1.<N>`) is greater than
 //! the running bundle's `CFBundleVersion`, it downloads the release's
 //! `nursery-0.1.<N>-arm64.dmg` into `~/Library/Caches/nursery/updates`,
 //! copies `nursery.app` out of it and verifies the copy: a valid, strict
@@ -278,34 +279,70 @@ impl Failure {
     }
 }
 
+/// What a check found, reported to the window.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Report {
+    /// A verified update newer than the last one offered (any check).
+    Ready(Staged),
+    /// Nothing newer than the newest build offered or running; `version`
+    /// is the running one (`0.1.<N>`). Only for [`Checker::check_now`].
+    UpToDate { version: String },
+    /// The check failed. Only for [`Checker::check_now`] (periodic checks
+    /// only log failures).
+    Failed(String),
+}
+
+/// A request to the update thread.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Request {
+    /// The window became active (see [`Checker::activated`]).
+    Activated,
+    /// Check for Updates…: check at once and report the result.
+    CheckNow,
+}
+
 /// Checks for updates of `bundle` on a background thread for as long as
-/// nursery runs; `ready` gets every verified update newer than the last.
+/// nursery runs; `report` gets every verified update newer than the last,
+/// and the result of every check asked for with [`Checker::check_now`].
 /// The returned [`Checker`] asks for an early check when the app becomes
-/// active.
-pub fn spawn(bundle: Bundle, ready: impl Fn(Staged) + Send + 'static) -> Checker {
-    let (tx, rx) = mpsc::channel();
+/// active, or for one at once.
+pub fn spawn(bundle: Bundle, report: impl Fn(Report) + Send + 'static) -> Checker {
+    let (checker, rx) = Checker::channel();
     let spawned = std::thread::Builder::new()
         .name("nursery-update".into())
-        .spawn(move || check_forever(bundle, rx, ready));
+        .spawn(move || check_forever(bundle, rx, report));
     if let Err(e) = spawned {
         log(format!("could not start the update thread: {e}"));
     }
-    Checker { tx }
+    checker
 }
 
-/// Tells the update thread about app activation.
+/// Sends [`Request`]s to the update thread.
 #[derive(Clone)]
 pub struct Checker {
-    tx: mpsc::Sender<()>,
+    tx: mpsc::Sender<Request>,
 }
 
 impl Checker {
+    /// A checker and the receiving end its requests go to.
+    pub fn channel() -> (Checker, mpsc::Receiver<Request>) {
+        let (tx, rx) = mpsc::channel();
+        (Checker { tx }, rx)
+    }
+
     /// The window became active: the update thread checks now when the
     /// last successful check is [`INTERVAL`] old or older (a Mac that slept
     /// does not run the periodic timer) and no check started in the last
     /// [`ACTIVATION_THROTTLE`] (see [`activation_due`]).
     pub fn activated(&self) {
-        let _ = self.tx.send(());
+        let _ = self.tx.send(Request::Activated);
+    }
+
+    /// Check for Updates…: the update thread checks at once (also before
+    /// the first periodic check) and reports the result, whatever it is.
+    /// False when the thread is gone (no report will come).
+    pub fn check_now(&self) -> bool {
+        self.tx.send(Request::CheckNow).is_ok()
     }
 }
 
@@ -332,10 +369,11 @@ pub fn cache_dir() -> PathBuf {
     home.join("Library/Caches/nursery/updates")
 }
 
-fn check_forever(bundle: Bundle, activations: mpsc::Receiver<()>, ready: impl Fn(Staged)) {
+fn check_forever(bundle: Bundle, requests: mpsc::Receiver<Request>, report: impl Fn(Report)) {
     let dir = cache_dir();
-    // Activations before the first check are dropped below: it is recent.
-    std::thread::sleep(FIRST_CHECK);
+    // Activations before the first check are dropped: it is recent. Check
+    // for Updates… does not wait for it.
+    let mut manual = wait_for_first(&requests);
     // The newest build offered (or running): only newer ones are offered.
     let mut offered = bundle.build;
     let mut rejected = HashSet::new();
@@ -357,11 +395,16 @@ fn check_forever(bundle: Bundle, activations: mpsc::Receiver<()>, ready: impl Fn
                     staged.app.display()
                 ));
                 offered = staged.build;
-                ready(staged);
+                report(Report::Ready(staged));
                 retry = RETRY;
                 INTERVAL
             }
             Ok(None) => {
+                if manual {
+                    report(Report::UpToDate {
+                        version: format!("0.1.{}", bundle.build),
+                    });
+                }
                 retry = RETRY;
                 INTERVAL
             }
@@ -370,6 +413,9 @@ fn check_forever(bundle: Bundle, activations: mpsc::Receiver<()>, ready: impl Fn
                     "check failed, retrying in {} min: {e:#}",
                     retry.as_secs() / 60
                 ));
+                if manual {
+                    report(Report::Failed(format!("{e:#}")));
+                }
                 let wait = retry;
                 retry = (retry * 2).min(INTERVAL);
                 wait
@@ -378,37 +424,65 @@ fn check_forever(bundle: Bundle, activations: mpsc::Receiver<()>, ready: impl Fn
                 log(format!(
                     "0.1.{build} discarded, it failed verification: {e:#}"
                 ));
+                if manual {
+                    report(Report::Failed(format!(
+                        "0.1.{build} failed verification: {e:#}"
+                    )));
+                }
                 rejected.insert(build);
                 retry = RETRY;
                 INTERVAL
             }
         };
-        wait_for_next(&activations, wait, checked, attempted);
+        manual = wait_for_next(&requests, wait, checked, attempted);
+    }
+}
+
+/// Waits [`FIRST_CHECK`] (activations are dropped), or less on
+/// [`Request::CheckNow`]. Whether the check was asked for.
+fn wait_for_first(requests: &mpsc::Receiver<Request>) -> bool {
+    let deadline = Instant::now() + FIRST_CHECK;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match requests.recv_timeout(left) {
+            Ok(Request::CheckNow) => return true,
+            Ok(Request::Activated) => {}
+            Err(RecvTimeoutError::Timeout) => return false,
+            Err(RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(left);
+                return false;
+            }
+        }
     }
 }
 
 /// Waits `wait`, or less when the window becomes active and a check is
-/// due (see [`activation_due`]).
+/// due (see [`activation_due`]) or Check for Updates… asks for one.
+/// Whether the next check was asked for ([`Request::CheckNow`]).
 fn wait_for_next(
-    activations: &mpsc::Receiver<()>,
+    requests: &mpsc::Receiver<Request>,
     wait: Duration,
     checked: Option<SystemTime>,
     attempted: Option<SystemTime>,
-) {
+) -> bool {
     let deadline = Instant::now() + wait;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        match activations.recv_timeout(left) {
-            Ok(()) if activation_due(SystemTime::now(), checked, attempted) => {
-                log("the app became active, checking now");
-                return;
+        match requests.recv_timeout(left) {
+            Ok(Request::CheckNow) => {
+                log("Check for Updates, checking now");
+                return true;
             }
-            Ok(()) => {}
-            Err(RecvTimeoutError::Timeout) => return,
+            Ok(Request::Activated) if activation_due(SystemTime::now(), checked, attempted) => {
+                log("the app became active, checking now");
+                return false;
+            }
+            Ok(Request::Activated) => {}
+            Err(RecvTimeoutError::Timeout) => return false,
             // The window is gone: only the timer remains.
             Err(RecvTimeoutError::Disconnected) => {
                 std::thread::sleep(left);
-                return;
+                return false;
             }
         }
     }

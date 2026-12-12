@@ -939,10 +939,35 @@ fn update_notice(cx: &mut TestAppContext) {
     assert!(u["error"].as_str().is_some_and(|e| !e.is_empty()), "{u}");
 }
 
+/// The nursery menu's items: name and whether it is disabled.
+fn app_menu(cx: &mut VisualTestContext) -> Vec<(String, bool)> {
+    cx.update(|_, cx| {
+        let menus = cx.get_menus().expect("menus");
+        menus
+            .iter()
+            .filter(|m| m.name == "nursery")
+            .flat_map(|m| &m.items)
+            .filter_map(|i| match i {
+                gpui_kit::OwnedMenuItem::Action { name, disabled, .. } => {
+                    Some((name.to_string(), *disabled))
+                }
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// Whether the window handles `action` now (macOS enables a menu item
+/// only then).
+fn available(cx: &mut VisualTestContext, action: &dyn gpui_kit::Action) -> bool {
+    cx.update(|window, cx| window.is_action_available(action, cx))
+}
+
 /// The update toast floats at the top center over the content; its
 /// Restart to Update runs `apply_update` (shown failing in the toast), its
-/// close button hides it for that build while the sidebar notice stays,
-/// and a newer build shows it again.
+/// close button hides it for that build while the app menu's Restart to
+/// Update item stays and retries, and a newer build shows it again. No
+/// sidebar notice is drawn.
 #[gpui_kit::test]
 fn update_toast(cx: &mut TestAppContext) {
     use gpui_kit::base::test_support::find;
@@ -991,8 +1016,14 @@ fn update_toast(cx: &mut TestAppContext) {
         let b = bounds(cx, id).unwrap_or_else(|| panic!("{id} is drawn"));
         assert!(toast.contains(&b.center()), "{id} inside the toast");
     }
-    // The sidebar notice is drawn as well.
-    assert!(bounds(cx, "sidebar-update-restart").is_some());
+    // No notice in the sidebar; the app menu offers it.
+    assert!(bounds(cx, "sidebar-update").is_none());
+    assert!(
+        app_menu(cx).contains(&("Restart to Update (0.1.99)…".into(), false)),
+        "{:?}",
+        app_menu(cx)
+    );
+    assert!(available(cx, &super::keys::RestartToUpdate));
 
     // Restart to Update runs apply_update: the install fails (nothing is
     // staged) and the toast says so, still offering it.
@@ -1010,18 +1041,150 @@ fn update_toast(cx: &mut TestAppContext) {
     );
 
     // The close button hides the toast; the update stays offered in the
-    // sidebar.
+    // app menu, whose item retries (failing again, shown in the toast).
     click(cx, "update-toast-dismiss");
     assert_eq!(data(cx, &view)["view"]["update"]["toast"], false);
     assert!(bounds(cx, "update-toast").is_none(), "dismissed");
     assert_eq!(data(cx, &view)["view"]["update"]["version"], "0.1.99");
-    assert!(bounds(cx, "sidebar-update-restart").is_some());
+    assert!(app_menu(cx).contains(&("Restart to Update (0.1.99)…".into(), false)));
+    assert!(available(cx, &super::keys::RestartToUpdate));
+    // The menu item runs apply_update: it fails again, and the toast
+    // shows the error again.
+    view.update(cx, |v, _| {
+        if let Some(u) = &mut v.update {
+            u.state = super::UpdateState::Failed("stale".into());
+        }
+    });
+    cx.dispatch_action(super::keys::RestartToUpdate);
+    settle(cx, &view, "the failed retry", |v, _| {
+        v.data()["view"]["update"]["failed"] == true
+            && v.data()["view"]["update"]["error"] != "stale"
+    });
+    redraw(cx, &view);
+    assert!(bounds(cx, "update-toast").is_some(), "the error shows");
+    // While installing: Installing Update…, disabled, not handled.
+    view.update(cx, |v, cx| {
+        if let Some(u) = &mut v.update {
+            u.state = super::UpdateState::Installing;
+        }
+        v.update_changed(cx);
+    });
+    redraw(cx, &view);
+    let menu = app_menu(cx);
+    assert!(
+        menu.contains(&("Installing Update…".into(), true)),
+        "{menu:?}"
+    );
+    assert!(!menu.iter().any(|(n, _)| n.starts_with("Restart to Update")));
+    assert!(!available(cx, &super::keys::RestartToUpdate));
+    view.update(cx, |v, cx| {
+        if let Some(u) = &mut v.update {
+            u.state = super::UpdateState::Ready;
+        }
+        v.update_changed(cx);
+    });
+    click(cx, "update-toast-dismiss");
     // The same build offered again stays dismissed; a newer one shows.
     offer(cx, 99);
     assert!(bounds(cx, "update-toast").is_none(), "still dismissed");
     offer(cx, 100);
     assert!(bounds(cx, "update-toast").is_some(), "a newer build shows");
     assert_eq!(data(cx, &view)["view"]["update"]["toast"], true);
+}
+
+/// nursery > Check for Updates… is always there: disabled without an
+/// update checker (not a release app bundle), else it asks for a check at
+/// once, is disabled while it runs, and its result shows in a toast (up to
+/// date, an error) or as the offered update.
+#[gpui_kit::test]
+fn check_for_updates(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    let drawn = |cx: &mut VisualTestContext, id: &str| {
+        redraw(cx, &view);
+        cx.update(|window, _| find(window, &[], &id.to_owned().into()).is_some())
+    };
+    let check_item = |cx: &mut VisualTestContext| {
+        app_menu(cx)
+            .into_iter()
+            .find(|(n, _)| n == "Check for Updates…")
+            .map(|(_, disabled)| disabled)
+    };
+    // Not a release bundle: there, disabled, and nothing happens.
+    view.update(cx, |v, cx| v.update_changed(cx));
+    assert_eq!(check_item(cx), Some(true));
+    assert!(!available(cx, &super::keys::CheckForUpdates));
+    assert_eq!(data(cx, &view)["view"]["update_check"], Value::Null);
+
+    let (checker, requests) = crate::update::Checker::channel();
+    view.update(cx, |v, cx| v.watch_updates(checker, cx));
+    redraw(cx, &view);
+    assert_eq!(check_item(cx), Some(false));
+    assert!(available(cx, &super::keys::CheckForUpdates));
+    cx.dispatch_action(super::keys::CheckForUpdates);
+    assert_eq!(requests.try_recv(), Ok(crate::update::Request::CheckNow));
+    assert_eq!(data(cx, &view)["view"]["update_check"]["checking"], true);
+    assert!(!drawn(cx, "update-check-toast"), "no toast while checking");
+    assert_eq!(check_item(cx), Some(true));
+    assert!(!available(cx, &super::keys::CheckForUpdates));
+
+    let dir = std::env::temp_dir().join(format!("nursery-window-check-{}", std::process::id()));
+    let bundle = dir.join("missing/bundle/nursery.app");
+    let report = |cx: &mut VisualTestContext, r: crate::update::Report| {
+        let bundle = bundle.clone();
+        view.update(cx, |v, cx| v.update_reported(bundle, r, cx));
+        redraw(cx, &view);
+    };
+    // Up to date: a toast says so; its ✕ closes it.
+    report(
+        cx,
+        crate::update::Report::UpToDate {
+            version: "0.1.50".into(),
+        },
+    );
+    let c = data(cx, &view)["view"]["update_check"].clone();
+    assert_eq!(c["up_to_date"], true, "{c}");
+    assert_eq!(c["version"], "0.1.50");
+    assert!(drawn(cx, "update-check-toast"));
+    assert_eq!(check_item(cx), Some(false));
+    action(cx, &view, json!("dismiss_update"), None);
+    assert_eq!(data(cx, &view)["view"]["update_check"], Value::Null);
+    assert!(!drawn(cx, "update-check-toast"));
+
+    // An error: shown in the toast.
+    cx.dispatch_action(super::keys::CheckForUpdates);
+    report(cx, crate::update::Report::Failed("offline".into()));
+    assert!(drawn(cx, "update-check-toast"));
+    assert_eq!(data(cx, &view)["view"]["update_check"]["error"], "offline");
+
+    // An update: offered as usual (toast and menu item), the check's
+    // toast gone.
+    cx.dispatch_action(super::keys::CheckForUpdates);
+    let staged = crate::update::Staged {
+        build: 51,
+        version: "0.1.51".into(),
+        app: dir.join("missing/nursery.app"),
+    };
+    report(cx, crate::update::Report::Ready(staged));
+    assert_eq!(data(cx, &view)["view"]["update_check"], Value::Null);
+    assert_eq!(data(cx, &view)["view"]["update"]["toast"], true);
+    assert!(drawn(cx, "update-toast"));
+    assert!(app_menu(cx).contains(&("Restart to Update (0.1.51)…".into(), false)));
+    // Its toast closed, checking again with nothing newer shows the
+    // offered update again rather than "up to date".
+    action(cx, &view, json!("dismiss_update"), None);
+    assert!(!drawn(cx, "update-toast"));
+    cx.dispatch_action(super::keys::CheckForUpdates);
+    report(
+        cx,
+        crate::update::Report::UpToDate {
+            version: "0.1.50".into(),
+        },
+    );
+    assert_eq!(data(cx, &view)["view"]["update_check"], Value::Null);
+    assert!(drawn(cx, "update-toast"));
+    assert_eq!(requests.try_iter().count(), 3);
 }
 
 #[gpui_kit::test]

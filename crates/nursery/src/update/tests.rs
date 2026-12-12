@@ -363,20 +363,46 @@ fn wait_for_next_returns_early_only_when_an_activation_is_due() {
     let long = Duration::from_secs(60);
     // Due: returns at once.
     let (tx, rx) = mpsc::channel();
-    tx.send(()).unwrap();
+    tx.send(Request::Activated).unwrap();
     let start = Instant::now();
-    wait_for_next(&rx, long, None, None);
+    assert!(!wait_for_next(&rx, long, None, None));
     assert!(start.elapsed() < Duration::from_secs(5));
     // Not due: the activation is dropped and the wait runs out.
     let short = Duration::from_millis(200);
-    tx.send(()).unwrap();
+    tx.send(Request::Activated).unwrap();
     let start = Instant::now();
-    wait_for_next(&rx, short, Some(now), Some(now));
+    assert!(!wait_for_next(&rx, short, Some(now), Some(now)));
     assert!(start.elapsed() >= short);
     assert!(rx.try_recv().is_err());
     // No window any more: still waits.
     drop(tx);
     let start = Instant::now();
-    wait_for_next(&rx, short, None, None);
+    assert!(!wait_for_next(&rx, short, None, None));
     assert!(start.elapsed() >= short);
+}
+
+/// Check for Updates… checks at once, even right after a check and
+/// before the first periodic one, and says it was asked for.
+#[test]
+fn check_now_returns_at_once_and_is_manual() {
+    let now = SystemTime::now();
+    let (checker, rx) = Checker::channel();
+    assert!(checker.check_now());
+    let start = Instant::now();
+    assert!(wait_for_next(
+        &rx,
+        Duration::from_secs(60),
+        Some(now),
+        Some(now)
+    ));
+    assert!(start.elapsed() < Duration::from_secs(5));
+    // Before the first check: activations are dropped, a request is not.
+    checker.activated();
+    checker.check_now();
+    let start = Instant::now();
+    assert!(wait_for_first(&rx));
+    assert!(start.elapsed() < Duration::from_secs(5));
+    // The thread is gone: no report will come.
+    drop(rx);
+    assert!(!checker.check_now());
 }

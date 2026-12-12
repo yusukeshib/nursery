@@ -353,39 +353,26 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                 })
                 .detach();
             }
-            // Updates, only when running from a release app bundle.
-            if let Some(bundle) = update::Bundle::running() {
-                let (tx, mut rx) = futures::channel::mpsc::unbounded();
+            // Updates, only when running from a release app bundle
+            // (elsewhere Check for Updates… stays disabled).
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<update::Report>();
+            #[cfg_attr(not(feature = "driver"), allow(unused_mut))]
+            let mut updates = update::Bundle::running().map(|bundle| {
                 let path = bundle.path.clone();
-                let checker = update::spawn(bundle, move |staged| {
-                    let _ = tx.unbounded_send(staged);
+                let tx = tx.clone();
+                let checker = update::spawn(bundle, move |report| {
+                    let _ = tx.unbounded_send(report);
                 });
-                // Activating the window checks again after a long gap. A
-                // closed window is noticed below.
-                let _ = cx.update_window(handle, {
-                    let view = view.clone();
-                    move |_, _, cx| view.update(cx, |v, _| v.watch_updates(checker))
-                });
-                let view = view.clone();
-                cx.spawn(async move |cx| {
-                    use futures::StreamExt as _;
-                    while let Some(staged) = rx.next().await {
-                        let path = path.clone();
-                        let view = view.clone();
-                        let shown = cx.update_window(handle, move |_, _, cx| {
-                            view.update(cx, |v, cx| v.offer_update(path, staged, cx))
-                        });
-                        if shown.is_err() {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-            }
-            // Scripted checks of the update toast (`--features driver`
-            // only): `NURSERY_DRIVER_UPDATE=<N>` offers a fake 0.1.<N> whose
-            // staged app and bundle do not exist, so Restart to Update fails
-            // without installing or restarting anything.
+                (path, checker)
+            });
+            // Scripted checks of the update toast and menu items
+            // (`--features driver` only): `NURSERY_DRIVER_UPDATE=<N>`
+            // offers a fake 0.1.<N> whose staged app and bundle do not
+            // exist, so Restart to Update fails without installing or
+            // restarting anything; Check for Updates… then reports, after a
+            // second, what `NURSERY_DRIVER_UPDATE_CHECK` says: `up_to_date`
+            // (the default), `failed`, or a build number to offer. With
+            // `<N>` 0 nothing is offered at launch.
             #[cfg(feature = "driver")]
             if let Some(build) = std::env::var("NURSERY_DRIVER_UPDATE")
                 .ok()
@@ -394,17 +381,72 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                 let dir = std::env::temp_dir()
                     .join(format!("nursery-driver-update-{}", std::process::id()))
                     .join("missing");
-                let staged = update::Staged {
+                let fake = |build: u64| update::Staged {
                     build,
                     version: format!("0.1.{build}"),
                     app: dir.join("staged/nursery.app"),
                 };
-                let view = view.clone();
-                let _ = cx.update_window(handle, move |_, _, cx| {
-                    view.update(cx, |v, cx| {
-                        v.offer_update(dir.join("nursery.app"), staged, cx)
-                    })
+                let (checker, requests) = update::Checker::channel();
+                let answer = std::env::var("NURSERY_DRIVER_UPDATE_CHECK").unwrap_or_default();
+                let report = match answer.as_str() {
+                    "failed" => update::Report::Failed("driver: the check failed".into()),
+                    b => match b.parse::<u64>() {
+                        Ok(b) => update::Report::Ready(fake(b)),
+                        Err(_) => update::Report::UpToDate {
+                            version: env!("CARGO_PKG_VERSION").into(),
+                        },
+                    },
+                };
+                let answers = tx.clone();
+                std::thread::spawn(move || {
+                    while let Ok(r) = requests.recv() {
+                        if r == update::Request::CheckNow {
+                            std::thread::sleep(Duration::from_secs(1));
+                            let _ = answers.unbounded_send(report.clone());
+                        }
+                    }
                 });
+                if build > 0 {
+                    let _ = tx.unbounded_send(update::Report::Ready(fake(build)));
+                }
+                updates = Some((dir.join("nursery.app"), checker));
+            }
+            drop(tx);
+            if let Some((path, checker)) = updates {
+                // Activating the window checks again after a long gap. A
+                // closed window is noticed below.
+                let _ = cx.update_window(handle, {
+                    let view = view.clone();
+                    move |_, _, cx| view.update(cx, |v, cx| v.watch_updates(checker, cx))
+                });
+                // Driver only: `NURSERY_DRIVER_CHECK_NOW=1` runs Check for
+                // Updates… two seconds after launch, as the menu item does
+                // (the driver cannot open native menus).
+                #[cfg(feature = "driver")]
+                if std::env::var("NURSERY_DRIVER_CHECK_NOW").is_ok_and(|v| v == "1") {
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(Duration::from_secs(2)).await;
+                        let _ = cx.update_window(handle, |_, window, cx| {
+                            window.dispatch_action(Box::new(window::CheckForUpdates), cx)
+                        });
+                    })
+                    .detach();
+                }
+                let view = view.clone();
+                cx.spawn(async move |cx| {
+                    use futures::StreamExt as _;
+                    while let Some(report) = rx.next().await {
+                        let path = path.clone();
+                        let view = view.clone();
+                        let shown = cx.update_window(handle, move |_, _, cx| {
+                            view.update(cx, |v, cx| v.update_reported(path, report, cx))
+                        });
+                        if shown.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
             }
             // Hot reload of the definition file.
             let mut store = store;

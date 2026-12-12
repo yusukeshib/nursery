@@ -70,13 +70,23 @@ check.
   Gatekeeper accepts it as notarized (`spctl -a -t exec`), and its
   `CFBundleVersion` is N. A build that fails any check is deleted and never
   offered.
+- **Check now**: nursery > Check for Updates… checks at once instead of
+  waiting for the next check. A newer release is downloaded, verified and
+  offered as below; otherwise a toast says "nursery 0.1.N is up to date",
+  or why the check failed. The item is disabled while a check runs, and
+  always in builds that do not update themselves (not a release app
+  bundle: `cargo run`, a local `scripts/bundle.sh` build, a translocated
+  copy).
 - **Apply**: a verified update shows a toast at the top center of the
-  window, "nursery 0.1.N is ready" with Restart to Update, and "Update
-  available (0.1.N)" with Restart to Update at the bottom of the sidebar.
-  The toast stays until it is applied or closed (✕); closing it hides it
-  for that version until a newer one is ready or nursery restarts, while
-  the sidebar notice stays. Installing and a failed install show in both.
-  nursery never restarts on its own. The click copies the update next to
+  window, "nursery 0.1.N is ready" with Restart to Update, and the app
+  menu gets nursery > Restart to Update (0.1.N)…. The toast stays until it
+  is applied or closed (✕); closing it hides it for that version until a
+  newer one is ready, nursery restarts or Check for Updates… finds it
+  again, while the menu item stays. While it installs the toast says so
+  and the menu item reads Installing Update…, disabled; a failed install
+  shows its error in the toast (shown again if it was closed), and the
+  toast's button or the menu item retries. nursery never restarts on its
+  own. The click copies the update next to
   the running bundle, checks its signature again, moves the old bundle
   aside, moves the new one into place and removes the old one (the old
   bundle is put back when a step fails, and the notice says why), then
@@ -235,9 +245,15 @@ and the app tests with GPUI's Linux system libraries. Releases: see above.
   of the real window (debug builds, `GPUI_KIT_DRIVER=stdin` or
   `socket:<path>`; see GPUI Kit's `docs/DRIVER.md`). It does not take focus
   or send global input. With the feature, `NURSERY_DRIVER_UPDATE=<N>`
-  offers a fake update 0.1.N at launch, so the update toast and sidebar
-  notice can be checked; its staged app does not exist, so Restart to
-  Update fails without installing anything. Example:
+  offers a fake update 0.1.N at launch, so the update toast and the app
+  menu's update items can be checked; its staged app does not exist, so
+  Restart to Update fails without installing anything. Check for Updates…
+  is enabled then and answers after a second with what
+  `NURSERY_DRIVER_UPDATE_CHECK` says: `up_to_date` (the default),
+  `failed`, or a build number to offer (`NURSERY_DRIVER_UPDATE=0` offers
+  nothing at launch); the driver cannot open native menus, so
+  `NURSERY_DRIVER_CHECK_NOW=1` runs Check for Updates… two seconds after
+  launch. Example:
 
   ```sh
   cargo build -p nursery --features driver

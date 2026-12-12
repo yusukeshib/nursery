@@ -61,13 +61,14 @@ use crate::menu::{self, ContextMenuState};
 use crate::style::{self, Accent, Palette, TextSize, UI_FONT};
 use crate::{update, window_state};
 
+use gpui_kit::prelude::FluentBuilder as _;
 use history::{History, Step};
-use keys::{MenuConfirm, MenuDown, MenuUp, NewSessionSheet, bind_definition_keys};
+use keys::{MenuConfirm, MenuDown, MenuUp, NewSessionSheet, RestartToUpdate, bind_definition_keys};
 use lists::ListEntry;
 use overlays::Preview;
-use update_offer::{UpdateOffer, UpdateState};
+use update_offer::{UpdateCheck, UpdateOffer, UpdateState};
 
-pub use keys::{Quit, bind_keys, set_menus};
+pub use keys::{CheckForUpdates, Quit, bind_keys, set_menus};
 use widgets::ItemInput;
 pub use widgets::OptionSelect;
 
@@ -115,6 +116,9 @@ pub struct WindowView {
     shown_sheets: Vec<String>,
     /// A verified update of the app bundle, offered in `$.view.update`.
     update: Option<UpdateOffer>,
+    /// A check the user asked for (Check for Updates…) and its result,
+    /// in `$.view.update_check` until its toast is closed.
+    update_check: Option<UpdateCheck>,
     /// Told when the window becomes active, to check for updates after a
     /// long gap (release app bundles only).
     update_checker: Option<update::Checker>,
@@ -202,6 +206,7 @@ impl WindowView {
             rename_target: None,
             shown_sheets: Vec::new(),
             update: None,
+            update_check: None,
             update_checker: None,
             hovered: None,
             widths: Rc::new(HashMap::new()),
@@ -445,9 +450,25 @@ impl WindowView {
                 };
                 json!({"version": u.staged.version, "state": state,
                     "ready": state == "ready", "installing": state == "installing",
-                    "failed": state == "failed", "toast": !u.dismissed, "error": error})
+                    "failed": state == "failed",
+                    // The check's toast shows instead while it has a result.
+                    "toast": !u.dismissed && self.update_check.is_none(),
+                    "error": error})
             }
             None => Value::Null,
+        };
+        let update_check = match &self.update_check {
+            None => Value::Null,
+            Some(c) => {
+                let (state, version, error) = match c {
+                    UpdateCheck::Checking => ("checking", None, None),
+                    UpdateCheck::UpToDate(v) => ("up_to_date", Some(v), None),
+                    UpdateCheck::Failed(e) => ("failed", None, Some(e)),
+                };
+                json!({"state": state, "checking": state == "checking",
+                    "up_to_date": state == "up_to_date", "failed": state == "failed",
+                    "toast": state != "checking", "version": version, "error": error})
+            }
         };
         let notice = match &self.local_notice {
             _ if self.engine_stopped => json!({"level": "error", "error": true,
@@ -465,6 +486,7 @@ impl WindowView {
             "new_session": new_session,
             "rename": rename,
             "update": update,
+            "update_check": update_check,
             "ui": { "status": ui_status, "errors": self.ui_errors },
             "history": history,
         });
@@ -640,6 +662,14 @@ impl Render for WindowView {
                 let action = ActionProp::Valid(ActionSpec::BeginNewSession { host: None });
                 v.run_action(&action, None, None, window, cx);
             }))
+            // The app menu's update items are enabled only while these
+            // are handled (macOS asks GPUI whether an action is available).
+            .when(self.can_apply_update(), |d| {
+                d.on_action(cx.listener(|v, _: &RestartToUpdate, _, cx| v.apply_update(cx)))
+            })
+            .when(self.can_check_for_updates(), |d| {
+                d.on_action(cx.listener(|v, _: &CheckForUpdates, _, cx| v.check_for_updates(cx)))
+            })
             .on_action(cx.listener(Self::on_text_bigger))
             .on_action(cx.listener(Self::on_text_smaller))
             .on_action(cx.listener(Self::on_text_normal))
