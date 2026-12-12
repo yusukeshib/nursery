@@ -718,6 +718,7 @@ impl WindowView {
             in_hover: false,
             widths: self.widths.clone(),
             scale: TextSize::global(cx).scale(),
+            touch: self.touch,
             selectable: true,
         }
     }
@@ -750,8 +751,18 @@ impl Render for WindowView {
         let insets = window.insets();
         let bottom = insets.safe_area.bottom.max(insets.ime.bottom);
         let weak = cx.entity().downgrade();
+        // On a touch screen the padding above and below takes the color of
+        // the page shown (the Mac keeps its translucent window).
+        let band = self.touch.then(|| {
+            if self.data["view"]["hide_list"] == true {
+                p.content
+            } else {
+                p.sidebar
+            }
+        });
         div()
             .size_full()
+            .when_some(band, |d, c| d.bg(c))
             .pt(insets.safe_area.top)
             .pl(insets.safe_area.left)
             .pr(insets.safe_area.right)
@@ -815,7 +826,7 @@ impl Render for WindowView {
             // inserted as text as well.
             .on_action(|_: &Enter, _, _| {})
             .font_family(UI_FONT)
-            .text_size(px(13. * env.scale))
+            .text_size(px(style::base_text_size(env.scale)))
             .text_color(p.label)
             .child(render_node(&self.definition.layout, &env, cx))
             .children(

@@ -107,8 +107,22 @@ impl WindowView {
     ) {
         // The window takes focus on the next render (see
         // `keep_composer_focus`), so the menu's keys reach it.
+        self.open_menu_at(at, gpui::Anchor::TopLeft, entries, item, cx);
+    }
+
+    /// Opens a menu with its `corner` at `at` (a button's menu on a touch
+    /// screen, aligned with the button).
+    pub fn open_menu_at(
+        &mut self,
+        at: Point<Pixels>,
+        corner: gpui::Anchor,
+        entries: Vec<nursery_core::ui::MenuEntry>,
+        item: Option<Rc<Value>>,
+        cx: &mut Context<Self>,
+    ) {
         self.context_menu = Some(ContextMenuState {
             at,
+            corner,
             entries,
             item,
             highlighted: None,
@@ -160,13 +174,14 @@ impl WindowView {
             "enter" | "space" => {
                 let chosen = m.highlighted.and_then(|i| match rows.get(i) {
                     Some(menu::Row::Item {
-                        action: Some(a), ..
-                    }) => Some(a.clone()),
+                        action: Some(a),
+                        item,
+                        ..
+                    }) => Some((a.clone(), item.clone())),
                     _ => None,
                 });
-                let item = m.item.clone();
                 self.close_context_menu(cx);
-                if let Some(a) = chosen {
+                if let Some((a, item)) = chosen {
                     self.run_action(&a, None, item.as_deref(), window, cx);
                 }
             }

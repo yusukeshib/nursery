@@ -235,11 +235,147 @@ Decide details from these.
 | Edit diff | Removed lines red, added lines green |
 | Everything else | Label colors (primary, secondary, tertiary) |
 
+## iOS (iPhone and iPad)
+
+The iOS app has the same uses, principles and roles as the Mac app; only
+the values of the roles and the shape of a few components differ, as
+Apple's own apps differ between the platforms. It follows the iOS Human
+Interface Guidelines and looks like Mail, Messages and Settings. Numbers
+below are points at the default text size.
+
+### Why the values differ
+
+From the HIG (Accessibility, Typography):
+
+| | Default control | Minimum control | Default text | Minimum text |
+|---|---|---|---|---|
+| iOS, iPadOS | 44 × 44 | 28 × 28 | 17 | 11 |
+| macOS | 28 × 28 | 20 × 20 | 13 | 10 |
+
+A finger needs larger targets than a pointer, there is no hover and no
+right click, and the screen is read at a longer distance than its size
+suggests.
+
+### Text
+
+Sizes come from Dynamic Type (`UIFont.preferredFont(forTextStyle:)`), so
+they follow the user's text size setting; they are read again when the
+app comes back to the foreground. SF Pro and SF Mono as on the Mac.
+
+| Role | Used for | Mac | iOS text style (default size) |
+|---|---|---|---|
+| large title | the list page's title | (none) | Large Title, bold (34) |
+| `title` | the header's title, a sheet's heading | 13 semibold | Headline (17 semibold) |
+| list row | a session's title in the list | 13 (`body`) | Body (17) |
+| `body`, `secondary`, `error` | messages, replies, thinking, notices, dialogs | 13 | Subheadline (15) |
+| `headline` | a host's section header | 11 semibold | Footnote, semibold (13) |
+| `caption`, `tertiary`, `numeric` | subtitles, status line, quiet lines | 11 | Caption 1 (12) |
+| `code`, `diff` | tool names, commands, results, diffs | 12 mono | Footnote, SF Mono (13) |
+
+Transcript text is one step below Body on purpose: a transcript is dense
+and long, as a document is, while the list and the controls stay at
+Body. The user's messages, replies and thinking are all `body`: they
+are one size (on the Mac too): Subheadline (15), chosen over 14 by
+comparing both on an iPhone. ⌘+ / ⌘- do not exist on iOS; the system setting replaces them.
+
+### Color
+
+The system's dynamic colors from UIKit, so light, dark and increased
+contrast are the system's:
+
+| Role | iOS |
+|---|---|
+| Content background | `systemBackground` |
+| Sidebar (iPad), list on iPhone | `systemBackground`; grouped cards on `systemGroupedBackground` |
+| Label, secondary, tertiary | `label`, `secondaryLabel`, `tertiaryLabel` |
+| Separator | `separator` |
+| Accent (tint) | `systemBlue` (iOS has no user accent color) |
+| Red, orange, green, ... | `systemRed`, `systemOrange`, `systemGreen`, ... |
+| Pressed row or button | `systemFill` |
+
+The status bar's text follows the appearance (light on dark).
+
+### Sizes
+
+| Role | Mac | iOS |
+|---|---|---|
+| Tap / click target | as drawn (22 to 28) | at least 44 × 44, whatever is drawn |
+| List row | 28 | at least 44 (title and, when present, a subtitle line: 60) |
+| Bar (header, list title bar, bottom bar) | 52 / 40 | 44, plus the safe area |
+| Side margin | 16 to 18 | 16 (iPhone), 20 (iPad) |
+| Icon in a bar | 14 | 22 |
+| Icon in a row | 15 | 20 |
+| Corner radius: card, sheet | 10 | 12 (card), 10 (field), sheet: the system's |
+| Gaps between items of a stack | 2 to 12 | the same |
+
+Only the roles that differ get platform values; gaps inside a stack are
+the same on both. The UI definition names the differing ones by role
+(`margin`, `bar`) instead of numbers (see below).
+
+### Components
+
+- **Layout**: iPhone (compact width) shows one page at a time: the list,
+  or a session. iPad in a regular width shows both side by side, as the
+  Mac does, with iOS values.
+- **List page (iPhone)**: under the status bar a Large Title "Sessions"
+  with a `+` (tint) at the top right; `+` opens a menu: New Session… (asks
+  for the host) and Hosts…. One section per host: its name as a section
+  header (Footnote, semibold, secondary) with the collapse chevron; no
+  button on the header. Rows: the kind icon (20, secondary), the title
+  (Body) and the attention dot at the trailing edge. A tap opens
+  the session; a pressed row turns `systemFill`. Finished sessions are
+  dimmed. A row has no menu. At the bottom, the search field of iOS
+  (36 high, rounded, magnifier, "Filter") and the filter menu button.
+- **Navigation bar (session page, iPhone)**: 44 high. Leading: the back
+  button, a chevron and "Sessions" in tint (Body). Center: the title
+  (Headline, one line) over the subtitle (host · status; Caption 1,
+  secondary). Nothing trailing. A process's views (Log, Screen) are a
+  row of buttons under the bar.
+- **Menus** (`+`, filter): iOS pull-down menus,
+  opened from their button and aligned with it (below it, or above it
+  near the bottom): 250 wide, rows 44 high with Body text and an optional
+  trailing icon, hairline separators between rows and an 8 high gap
+  between groups, an opaque rounded panel (radius 13) with a soft
+  shadow; a checked item has a checkmark in front. A tap outside closes
+  the menu.
+- **Composer**: as in Messages. A rounded text field on a fill (Body,
+  grows to 8 lines) with a round send button (↑, white
+  on tint, 30 drawn in a 44 target) at its trailing edge, shown when the
+  field has text. During a run, sending steers it, as on the Mac. There
+  is no stop button: a run is not interrupted from iOS. Queued messages show above
+  the field as on the Mac. The keyboard opens only when the field is
+  tapped, not when a session opens.
+- **Status line**: one line under the composer. The context usage comes
+  first and is always shown, the most important number of a session:
+  the percentage (`46%`, Footnote semibold) and "context", gray, orange
+  over 70 % and red over 90 % (pi's thresholds); the context in tokens
+  while the window is not known yet. The model and thinking
+  level follow on the trailing side in secondary Caption 1. The token
+  counts and cost are left out.
+- **Transcript**: as on the Mac, with the iOS text roles and the side
+  margin. Every tool block starts closed, showing only its header (an
+  edit's diff and the previews of results included); a tap opens it.
+- **Sheets** (Hosts, New Session): a card on the grouped background
+  over a dimmed page, with its own bar: Cancel or Done (tint) leading,
+  the title centered (Headline), the action (Add, Start; tint) trailing.
+- **Safe area**: content stays inside it; the bars' and the list's
+  backgrounds extend under the status bar and the home indicator.
+
+### Not on iOS
+
+The iOS app is a limited edition: it watches sessions and talks to
+them. Not on iOS: interrupting a run, a session's actions (Rename,
+Stop) and color tags
+(neither set nor shown), hover, right click, long press menus,
+tooltips, ⌘ keys, resizing the sidebar, the app menu and the updater.
+
 ## UI definition vocabulary
 
 The window is described by a JSON UI definition (see the README). It names
-roles only: text styles (`title`, `body`, `secondary`, `code`, `diff`, ...),
+roles for text styles (`title`, `body`, `secondary`, `code`, `diff`, ...),
 surfaces (`card`, `band`, `accent_band`, `attention`, ...), button variants,
 symbols and tints. Concrete fonts, colors and sizes live in
 `crates/nursery/src/style.rs`, so every definition stays consistent with this
-design.
+design. Gaps and paddings are numbers (points) where they are the same on
+every platform; the ones that differ (side margins, bar heights) are named
+by role (`margin`, `bar`), and `style.rs` gives each platform's value.

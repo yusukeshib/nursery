@@ -212,6 +212,72 @@ fn rgb_hsla(hex: u32) -> Hsla {
 
 impl Palette {
     pub fn new(dark: bool, accent: Accent) -> Self {
+        let p = Self::mac(dark, accent);
+        #[cfg(target_os = "ios")]
+        let p = p.ios(dark);
+        p
+    }
+
+    /// iOS: the values of UIKit's semantic colors (`systemBackground`,
+    /// `label`, `secondaryLabel`, `separator`, `systemFill`, ...) and its
+    /// system colors, in light and dark.
+    #[cfg(target_os = "ios")]
+    fn ios(self, dark: bool) -> Self {
+        let rgba = |c: u32, a: f32| {
+            let mut h = rgb_hsla(c);
+            h.a = a;
+            h
+        };
+        if dark {
+            Self {
+                label: gray(1., 1.),
+                secondary: rgba(0xEBEBF5, 0.6),
+                tertiary: rgba(0xEBEBF5, 0.3),
+                quaternary: rgba(0xEBEBF5, 0.16),
+                separator: rgba(0x545458, 0.65),
+                accent: rgb_hsla(0x0A84FF),
+                menu: rgb_hsla(0x252527),
+                menu_border: gray(1., 0.08),
+                menu_separator: rgba(0x545458, 0.65),
+                window: rgb_hsla(0x000000),
+                content: rgb_hsla(0x000000),
+                sidebar: rgb_hsla(0x000000),
+                band: rgba(0x767680, 0.24),
+                card: rgb_hsla(0x1C1C1E),
+                code: rgba(0x767680, 0.24),
+                hover: rgba(0x787880, 0.36),
+                control: rgba(0x767680, 0.24),
+                control_border: rgba(0x545458, 0.65),
+                backdrop: gray(0., 0.48),
+                ..self
+            }
+        } else {
+            Self {
+                label: gray(0., 1.),
+                secondary: rgba(0x3C3C43, 0.6),
+                tertiary: rgba(0x3C3C43, 0.3),
+                quaternary: rgba(0x3C3C43, 0.18),
+                separator: rgba(0x3C3C43, 0.29),
+                accent: rgb_hsla(0x007AFF),
+                menu: rgb_hsla(0xF9F9F9),
+                menu_border: gray(0., 0.08),
+                menu_separator: rgba(0x3C3C43, 0.29),
+                window: rgb_hsla(0xFFFFFF),
+                content: rgb_hsla(0xFFFFFF),
+                sidebar: rgb_hsla(0xFFFFFF),
+                band: rgba(0x767680, 0.12),
+                card: rgb_hsla(0xF2F2F7),
+                code: rgba(0x767680, 0.12),
+                hover: rgba(0x787880, 0.2),
+                control: rgba(0x767680, 0.12),
+                control_border: rgba(0x3C3C43, 0.29),
+                backdrop: gray(0., 0.2),
+                ..self
+            }
+        }
+    }
+
+    fn mac(dark: bool, accent: Accent) -> Self {
         let accent = accent.color(dark);
         if dark {
             Self {
@@ -323,7 +389,11 @@ impl Palette {
 
     pub fn text_color(&self, s: TextStyle) -> Hsla {
         match s {
-            TextStyle::Title | TextStyle::Body | TextStyle::Code | TextStyle::Diff => self.label,
+            TextStyle::LargeTitle
+            | TextStyle::Title
+            | TextStyle::Body
+            | TextStyle::Code
+            | TextStyle::Diff => self.label,
             TextStyle::Headline
             | TextStyle::Secondary
             | TextStyle::Caption
@@ -337,7 +407,29 @@ impl Palette {
 
 /// Font metrics of a text role: size, weight, monospaced.
 pub fn text_metrics(s: TextStyle) -> (f32, FontWeight, bool) {
+    #[cfg(target_os = "ios")]
+    {
+        let t = dynamic_type::sizes();
+        return match s {
+            TextStyle::LargeTitle => (t.large_title, FontWeight::BOLD, false),
+            TextStyle::Title => (t.headline, FontWeight::SEMIBOLD, false),
+            TextStyle::Headline => (t.footnote, FontWeight::SEMIBOLD, false),
+            TextStyle::Body | TextStyle::Secondary | TextStyle::Error => {
+                (t.subheadline, FontWeight::NORMAL, false)
+            }
+            TextStyle::Caption | TextStyle::Tertiary | TextStyle::Numeric => {
+                (t.caption, FontWeight::NORMAL, false)
+            }
+            TextStyle::Code
+            | TextStyle::CodeSecondary
+            | TextStyle::CodeTertiary
+            | TextStyle::CodeError
+            | TextStyle::Diff => (t.footnote, FontWeight::NORMAL, true),
+        };
+    }
+    #[allow(unreachable_code)]
     match s {
+        TextStyle::LargeTitle => (26., FontWeight::BOLD, false),
         TextStyle::Title => (13., FontWeight::SEMIBOLD, false),
         TextStyle::Headline => (11., FontWeight::SEMIBOLD, false),
         TextStyle::Body | TextStyle::Secondary | TextStyle::Error => {
@@ -351,6 +443,116 @@ pub fn text_metrics(s: TextStyle) -> (f32, FontWeight, bool) {
         | TextStyle::CodeTertiary
         | TextStyle::CodeError
         | TextStyle::Diff => (12., FontWeight::NORMAL, true),
+    }
+}
+
+/// Text sizes on iOS: the system's Dynamic Type sizes for the user's
+/// text size setting (Settings > Display & Brightness > Text Size), read
+/// with `UIFont.preferredFont(forTextStyle:)`.
+#[cfg(target_os = "ios")]
+pub mod dynamic_type {
+    use std::cell::Cell;
+
+    use objc2_ui_kit::{
+        UIFont, UIFontTextStyle, UIFontTextStyleBody, UIFontTextStyleCaption1,
+        UIFontTextStyleFootnote, UIFontTextStyleHeadline, UIFontTextStyleLargeTitle,
+        UIFontTextStyleSubheadline,
+    };
+
+    /// The point sizes of the text styles nursery uses.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Sizes {
+        /// Large Title (34 pt at the default setting).
+        pub large_title: f32,
+        /// Headline (17 pt, semibold).
+        pub headline: f32,
+        /// Body (17 pt).
+        pub body: f32,
+        /// Subheadline (15 pt).
+        pub subheadline: f32,
+        /// Footnote (13 pt).
+        pub footnote: f32,
+        /// Caption 1 (12 pt).
+        pub caption: f32,
+    }
+
+    thread_local! {
+        static SIZES: Cell<Option<Sizes>> = const { Cell::new(None) };
+    }
+
+    /// The sizes for the current setting (read once, until [`refresh`]).
+    pub fn sizes() -> Sizes {
+        if let Some(s) = SIZES.get() {
+            return s;
+        }
+        let size = |style: &UIFontTextStyle| {
+            // SAFETY: a font UIKit returned; reading its size has no side
+            // effects.
+            unsafe { UIFont::preferredFontForTextStyle(style).pointSize() as f32 }
+        };
+        // SAFETY: UIKit's text style constants, read on the main thread.
+        let s = unsafe {
+            Sizes {
+                large_title: size(UIFontTextStyleLargeTitle),
+                headline: size(UIFontTextStyleHeadline),
+                body: size(UIFontTextStyleBody),
+                subheadline: size(UIFontTextStyleSubheadline),
+                footnote: size(UIFontTextStyleFootnote),
+                caption: size(UIFontTextStyleCaption1),
+            }
+        };
+        SIZES.set(Some(s));
+        s
+    }
+
+    /// Reads the sizes again at the next use: the setting may have changed
+    /// while the app was in the background. Returns whether they changed.
+    pub fn refresh() -> bool {
+        let old = SIZES.take();
+        old != Some(sizes())
+    }
+}
+
+/// Sizes of controls on a touch screen, from Apple's Human Interface
+/// Guidelines (they do not follow the text size).
+pub mod touch {
+    /// Smallest side of anything that can be tapped.
+    pub const TARGET: f32 = 44.;
+    /// An icon in a button or a row.
+    pub const ICON: f32 = 20.;
+    /// A symbol in a bar (Back, `+`, `⋯`).
+    pub const BAR_ICON: f32 = 22.;
+    /// Height of a button with a label.
+    pub const BUTTON_HEIGHT: f32 = 36.;
+    /// Height of a list row.
+    pub const ROW_HEIGHT: f32 = 44.;
+}
+
+/// The size of controls' text (buttons, list rows, fields): 13 pt scaled
+/// (⌘+ / ⌘-) on the Mac, Body of Dynamic Type on iOS.
+pub fn control_text_size(scale: f32) -> f32 {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = scale;
+        dynamic_type::sizes().body
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        13. * scale
+    }
+}
+
+/// The window's base text size: 13 pt scaled (⌘+ / ⌘-) on the Mac, the
+/// Subheadline size of Dynamic Type on iOS.
+pub fn base_text_size(scale: f32) -> f32 {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = scale;
+        dynamic_type::sizes().subheadline
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        13. * scale
     }
 }
 
@@ -370,6 +572,10 @@ pub enum Accent {
 impl Accent {
     /// Reads `AppleAccentColor` (absent: blue, the multicolor default).
     pub fn from_system() -> Self {
+        // iOS has no such setting (and nothing may start a process there).
+        if cfg!(target_os = "ios") {
+            return Accent::Blue;
+        }
         let out = std::process::Command::new("defaults")
             .args(["read", "-g", "AppleAccentColor"])
             .stdin(std::process::Stdio::null())
@@ -423,6 +629,13 @@ pub fn apply_appearance(accent: Accent, window: &mut Window, cx: &mut App) {
     );
     let p = Palette::new(dark, accent);
     cx.set_global(p);
+    // The status bar's time and icons stay readable on the window.
+    #[cfg(target_os = "ios")]
+    gpui_platform_ios::ios::set_status_bar_style(if dark {
+        gpui_platform_ios::StatusBarContentStyle::Light
+    } else {
+        gpui_platform_ios::StatusBarContentStyle::Dark
+    });
     Theme::sync_system_appearance(Some(window), cx);
     // Overlay scroll bars as System Settings says (shown while scrolling).
     Theme::sync_scrollbar_appearance(cx);

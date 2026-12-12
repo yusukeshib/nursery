@@ -4246,6 +4246,7 @@ fn a_read_only_session_has_the_data_of_a_deck_session() {
             "queue-hint",
             "composer",
             "input",
+            "composer-buttons",
             "send",
             "read-only-note",
             "read-only-kind",
