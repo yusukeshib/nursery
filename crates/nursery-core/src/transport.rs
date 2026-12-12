@@ -681,7 +681,7 @@ impl Transport for CliTransport {
             "--namespace",
             &spec.namespace,
         ]);
-        if let Some(cwd) = &spec.cwd {
+        if let Some(cwd) = run_cwd(spec, std::env::var_os("HOME")) {
             c.arg("--cwd").arg(cwd);
         }
         c.arg("--").args(&spec.command);
@@ -710,9 +710,47 @@ impl Transport for CliTransport {
     }
 }
 
+/// The `--cwd` of `babysit run` for `spec`: its own, else the home folder
+/// `home` on `local`. Without `--cwd`, babysit starts a local command in
+/// the caller's working directory, which is `/` for an app opened from the
+/// Finder; other hosts already start in the login home.
+fn run_cwd(spec: &RunSpec, home: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    match &spec.cwd {
+        Some(cwd) => Some(cwd.into()),
+        None if spec.host == "local" => home.filter(|h| !h.is_empty()),
+        None => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_cwd_defaults_to_home_only_on_local() {
+        let spec = |host: &str, cwd: Option<&str>| RunSpec {
+            host: host.into(),
+            namespace: "pi-rpc".into(),
+            cwd: cwd.map(Into::into),
+            command: vec!["pi".into()],
+        };
+        let home = || Some("/Users/me".into());
+        assert_eq!(
+            run_cwd(&spec("local", None), home()),
+            Some("/Users/me".into())
+        );
+        assert_eq!(
+            run_cwd(&spec("local", Some("/srv")), home()),
+            Some("/srv".into())
+        );
+        assert_eq!(run_cwd(&spec("local", None), None), None);
+        assert_eq!(run_cwd(&spec("local", None), Some("".into())), None);
+        assert_eq!(run_cwd(&spec("ts://h", None), home()), None);
+        assert_eq!(
+            run_cwd(&spec("ts://h", Some("/srv")), home()),
+            Some("/srv".into())
+        );
+    }
 
     #[test]
     fn parses_status_json() {

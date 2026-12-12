@@ -208,7 +208,8 @@ pub fn pi_command() -> Vec<String> {
 }
 
 /// `babysit --host HOST run -d --no-tty --namespace pi-rpc --json [--cwd DIR] -- pi --mode rpc`.
-/// An empty (or all-whitespace) `cwd` means the host's default directory.
+/// An empty (or all-whitespace) `cwd` means the home folder (on `local`,
+/// the transport passes it as `--cwd`).
 pub fn new_session_spec(host: &str, cwd: Option<&str>) -> RunSpec {
     RunSpec {
         host: host.to_owned(),
