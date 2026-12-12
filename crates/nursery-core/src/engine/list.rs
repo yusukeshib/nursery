@@ -48,6 +48,9 @@ pub(super) struct SessionList {
     pub(super) listed: Arc<BTreeSet<SessionRef>>,
     /// Remote hosts from `babysit hosts`.
     pub(super) hosts: Vec<String>,
+    /// This machine's tailnet host (`ts://<name>`), once babysit has told
+    /// it (see [`crate::transport::Transport::self_host`]).
+    pub(super) this_host: Option<String>,
     pub(super) list_error: Option<String>,
     pub(super) hosts_error: Option<String>,
     pub(super) list_loaded: bool,
@@ -97,6 +100,7 @@ impl SessionList {
             list_rev: 0,
             listed: Arc::default(),
             hosts: Vec::new(),
+            this_host: None,
             list_error: None,
             hosts_error: None,
             list_loaded: false,
@@ -180,7 +184,26 @@ impl Engine {
     /// Starts the session list, with a transport (see [`watch_sessions`]).
     pub(super) fn start_list(&mut self) {
         if let Some(t) = self.transport.clone() {
-            self.pollers = vec![self.spawn_task(|weak| watch_sessions(weak, t))];
+            let this_host = t.clone();
+            self.pollers = vec![
+                self.spawn_task(|weak| watch_sessions(weak, t)),
+                self.spawn_task(|weak| read_this_host(weak, this_host)),
+            ];
+        }
+    }
+
+    /// Sets this machine's tailnet host. A link waiting for a session on
+    /// that host waits for it here instead (see
+    /// [`crate::link::resolve`]).
+    pub(super) fn set_this_host(&mut self, host: String) {
+        self.list.this_host = Some(host);
+        if let Some(p) = &self.pending_open
+            && p.link
+            && self.list.this_host.as_ref() == Some(&p.session.host)
+        {
+            let id = p.session.id.clone();
+            self.pending_open = None;
+            self.open_link(SessionRef::new("local", id), None);
         }
     }
 
@@ -208,11 +231,11 @@ impl Engine {
         self.refresh_tags();
         // Hosts report separately: a session waiting for its row opens once
         // the row is there.
-        if let Some((s, _)) = &self.pending_open
-            && self.list.is_listed(s)
+        if let Some(p) = &self.pending_open
+            && self.list.is_listed(&p.session)
         {
-            let (s, _) = self.pending_open.take().expect("pending");
-            self.open_session(s);
+            let p = self.pending_open.take().expect("pending");
+            self.open_session(p.session);
         }
         if let Some(s) = self.pending_restore.take() {
             if self.list.is_listed(&s) {
@@ -317,6 +340,33 @@ impl Engine {
         if let Err(text) = self.list.save() {
             self.notify(NoticeLevel::Error, text);
         }
+    }
+}
+
+/// Reads this machine's tailnet host from babysit, again every
+/// [`HOSTS_INTERVAL`] until it has one: a `babysit serve` that is not on
+/// the tailnet yet can join later. Once known, it is kept.
+async fn read_this_host(weak: Weak<RefCell<Engine>>, transport: SharedTransport) {
+    let mut told = false;
+    loop {
+        match transport.self_host().await {
+            Ok(Some(host)) => {
+                if let Some(e) = weak.upgrade() {
+                    e.borrow_mut().set_this_host(host);
+                }
+                return;
+            }
+            Ok(None) => {}
+            // Once: without a serve it fails every time.
+            Err(e) if !std::mem::replace(&mut told, true) => {
+                eprintln!("nursery: no tailnet host of this machine yet: {e:#}");
+            }
+            Err(_) => {}
+        }
+        if weak.strong_count() == 0 {
+            return;
+        }
+        Timer::after(HOSTS_INTERVAL).await;
     }
 }
 

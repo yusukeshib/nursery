@@ -64,6 +64,19 @@ pub enum Action {
         host: String,
         id: String,
     },
+    /// Open the session a `babysit://open` link names (`host` and `id` as
+    /// the link has them), as [`Action::OpenSession`] does. `from` is the
+    /// host of the session whose view shows the link (`None` for a link
+    /// from outside, e.g. the system URL handler): there, `local` means
+    /// that host (see [`crate::link::resolve`]); this machine's own
+    /// tailnet host is `local`. A session its host does not list is not
+    /// opened: a notice says it was not found.
+    OpenLink {
+        host: String,
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
     /// Open the session of the sidebar row before or after the open
     /// session's (in `$.sessions`: the rows the filter shows, without those
     /// of closed host sections). Nothing past either end; when no row is
@@ -289,6 +302,22 @@ mod tests {
                 Action::OpenSession {
                     host: "ts://a".into(),
                     id: "s1".into(),
+                },
+            ),
+            (
+                json!({"name": "open_link", "host": "local", "id": "s1", "from": "ts://a"}),
+                Action::OpenLink {
+                    host: "local".into(),
+                    id: "s1".into(),
+                    from: Some("ts://a".into()),
+                },
+            ),
+            (
+                json!({"name": "open_link", "host": "ts://a", "id": "s1"}),
+                Action::OpenLink {
+                    host: "ts://a".into(),
+                    id: "s1".into(),
+                    from: None,
                 },
             ),
             (

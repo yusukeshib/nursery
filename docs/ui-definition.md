@@ -177,7 +177,8 @@ refused.
   list of runs `{text, url, tint, quiet}`, cut at the end: a run with a
   `url` is a link in the accent color that opens on a click (a
   `babysit://open` link opens its session in this window, as a click on
-  its row does; other links open with the system), `tint` colors a run
+  its row does, its `local` host meaning the open session's host; other
+  links open with the system), `tint` colors a run
   and `quiet` makes it tertiary. A click on a link does nothing else: in
   a collapsible's header it does not toggle the block. `separator` is
   plain text drawn between the runs in the tertiary color (e.g. `" · "`).

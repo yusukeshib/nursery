@@ -49,6 +49,14 @@ const PENDING_OPEN_TIMEOUT: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(15)
 };
+/// How long a link to a session its host does not list waits for the row,
+/// when the host has reported its sessions: a session started a moment ago
+/// can be in the transcript before it is in the list. (Short in tests.)
+const LINK_ROW_GRACE: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(3)
+};
 /// While a read-only backlog is replayed: how often its progress is shown.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -296,6 +304,17 @@ impl OpenSession {
     }
 }
 
+/// A session to open once its list row tells its kind (see
+/// [`Engine::open_session`]).
+pub(super) struct PendingOpen {
+    pub(super) session: SessionRef,
+    /// The number of the one timer that ends the wait.
+    seq: u64,
+    /// Opened by a link ([`Engine::open_link`]): a session its host does not
+    /// list is not found rather than opened.
+    pub(super) link: bool,
+}
+
 /// The running driver of the open session.
 pub(super) struct Driver {
     /// Tells the driver that the session's row says it ended (taken once
@@ -382,29 +401,59 @@ impl Engine {
     /// Opens `session` with the kind of its list row (see [`Self::kind_of`]),
     /// once the first list has arrived.
     pub(super) fn open_session(&mut self, session: SessionRef) {
+        self.open_listed(session, false);
+    }
+
+    /// Opens the session a `babysit://open` link names, shown in the view
+    /// of a session on `from` (`None`: from outside), with its host
+    /// resolved (see [`crate::link::resolve`]). Opened as
+    /// [`Self::open_session`] does, whether the filter or a closed host
+    /// section hides its row or not; a session its host does not list is
+    /// not found (a notice), not opened.
+    pub(super) fn open_link(&mut self, session: SessionRef, from: Option<&str>) {
+        let session = crate::link::resolve(session, from, self.list.this_host.as_deref());
+        self.open_listed(session, true);
+    }
+
+    /// See [`Self::open_session`] and [`Self::open_link`] (`link`).
+    fn open_listed(&mut self, session: SessionRef, link: bool) {
         // Any open replaces a pending restore.
         self.pending_restore = None;
         // Its kind comes from its list row. Each host's list arrives on its
         // own, so a session not listed yet waits for its row, up to
         // PENDING_OPEN_TIMEOUT (then it opens as what the list says now).
-        // One timer per open: asking again while it waits starts no other.
+        // A link waits only LINK_ROW_GRACE when its host has reported, and
+        // a session its host still does not list then was not found. One
+        // timer per open: asking again while it waits starts no other.
         // When the row arrives later with another kind, the session reopens
         // as that (see `follow_open_row`).
         if self.transport.is_some() && !self.list.is_listed(&session) {
-            if self.pending_open.as_ref().map(|(s, _)| s) == Some(&session) {
+            if self
+                .pending_open
+                .as_ref()
+                .is_some_and(|p| p.session == session && p.link == link)
+            {
                 return;
             }
             self.pending_open_seq += 1;
             let seq = self.pending_open_seq;
-            self.pending_open = Some((session.clone(), seq));
+            self.pending_open = Some(PendingOpen {
+                session: session.clone(),
+                seq,
+                link,
+            });
+            let wait = if link && self.list.healthy_hosts.contains(&session.host) {
+                LINK_ROW_GRACE
+            } else {
+                PENDING_OPEN_TIMEOUT
+            };
             self.spawn_task(|weak| async move {
-                Timer::after(PENDING_OPEN_TIMEOUT).await;
+                Timer::after(wait).await;
                 let Some(e) = weak.upgrade() else { return };
                 let mut e = e.borrow_mut();
-                if e.pending_open.as_ref().map(|(_, n)| *n) == Some(seq) {
+                if e.pending_open.as_ref().map(|p| p.seq) == Some(seq) {
                     e.pending_open = None;
-                    let kind = e.kind_of(&session);
-                    e.open_session_as(session, kind);
+                    e.pending_open_ended(session, link);
                     e.mark();
                 }
             })
@@ -412,6 +461,24 @@ impl Engine {
             return;
         }
         self.pending_open = None;
+        let kind = self.kind_of(&session);
+        self.open_session_as(session, kind);
+    }
+
+    /// The wait for `session`'s row is over and the row is not there. A
+    /// link's session that its host lists fine without it was not found;
+    /// anything else opens as what the list says now (a host that has not
+    /// reported, or cannot be read, may still have it).
+    fn pending_open_ended(&mut self, session: SessionRef, link: bool) {
+        if link && self.list.healthy_hosts.contains(&session.host) {
+            let text = format!(
+                "session {} not found on {}",
+                session.id,
+                crate::sessions::host_label(&session.host)
+            );
+            // An error, as an action that failed: the open did.
+            return self.notify(NoticeLevel::Error, text);
+        }
         let kind = self.kind_of(&session);
         self.open_session_as(session, kind);
     }

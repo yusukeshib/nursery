@@ -4,6 +4,12 @@
 //! values are percent-encoded (`ts://` hosts contain `://`). `host` is
 //! `local`, an SSH destination or `ts://<name>`, and defaults to `local`.
 //! Other query parameters are ignored.
+//!
+//! `local` is relative: it is the machine that made the link. A pi session
+//! on another host names the sessions it starts there `local`, so a link
+//! shown in a session's view means that session's host ([`resolve`]).
+//! babysit names this machine `ts://<name>` on other machines' links; that
+//! is this machine's `local`.
 
 use std::fmt;
 
@@ -76,6 +82,25 @@ pub fn parse(url: &str) -> Result<Link, LinkError> {
     let session = session.ok_or(LinkError::MissingSession)?;
     let host = host.unwrap_or_else(|| "local".to_owned());
     Ok(Link::Open(SessionRef::new(host, session)))
+}
+
+/// The host of the session a link names, as nursery's sessions are keyed:
+/// `local` (the host's default) is the host of the session whose view shows
+/// the link (`from`; `None` for a link from outside a session's view, such
+/// as the system URL handler, which keeps `local`), and this machine's own
+/// tailnet host (`this_host`, `ts://<name>`) is `local`. Other hosts are
+/// unchanged.
+pub fn resolve(session: SessionRef, from: Option<&str>, this_host: Option<&str>) -> SessionRef {
+    let SessionRef { host, id } = session;
+    let host = match from {
+        Some(from) if host == "local" => from.to_owned(),
+        _ => host,
+    };
+    let host = match this_host {
+        Some(me) if host == me => "local".to_owned(),
+        _ => host,
+    };
+    SessionRef::new(host, id)
 }
 
 #[cfg(test)]
@@ -162,5 +187,96 @@ mod tests {
             Err(LinkError::Scheme("nursery".into()))
         );
         assert!(matches!(parse("not a url"), Err(LinkError::Malformed(_))));
+    }
+
+    /// `url` parsed and resolved as when it is clicked in the view of a
+    /// session on `from` (`None`: from the URL handler), on the machine
+    /// `ts://me`.
+    fn resolved(url: &str, from: Option<&str>) -> SessionRef {
+        let Ok(Link::Open(s)) = parse(url) else {
+            panic!("{url} opens a session")
+        };
+        resolve(s, from, Some("ts://me"))
+    }
+
+    #[test]
+    fn local_is_the_host_of_the_session_showing_the_link() {
+        let url = "babysit://open?host=local&session=t42";
+        assert_eq!(
+            resolved(url, Some("ts://yusuke-t4")),
+            SessionRef::new("ts://yusuke-t4", "t42")
+        );
+        assert_eq!(
+            resolved("babysit://open?session=t42", Some("user@box")),
+            SessionRef::new("user@box", "t42"),
+            "the default host is local too"
+        );
+        // In the view of a session on this machine it stays local.
+        assert_eq!(
+            resolved(url, Some("local")),
+            SessionRef::new("local", "t42")
+        );
+    }
+
+    #[test]
+    fn local_from_outside_a_session_is_this_machine() {
+        assert_eq!(
+            resolved("babysit://open?host=local&session=s", None),
+            SessionRef::new("local", "s")
+        );
+    }
+
+    #[test]
+    fn this_machines_tailnet_host_is_local() {
+        for from in [None, Some("local"), Some("ts://yusuke-t4")] {
+            assert_eq!(
+                resolved("babysit://open?host=ts%3A%2F%2Fme&session=s", from),
+                SessionRef::new("local", "s"),
+                "from {from:?}"
+            );
+        }
+        // Not percent-encoded, as some writers leave it.
+        assert_eq!(
+            resolved("babysit://open?host=ts://me&session=s", None),
+            SessionRef::new("local", "s")
+        );
+        // `local` in the view of a session shown under this machine's
+        // tailnet host is local as well.
+        assert_eq!(
+            resolved("babysit://open?host=local&session=s", Some("ts://me")),
+            SessionRef::new("local", "s")
+        );
+        // Without a tailnet host of its own, nothing maps to local.
+        let Ok(Link::Open(s)) = parse("babysit://open?host=ts%3A%2F%2Fme&session=s") else {
+            panic!()
+        };
+        assert_eq!(resolve(s, None, None), SessionRef::new("ts://me", "s"));
+    }
+
+    #[test]
+    fn other_hosts_are_unchanged() {
+        for from in [None, Some("local"), Some("ts://yusuke-t4")] {
+            assert_eq!(
+                resolved("babysit://open?host=ts%3A%2F%2Fyusuke-t4-2&session=s", from),
+                SessionRef::new("ts://yusuke-t4-2", "s"),
+                "from {from:?}"
+            );
+            assert_eq!(
+                resolved("babysit://open?host=ts://yusuke-t4-2&session=s", from),
+                SessionRef::new("ts://yusuke-t4-2", "s"),
+                "not percent-encoded, from {from:?}"
+            );
+            assert_eq!(
+                resolved("babysit://open?host=me%40build.example&session=s", from),
+                SessionRef::new("me@build.example", "s"),
+                "from {from:?}"
+            );
+            // Not this machine: `ts://me-2` is another name.
+            assert_eq!(
+                resolved("babysit://open?host=ts%3A%2F%2Fme-2&session=s", from),
+                SessionRef::new("ts://me-2", "s"),
+                "from {from:?}"
+            );
+        }
     }
 }

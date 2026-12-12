@@ -75,7 +75,7 @@ use crate::transport::{SessionRef, SharedTransport};
 use crate::ui::DataUses;
 use actions::{Notice, PendingStop};
 use list::SessionList;
-use open::OpenSession;
+use open::{OpenSession, PendingOpen};
 use publish::Publishing;
 
 pub use actions::CONFIRM_DELAY;
@@ -157,9 +157,8 @@ pub struct Engine {
     open: Option<OpenSession>,
     /// Transcripts of deck sessions switched away from.
     cache: cache::SessionCache,
-    /// A session to open once its list row tells its kind, and the number
-    /// of the one timer that opens it anyway.
-    pending_open: Option<(SessionRef, u64)>,
+    /// A session to open once its list row tells its kind.
+    pending_open: Option<PendingOpen>,
     pending_open_seq: u64,
     /// `restore_session` waiting for the last session's list row.
     pending_restore: Option<SessionRef>,
@@ -319,6 +318,10 @@ impl Engine {
             } => return self.answer_dialog(request_id, answer, reply),
             Action::OpenSession { host, id } => {
                 self.open_session(SessionRef::new(host, id));
+                Ok(())
+            }
+            Action::OpenLink { host, id, from } => {
+                self.open_link(SessionRef::new(host, id), from.as_deref());
                 Ok(())
             }
             Action::OpenAdjacentSession { direction } => {

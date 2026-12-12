@@ -708,6 +708,69 @@ fn tool_links_in_the_header_open_without_toggling(cx: &mut TestAppContext) {
     );
 }
 
+/// A `babysit://open` link with `host=local` in the transcript of a
+/// session on another host opens the session on that host: the pi session
+/// there named its own sessions `local`.
+#[gpui_kit::test]
+fn a_local_link_in_a_remote_transcript_opens_on_that_host(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    let fake = Fake::new();
+    for id in ["r1", "r2"] {
+        fake.rows.lock().unwrap().push(
+            SessionInfo::from_value(json!({"id": id, "host": "ts://h2", "namespace": "pi-rpc",
+                "state": "running", "started_at": "2020-01-01T00:00:00Z",
+                "cmd": ["pi", "--mode", "rpc"]}))
+            .unwrap(),
+        );
+    }
+    let (view, cx) = open_window(cx, &fake, None);
+    action(
+        cx,
+        &view,
+        json!({"name": "open_session", "host": "ts://h2", "session": "r1"}),
+        None,
+    );
+    settle(cx, &view, "connecting", |_, _| {
+        fake.log(|l| l.writes.iter().any(|w| w["type"] == "get_messages"))
+    });
+    fake.sync();
+    settle(cx, &view, "live", |v, _| {
+        v.data()["session"]["connected"] == true
+    });
+    fake.output(&json!({"type": "tool_execution_start", "toolCallId": "c1",
+        "toolName": "job", "args": {"command": "run it"}}));
+    fake.output(&json!({"type": "tool_execution_end", "toolCallId": "c1",
+        "toolName": "job", "isError": false, "result": {"content":
+        [{"type": "text", "text": "started"}], "details": {"links": [
+            {"text": "docs", "url": "https://example.com/docs"},
+            {"text": "r2", "url": "babysit://open?host=local&session=r2"}]}}}));
+    settle(cx, &view, "the tool", |v, _| {
+        v.data()["current"]["items"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["has_links"] == true))
+    });
+    redraw(cx, &view);
+    let key = data(cx, &view)["current"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "tool")
+        .unwrap()["key"]
+        .clone();
+    let link = format!("transcript-{key}-tool-links-run-1");
+    let r2 = cx.update(|window, _| {
+        find(window, &[], &link.clone().into())
+            .unwrap_or_else(|| panic!("{link} is drawn"))
+            .bounds()
+    });
+    cx.simulate_click(r2.center(), gpui_kit::Modifiers::none());
+    settle(cx, &view, "r2 on ts://h2", |v, _| {
+        v.data()["session"]["host"] == "ts://h2" && v.data()["session"]["id"] == "r2"
+    });
+    assert_eq!(data(cx, &view)["deck"]["notice"], Value::Null);
+    assert_eq!(cx.opened_url(), None, "not handed to the system");
+}
+
 /// A tool result with exactly one link makes the header's summary that
 /// link (it is not shown apart). A click on the summary opens it and does
 /// not toggle the block; a click on the rest of the header (the room
