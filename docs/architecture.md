@@ -104,7 +104,8 @@ check with `ui check` and `ui render`, which renders recorded data or, with
   actions (`ui::action::resolve`; it carries out the `LocalAction`s
   itself). The boundary is strict both ways: the window writes only
   `$.view` (and `$.input`, its controls' values), keys the engine never
-  builds, and reads the engine only through the definition's bindings and
+  builds (`$.view` is serialized from `ui::data::ViewData`, the type the
+  schema describes it with), and reads the engine only through the definition's bindings and
   the `SessionHeader`. What the window does on its own is declared in the
   definition: keys (`shortcut`, `shortcuts`, a textarea's `keys`; the
   window only keeps ⌘ arrows for the caret while a text field has text), a

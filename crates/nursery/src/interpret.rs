@@ -1579,7 +1579,7 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 env.prefix = format!("{list_id}-{}-", item_key(item)).into();
                 env.item = Some(Rc::new(item.clone()));
                 env.list_item = Some((list_id.clone(), ix));
-                let body = match select_template(&env.templates, item, &env.data) {
+                let body = match select_template(&env.templates, item, env.scope()) {
                     // A hidden item takes no space, not even the gap.
                     Some(t) if !shown(&t.layout, &env) => return div().into_any_element(),
                     Some(t) => render_node(&t.layout, &env, cx),

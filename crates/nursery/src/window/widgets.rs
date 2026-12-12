@@ -83,6 +83,7 @@ impl WindowView {
         let mut wanted = HashSet::new();
         if !kinds.is_empty() {
             let data = self.data.clone();
+            let input = self.input_values(cx);
             let lists: Vec<(String, Rc<Vec<Value>>)> = self
                 .lists
                 .iter()
@@ -95,7 +96,8 @@ impl WindowView {
                     if item.get("key").is_none() || !kinds.iter().any(|k| *k == "*" || *k == kind) {
                         continue;
                     }
-                    let Some(t) = select_template(templates, item, &data) else {
+                    let scope = Scope::new(&data).with_input(&input);
+                    let Some(t) = select_template(templates, item, scope) else {
                         continue;
                     };
                     let index = templates
@@ -190,11 +192,12 @@ impl WindowView {
         let Some(item) = item else {
             return Some(false);
         };
-        let Some(template) = select_template(&self.definition.templates, &item, &self.data) else {
+        let values = self.item_input_values(self.input_values(cx), &item, cx);
+        let scope = Scope::new(&self.data).with_input(&values);
+        let Some(template) = select_template(&self.definition.templates, &item, scope) else {
             return Some(false);
         };
-        let values = self.item_input_values(self.input_values(cx), &item, cx);
-        let scope = Scope::new(&self.data).with_input(&values).with_item(&item);
+        let scope = scope.with_item(&item);
         let mut shown = Vec::new();
         shown_textareas(&template.layout, scope, &mut shown);
         Some(shown.iter().any(|(id, _)| *id == input.node))

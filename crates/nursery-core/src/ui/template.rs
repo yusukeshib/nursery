@@ -14,11 +14,13 @@ pub struct Template {
     pub layout: Node,
 }
 
-/// The first template matching `item`, if any.
+/// The first template matching `item`, if any. `scope` is the data with
+/// the live `$.input` (as every other binding sees them); a `when` sees it
+/// with `item` bound.
 pub fn select_template<'a>(
     templates: &'a [Template],
     item: &Value,
-    data: &Value,
+    scope: Scope<'_>,
 ) -> Option<&'a Template> {
     let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
     templates.iter().find(|t| {
@@ -34,7 +36,7 @@ pub fn select_template<'a>(
             })
             && m.when
                 .as_ref()
-                .is_none_or(|w| path::condition(w, Scope::new(data).with_item(item)))
+                .is_none_or(|w| path::condition(w, scope.with_item(item)))
     })
 }
 
@@ -58,7 +60,8 @@ mod tests {
         assert!(c.ok(), "{:#?}", c.issues);
         let t = c.definition.unwrap().templates;
         let data = json!({});
-        let name = |item: Value| select_template(&t, &item, &data).map(|t| t.name.clone());
+        let scope = Scope::new(&data);
+        let name = |item: Value| select_template(&t, &item, scope).map(|t| t.name.clone());
         assert_eq!(
             name(json!({"kind": "raw", "type": "queue_update"})).as_deref(),
             Some("queue")
@@ -85,8 +88,28 @@ mod tests {
             Some("assistant")
         );
         assert_eq!(
-            select_template(&t[..2], &json!({"kind": "user"}), &data),
+            select_template(&t[..2], &json!({"kind": "user"}), scope),
             None
         );
+    }
+
+    #[test]
+    fn when_sees_the_live_inputs() {
+        let text = r#"{"version": 1, "layout": {"id": "r", "type": "column", "children": [
+            {"id": "x", "type": "textarea"}
+        ]}, "templates": [
+            {"name": "typed", "match": {"kind": "user", "when": "$.input.x"}, "layout": {"id": "a", "type": "text", "text": "typed"}},
+            {"name": "user", "match": {"kind": "user"}, "layout": {"id": "b", "type": "text", "text": "user"}}
+        ]}"#;
+        let c = check(text);
+        assert!(c.ok(), "{:#?}", c.issues);
+        let t = c.definition.unwrap().templates;
+        // The data model holds no inputs: the window adds them.
+        let data = json!({"input": {}});
+        let input = json!({"x": "hello"});
+        let item = json!({"kind": "user"});
+        let name = |scope| select_template(&t, &item, scope).map(|t| t.name.as_str());
+        assert_eq!(name(Scope::new(&data).with_input(&input)), Some("typed"));
+        assert_eq!(name(Scope::new(&data)), Some("user"));
     }
 }

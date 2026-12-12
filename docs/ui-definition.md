@@ -424,7 +424,9 @@ refused.
   see History). The window sets only `$.input` and `$.view`,
   which the engine never builds; the engine builds the rest. A test
   compares the schema with the `$` the engine builds from the recorded
-  sessions (`crates/nursery-core/tests/data_model.rs`).
+  sessions, and with `$.view` in the window's states (the window builds
+  it from the type the schema describes it with)
+  (`crates/nursery-core/tests/data_model.rs`).
 - **Large raw fields only when read**: a tool item's `args`, `partial` and
   `result`, an assistant item's `blocks` and a session row's `raw` are big
   copies of raw records. The engine leaves them out (they evaluate to
