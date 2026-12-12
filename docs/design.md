@@ -100,10 +100,10 @@ Decide details from these.
 - **Transcript**: the fonts above. The user's messages are on an accent-tinted band.
   Thinking is dim italic. A tool call is a one-line header (tool name,
   summary, links, status) that expands to its arguments and result on a
-  click. When a tool result carries exactly one link (`details.links`),
-  the summary itself is that link (accent text, the URL as its tooltip).
-  Two or more are accent text after the summary, separated by a quiet
-  ` · `. Either way they show collapsed or open, and a click on a link
+  click. The summary is plain text. The links a tool result carries
+  (`details.links`, such as a babysit session's id) are accent text
+  after the summary, separated by a quiet ` · `. They show collapsed or
+  open, and a click on a link
   opens it and does not toggle the block; the rest of the header (the
   chevron, the tool name, the room beside the summary, the status) still
   toggles it. The summary is cut before the links are.
@@ -226,8 +226,7 @@ Decide details from these.
 | Selection, running, links, the user's messages | Accent |
 | Error, failed tool, session that ended with an error, context over 90 % | Red |
 | Needs attention (pending dialog), warning, interrupted, context over 70 % | Orange |
-| pi's tool that runs commands (bash) | Green |
-| pi's tools that read or change files (read, edit, write, grep, find, ls) | Blue |
+| Tool names | Blue |
 | A session's color tag (the user's choice) | That system color (red, orange, yellow, green, blue, purple, gray) |
 | Edit diff | Removed lines red, added lines green |
 | Everything else | Label colors (primary, secondary, tertiary) |

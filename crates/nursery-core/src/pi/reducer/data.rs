@@ -146,7 +146,9 @@ pub struct ToolItemData<'a> {
     /// There are links.
     has_links: bool,
     /// The `url` of the one link when the result carries exactly one
-    /// (the header's summary is then that link); empty otherwise.
+    /// (for a definition that makes the summary that link); empty
+    /// otherwise. The default definition shows every link apart
+    /// (`links`) and leaves the summary plain.
     summary_url: &'a str,
     /// The links to show apart from the summary: all of `links` when
     /// there are two or more, none when there is one (`summary_url`
@@ -184,6 +186,7 @@ pub struct ToolItemData<'a> {
     duration: Option<String>,
     /// shell (pi's `bash`), file (pi's `read`, `edit`, `write`, `grep`,
     /// `find`, `ls`) or other (any other tool), with one flag per kind.
+    /// The default definition shows every tool name alike.
     tool_kind: &'static str,
     kind_shell: bool,
     kind_file: bool,

@@ -774,12 +774,11 @@ fn a_local_link_in_a_remote_transcript_opens_on_that_host(cx: &mut TestAppContex
     assert_eq!(cx.opened_url(), None, "not handed to the system");
 }
 
-/// A tool result with exactly one link makes the header's summary that
-/// link (it is not shown apart). A click on the summary opens it and does
-/// not toggle the block; a click on the rest of the header (the room
-/// beside the summary, the status, the chevron) does.
+/// A tool result with exactly one link shows it after the summary, as it
+/// shows two or more; the summary stays plain text. A click on the link
+/// opens it and does not toggle the block; a click on the summary does.
 #[gpui_kit::test]
-fn one_tool_link_is_the_summary(cx: &mut TestAppContext) {
+fn one_tool_link_is_shown_after_the_summary(cx: &mut TestAppContext) {
     use gpui_kit::base::test_support::find;
     let fake = Fake::new();
     let (view, cx) = open_window(cx, &fake, None);
@@ -805,75 +804,45 @@ fn one_tool_link_is_the_summary(cx: &mut TestAppContext) {
         .clone();
     let block = format!("transcript-{key}-tool-block");
     let toggle = format!("{block}-toggle");
-    let summary = format!("transcript-{key}-tool-summary-prose-text");
     let bounds = |cx: &mut VisualTestContext, id: &str| {
-        cx.update(|window, _| find(window, &[], &id.to_owned().into()).map(|e| e.bounds()))
+        cx.update(|window, _| {
+            find(window, &[], &id.to_owned().into())
+                .unwrap_or_else(|| panic!("{id} is drawn"))
+                .bounds()
+        })
     };
     let expanded = |cx: &mut VisualTestContext| {
         view.read_with(cx, |v, _| v.expanded.get(block.as_str()).copied())
     };
-    let head = bounds(cx, &toggle).expect("the header is drawn");
-    let link = bounds(cx, &summary).expect("the summary is a link");
+    let head = bounds(cx, &toggle);
+    let link = bounds(cx, &format!("transcript-{key}-tool-links-run-0"));
     assert!(
         head.contains(&link.center()),
-        "the summary is in the header: {link:?} in {head:?}"
+        "the link is in the header: {link:?} in {head:?}"
     );
-    assert_eq!(
-        bounds(cx, &format!("transcript-{key}-tool-links-run-0")),
-        None,
-        "the link is not shown apart"
-    );
-    // Only the text is the link: the header has room beside it.
-    let beside = gpui_kit::point(link.right() + gpui_kit::px(20.), head.center().y);
-    assert!(
-        beside.x < head.right() - gpui_kit::px(120.),
-        "room beside the summary: {link:?} in {head:?}"
-    );
+    let summary = format!("transcript-{key}-tool-summary-prose-text");
+    cx.update(|window, _| {
+        assert!(
+            find(window, &[], &summary.clone().into()).is_none(),
+            "the summary is not a link"
+        )
+    });
 
-    // A click on the summary opens the link; the block stays collapsed.
+    // A click on the link opens it; the block stays collapsed.
     cx.simulate_click(link.center(), gpui_kit::Modifiers::none());
     redraw(cx, &view);
     assert_eq!(
         cx.opened_url().as_deref(),
         Some("https://example.com/job-1")
     );
-    assert_eq!(expanded(cx), None, "a click on the summary does not toggle");
+    assert_eq!(expanded(cx), None, "a link click does not toggle");
 
-    // The status (at the header's end) toggles.
-    let status = gpui_kit::point(head.right() - gpui_kit::px(8.), head.center().y);
-    cx.simulate_click(status, gpui_kit::Modifiers::none());
+    // A click left of the link, on the summary's side, toggles.
+    let left = gpui_kit::point(head.left() + gpui_kit::px(120.), head.center().y);
+    assert!(left.x < link.left(), "the summary is before the link");
+    cx.simulate_click(left, gpui_kit::Modifiers::none());
     redraw(cx, &view);
-    assert_eq!(expanded(cx), Some(true), "the status toggles");
-
-    // So does the room beside the summary.
-    let head = bounds(cx, &toggle).unwrap();
-    let beside = gpui_kit::point(beside.x, head.center().y);
-    cx.simulate_click(beside, gpui_kit::Modifiers::none());
-    redraw(cx, &view);
-    assert_eq!(
-        expanded(cx),
-        Some(false),
-        "the room beside the summary toggles"
-    );
-
-    // And the chevron; open, the summary is still the link.
-    let head = bounds(cx, &toggle).unwrap();
-    let chevron = gpui_kit::point(head.left() + gpui_kit::px(5.), head.center().y);
-    cx.simulate_click(chevron, gpui_kit::Modifiers::none());
-    redraw(cx, &view);
-    assert_eq!(expanded(cx), Some(true), "the chevron toggles");
-    let link = bounds(cx, &summary).expect("open, the summary is a link");
-    cx.simulate_click(link.center(), gpui_kit::Modifiers::none());
-    redraw(cx, &view);
-    assert_eq!(
-        expanded(cx),
-        Some(true),
-        "open, a summary click does not toggle"
-    );
-    assert_eq!(
-        cx.opened_url().as_deref(),
-        Some("https://example.com/job-1")
-    );
+    assert_eq!(expanded(cx), Some(true), "the summary toggles");
 }
 
 #[gpui_kit::test]
