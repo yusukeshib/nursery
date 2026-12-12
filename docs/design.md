@@ -111,9 +111,11 @@ Decide details from these.
   Collapsed, a block shows what pi's terminal interface shows for pi's
   built-in tools: an `edit` its diff (always), a `write` the first 10
   lines of the content, a `bash` the last 5 lines of its output (also
-  while it runs), a `grep` the first 15 and a `find` or `ls` the first 20
-  lines of the result, a `read` only the header; any other tool shows the
-  first 10 lines of its result. Lines left out are named in quiet text,
+  while it runs), a `find` or `ls` the first 20 lines of the result, a
+  `read` only the header; any other tool shows the first 10 lines of its
+  result. A `grep`, unlike in pi (the first 15 lines), shows only the
+  header: its result is often that short, and a preview of all of it
+  would leave nothing for collapsing to hide. Lines left out are named in quiet text,
   `... (N more lines)` below or, for `bash`, `... (N earlier lines)`
   above. So a running tool grows by a few lines at most, and the
   transcript does not jump. A call that states its purpose in a
