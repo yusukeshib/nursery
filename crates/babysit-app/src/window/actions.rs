@@ -6,6 +6,7 @@ use babysit_app_core::engine::Action;
 use babysit_app_core::transport::SessionRef;
 use babysit_app_core::ui::ActionProp;
 use babysit_app_core::ui::action::{self as ui_action, LocalAction, Resolved};
+use babysit_app_core::ui::data::ViewNotice;
 use babysit_app_core::ui::path::Scope;
 use gpui_kit::component::input::{Position, TextareaState};
 use gpui_kit::*;
@@ -14,6 +15,9 @@ use serde_json::Value;
 use super::WindowView;
 use super::history::Step;
 use super::stack::Move;
+
+/// How long an info notice (a finished download) stays.
+const INFO_NOTICE_TIME: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// What to do when the engine answers an action.
 pub(super) enum Then {
@@ -94,7 +98,27 @@ impl WindowView {
     }
 
     pub(super) fn set_local_notice(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
-        self.local_notice = Some(text.into());
+        self.show_local_notice(ViewNotice::error(text), cx);
+    }
+
+    /// Shows `notice` as `$.view.notice`; an info notice goes after
+    /// [`INFO_NOTICE_TIME`] unless another replaced it.
+    pub(super) fn show_local_notice(&mut self, notice: ViewNotice, cx: &mut Context<Self>) {
+        if !notice.is_error() {
+            let shown = notice.clone();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(INFO_NOTICE_TIME).await;
+                let _ = this.update(cx, |v, cx| {
+                    if v.local_notice.as_ref() == Some(&shown) {
+                        v.local_notice = None;
+                        v.compose();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        self.local_notice = Some(notice);
         self.compose();
         cx.notify();
     }

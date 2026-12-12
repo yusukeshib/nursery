@@ -721,6 +721,78 @@ fn tool_links_in_the_header_open_without_toggling(cx: &mut TestAppContext) {
     );
 }
 
+/// A tool's file path: its context menu downloads the file from the open
+/// session, a click still toggles the block, and a press dragged away
+/// becomes a drag out of the window (none in tests: no AppKit view).
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn a_tool_file_path_downloads_from_its_context_menu(cx: &mut TestAppContext) {
+    use super::Download;
+    use crate::menu::MenuCommand;
+    use gpui_kit::base::test_support::find;
+    use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent};
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    fake.output(&json!({"type": "tool_execution_start", "toolCallId": "c1",
+        "toolName": "read", "args": {"path": "src/a.txt"}}));
+    settle(cx, &view, "the tool", |v, _| {
+        v.data()["current"]["items"]
+            .as_array()
+            .is_some_and(|i| i.iter().any(|i| i["file"] == "src/a.txt"))
+    });
+    redraw(cx, &view);
+    let key = data(cx, &view)["current"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "tool")
+        .unwrap()["key"]
+        .clone();
+    let path = format!("transcript-{key}-tool-summary-prose-text");
+    let at = cx.update(|window, _| {
+        find(window, &[], &path.clone().into())
+            .unwrap_or_else(|| panic!("{path} is drawn"))
+            .bounds()
+            .center()
+    });
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Right,
+        position: at,
+        click_count: 1,
+        ..Default::default()
+    });
+    redraw(cx, &view);
+    view.read_with(cx, |v, _| {
+        let menu = v.context_menu.as_ref().expect("a context menu");
+        assert!(menu.entries.is_empty(), "the app's own menu");
+        match menu.commands.as_slice() {
+            [(label, MenuCommand::Download(Download::File { session, path }))] => {
+                assert_eq!(label, "Download");
+                assert_eq!((session.id.as_str(), path.as_str()), ("s1", "src/a.txt"));
+            }
+            _ => panic!("one Download item"),
+        }
+    });
+    cx.simulate_keystrokes("escape");
+    redraw(cx, &view);
+    // A press, then a move past the slop: the drag starts (and the press
+    // is used up).
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: at,
+        click_count: 1,
+        ..Default::default()
+    });
+    view.read_with(cx, |v, _| assert!(v.pending_drag.is_some()));
+    cx.simulate_event(MouseMoveEvent {
+        position: at + point(px(20.), px(0.)),
+        pressed_button: Some(MouseButton::Left),
+        ..Default::default()
+    });
+    view.read_with(cx, |v, _| assert!(v.pending_drag.is_none()));
+}
+
 /// A `babysit://open` link with `host=local` in the transcript of a
 /// session on another host opens the session on that host: the pi session
 /// there named its own sessions `local`.
@@ -1412,7 +1484,7 @@ fn interrupt_puts_the_queue_back_in_the_composer(cx: &mut TestAppContext) {
     });
     answer(json!([]), json!([]));
     settle(cx, &view, "the notice", |v, _| {
-        v.local_notice.as_deref() == Some("No queued messages to restore")
+        v.local_notice.as_ref().map(|n| n.text()) == Some("No queued messages to restore")
     });
     assert_eq!(input_text(cx, &view, "input"), "three");
 

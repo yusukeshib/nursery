@@ -30,7 +30,7 @@ use crate::style::{
     MONO_FONT, Palette, RADIUS, ROW_HEIGHT, TITLEBAR_HEIGHT, UI_FONT, control_text_size,
     text_metrics, touch,
 };
-use crate::window::{OptionSelect, WindowView};
+use crate::window::{Download, OptionSelect, WindowView};
 
 /// A list state and the items it was last synced to.
 pub type ListSnapshot = (ListState, Rc<Vec<Value>>);
@@ -539,6 +539,70 @@ fn raw_json(
     }
 }
 
+/// A `text` node with a `file` (Mac): `d` (the text's styled box) as
+/// plain text that is not selectable, downloadable (see [`downloadable`]).
+/// With `grow`, an outer box takes the remaining room and only the text is
+/// the file, as with a link.
+fn file_text(
+    id: SharedString,
+    text: String,
+    file: String,
+    d: Div,
+    grow: bool,
+    view: WeakEntity<WindowView>,
+) -> AnyElement {
+    let el = downloadable(
+        d.id(id).min_w_0().child(text),
+        view,
+        Rc::new(move |v: &WindowView| v.session_file(&file)),
+    )
+    .test_support();
+    if grow {
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .child(el)
+            .into_any_element()
+    } else {
+        el.into_any_element()
+    }
+}
+
+/// What an element downloads, asked when it is pressed (the open session
+/// may have changed since it was drawn).
+pub type DownloadOf = Rc<dyn Fn(&WindowView) -> Option<Download>>;
+
+/// Makes `d` downloadable on the Mac: its context menu has Download (to
+/// ~/Downloads), and a press dragged out of the window drops the file
+/// where it lands. Other clicks still reach `d` and what is under it.
+pub fn downloadable(
+    d: Stateful<Div>,
+    view: WeakEntity<WindowView>,
+    of: DownloadOf,
+) -> Stateful<Div> {
+    if cfg!(not(target_os = "macos")) {
+        return d;
+    }
+    let (menu_view, menu_of) = (view.clone(), of.clone());
+    d.on_mouse_down(MouseButton::Right, move |e, _, cx| {
+        cx.stop_propagation();
+        let _ = menu_view.update(cx, |v, cx| {
+            if let Some(d) = menu_of(v) {
+                v.open_download_menu(e.position, d, cx);
+            }
+        });
+    })
+    .on_mouse_down(MouseButton::Left, move |e, _, cx| {
+        let _ = view.update(cx, |v, _| {
+            if let Some(d) = of(v) {
+                v.press_download(e.position, d);
+            }
+        });
+    })
+}
+
 /// The image blocks of a pi content array, each scaled down to the
 /// available width and `max_height`. Clicking one opens it in the preview
 /// sheet.
@@ -570,6 +634,12 @@ fn images(node: &Node, v: &Value, max_height: f32, env: &Env) -> AnyElement {
                         .flex_none()
                         .child(el);
                     if let Some(view) = env.view.clone() {
+                        let dl = image.clone();
+                        d = downloadable(
+                            d,
+                            view.clone(),
+                            Rc::new(move |_| Some(Download::Image(dl.clone()))),
+                        );
                         d = d.cursor_pointer().on_click(move |_, window, cx| {
                             let image = image.clone();
                             let _ =
@@ -775,6 +845,7 @@ fn untemplated(item: &Value, env: &Env, cx: &App) -> AnyElement {
         true,
         false,
         None,
+        None,
         env,
         cx,
     );
@@ -829,6 +900,7 @@ fn text_with(
     truncate: bool,
     grow: bool,
     url: Option<String>,
+    file: Option<String>,
     env: &Env,
     cx: &App,
 ) -> AnyElement {
@@ -887,6 +959,9 @@ fn text_with(
     };
     if let Some(url) = url {
         return link_text(id, text, url, d, grow, env, cx);
+    }
+    if let (Some(file), Some(view), true) = (file, &env.view, cfg!(target_os = "macos")) {
+        return file_text(id, text, file, d, grow, view.clone());
     }
     if grow {
         d = d.flex_1().min_w_0();
@@ -1635,6 +1710,10 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 .as_deref()
                 .map(|u| env.text(u))
                 .filter(|u| !u.is_empty()),
+            p.file
+                .as_deref()
+                .map(|f| env.text(f))
+                .filter(|f| !f.trim().is_empty()),
             env,
             cx,
         ),

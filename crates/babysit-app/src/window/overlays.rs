@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::WindowView;
 use super::layout::{collect, sheet_focus, shown_sheets};
-use crate::menu::{self, ContextMenuState};
+use crate::menu::{self, ContextMenuState, MenuCommand};
 
 impl WindowView {
     /// Opens the new-session sheet for `host` (`$.view.new_session`).
@@ -126,8 +126,42 @@ impl WindowView {
             entries,
             item,
             highlighted: None,
+            commands: Vec::new(),
         });
         cx.notify();
+    }
+
+    /// Opens the app's own menu at `at`: `commands` alone.
+    pub fn open_command_menu(
+        &mut self,
+        at: Point<Pixels>,
+        commands: Vec<(String, MenuCommand)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some(ContextMenuState {
+            at,
+            corner: gpui::Anchor::TopLeft,
+            entries: Vec::new(),
+            item: None,
+            highlighted: None,
+            commands,
+        });
+        cx.notify();
+    }
+
+    /// Runs the menu item's `command` (`item`: the template item a
+    /// definition's action runs with).
+    pub fn run_menu_command(
+        &mut self,
+        command: &MenuCommand,
+        item: Option<&Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            MenuCommand::Action(a) => self.run_action(a, None, item, window, cx),
+            MenuCommand::Download(d) => self.download(d.clone(), cx),
+        }
     }
 
     pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
@@ -182,7 +216,7 @@ impl WindowView {
                 });
                 self.close_context_menu(cx);
                 if let Some((a, item)) = chosen {
-                    self.run_action(&a, None, item.as_deref(), window, cx);
+                    self.run_menu_command(&a, item.as_deref(), window, cx);
                 }
             }
             "escape" => self.close_context_menu(cx),

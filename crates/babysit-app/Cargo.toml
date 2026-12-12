@@ -34,6 +34,15 @@ gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "38686fcff7d9
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 clap = { version = "4", features = ["derive"] }
 
+# Dragging files out of the window (AppKit's drag; see src/drag_out.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", features = ["block2", "objc2-uniform-type-identifiers", "NSApplication", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFilePromiseProvider", "NSGraphics", "NSImage", "NSPasteboard", "NSResponder", "NSView", "NSWorkspace"] }
+objc2-foundation = { version = "0.3.2", features = ["block2", "NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSOperation", "NSString", "NSURL"] }
+objc2-uniform-type-identifiers = { version = "0.3.2", features = ["UTType"] }
+raw-window-handle = "0.6"
+
 # The iOS app provides GPUI's platform itself (GPUI Kit leaves it to mobile
 # apps); the same version GPUI Kit's desktop platform uses. Its shaders are
 # compiled at run time, so building needs no Metal toolchain.

@@ -146,7 +146,9 @@ check with `ui check` and `ui render`, which renders recorded data or, with
   kept in line with `$`), `widgets` (textarea and select states and
   their actions), `actions` (running definition actions and handling the
   answers), `overlays` (sheets, context menu), `preview` (the image preview, its
-  zoom and pan), `keys`
+  zoom and pan), `downloads` (images and tool files saved to ~/Downloads
+  or dragged out of the window through `drag_out`, AppKit's drag with
+  file promises), `keys`
   (key bindings and menus), `focus` (the composer's focus), `editing`
   (readline keys, dropped files), `update_offer` (`$.view.update`),
   `history` (the sessions shown, `$.view.history`; pure) and

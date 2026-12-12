@@ -250,6 +250,20 @@ refused.
   still truncates like plain text; with `grow` it takes the remaining
   room, but only the text is the link, so a click beside it reaches what
   is under it (the header toggles). An empty `url` leaves it plain text.
+- **File text** (Mac): a `text` node with a `file` (`{{ path }}`
+  interpolation, e.g. `"file": "{{ item.file }}"`) names a file on the
+  open session's host while the path is not empty. Its context menu has
+  Download, which saves the file to ~/Downloads (`name 2.ext` when
+  `name.ext` is there; `$.view.notice` says how it went), and the text
+  dragged out of the window (to the Finder, the Desktop, ...) is
+  downloaded where it is dropped. A relative path starts at the session's
+  working directory, `~` at the home directory there; the host needs
+  babysit 0.26.0 (`babysit cat`). The text is not selectable; a click
+  still reaches what is under it (a collapsible's header toggles). With
+  `grow` only the text is the file. On iOS it is plain text. A tool item's
+  `item.file` is the `path` or `file_path` argument its summary shows, in
+  full (empty when the summary is something else); the default tool
+  template gives it to its summary.
 - **Tool links**: a tool result (partial or final) may carry links in
   `details.links`, an array of `{"text": string, "url": string}`; entries
   without a non-empty string `text` and `url` are ignored. The latest
@@ -332,6 +346,9 @@ refused.
 - **Images**: clicking an image of an `images` node opens it in the
   window's preview sheet, where a pinch or a double click zooms it (Esc,
   its close button, or a click outside it while not zoomed in closes it).
+  On the Mac an image, in the transcript or the preview, downloads as a
+  file text does (Download in its context menu, to ~/Downloads, or
+  dragged out of the window), named `image-<hash>.<ext>`.
 - **Roles, not values**: appearance is chosen by role names (text `style`,
   `surface`, `tint`, button and textarea variants, `symbol`); see
   [design.md](design.md). There are no colors or font sizes in a definition.

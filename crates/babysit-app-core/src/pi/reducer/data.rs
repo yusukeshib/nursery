@@ -136,6 +136,10 @@ pub struct ToolItemData<'a> {
     /// field to show), not text to read (a description, path, query or
     /// URL): the default definition shows it monospaced.
     summary_is_code: bool,
+    /// The path of the file the summary names (a `path` or `file_path`
+    /// argument, in full; empty when the summary is something else). A
+    /// `text` node's `file` makes it downloadable (see ui-definition.md).
+    file: &'a str,
     /// The purpose the call states in a `description` argument (any
     /// tool's), trimmed; empty when none. A described call has no
     /// collapsed preview: collapsed, it is the header alone.
@@ -788,7 +792,11 @@ impl ToolItem {
             None
         };
         let tool_kind = tool_kind(&self.tool_name);
-        let (summary, summary_is_code) = tool_summary(&self.args, &self.args_stream);
+        let Summary {
+            text: summary,
+            is_code: summary_is_code,
+            file,
+        } = tool_summary(&self.args, &self.args_stream);
         let diff = edit_diff(&self.args);
         let preview = tool_preview(&self.tool_name, &self.args, &result_text, self.is_error);
         ToolItemData {
@@ -800,6 +808,7 @@ impl ToolItem {
             args_text: cap_lines(&args_text, 200, 20_000),
             summary,
             summary_is_code,
+            file,
             description: tool_description(&self.args).unwrap_or(""),
             links: &self.links,
             has_links: !self.links.is_empty(),
@@ -910,14 +919,25 @@ pub(super) fn cap_lines(s: &str, max_lines: usize, max_chars: usize) -> String {
     out
 }
 
+/// A tool call's one-line summary (see [`tool_summary`]).
+struct Summary<'a> {
+    text: String,
+    /// See `ToolItemData::summary_is_code`.
+    is_code: bool,
+    /// See `ToolItemData::file`.
+    file: &'a str,
+}
+
 /// A one-line description of a tool call from its arguments: the
 /// description it states (see [`tool_description`]), else its command,
 /// path, pattern, ...
-/// A tool call's one-line summary, and whether it is code (see
-/// `ToolItemData::summary_is_code`).
-fn tool_summary(args: &Value, stream: &str) -> (String, bool) {
+fn tool_summary<'a>(args: &'a Value, stream: &str) -> Summary<'a> {
     if let Some(d) = tool_description(args) {
-        return (one_line(d, 120), false);
+        return Summary {
+            text: one_line(d, 120),
+            is_code: false,
+            file: "",
+        };
     }
     /// The fields a summary comes from, in order, and whether each is code.
     const KEYS: &[(&str, bool)] = &[
@@ -929,17 +949,26 @@ fn tool_summary(args: &Value, stream: &str) -> (String, bool) {
         ("url", false),
         ("description", false),
     ];
-    let (s, code) = match args {
+    /// The fields that name a file.
+    const FILE_KEYS: &[&str] = &["path", "file_path"];
+    let (s, is_code, file) = match args {
         Value::Object(o) => KEYS
             .iter()
-            .find_map(|(k, code)| o.get(*k).and_then(Value::as_str).map(|v| (v, *code)))
-            .or_else(|| o.values().find_map(Value::as_str).map(|v| (v, true)))
-            .map(|(v, code)| (v.to_owned(), code))
-            .unwrap_or_else(|| (args.to_string(), true)),
-        Value::Null => (stream.to_owned(), true),
-        other => (other.to_string(), true),
+            .find_map(|(k, code)| {
+                let v = o.get(*k).and_then(Value::as_str)?;
+                Some((v, *code, FILE_KEYS.contains(k).then_some(v)))
+            })
+            .or_else(|| o.values().find_map(Value::as_str).map(|v| (v, true, None)))
+            .map(|(v, code, file)| (v.to_owned(), code, file))
+            .unwrap_or_else(|| (args.to_string(), true, None)),
+        Value::Null => (stream.to_owned(), true, None),
+        other => (other.to_string(), true, None),
     };
-    (one_line(&s, 120), code)
+    Summary {
+        text: one_line(&s, 120),
+        is_code,
+        file: file.map(str::trim).unwrap_or(""),
+    }
 }
 
 pub(super) fn format_duration(ms: u64) -> String {

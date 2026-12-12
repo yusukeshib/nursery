@@ -1076,6 +1076,9 @@ impl Checker {
                 if let Some(u) = &t.url {
                     self.template_string(&format!("{p}/url"), u, ctx);
                 }
+                if let Some(f) = &t.file {
+                    self.template_string(&format!("{p}/file"), f, ctx);
+                }
                 NodeKind::Text(t)
             }
             "icon" => NodeKind::Icon(self.props(p, &ty, &props)?),

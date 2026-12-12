@@ -156,7 +156,10 @@ skipped.
   8x; a double click or double tap toggles 2.5x at that point; a scroll
   (one finger on a touch screen) moves it while zoomed in, never past its
   edges. Esc or the close button closes it, and so does a click outside
-  the image unless it is zoomed in.
+  the image unless it is zoomed in. On the Mac an image, and a file path a tool
+  names, has Download in its context menu (to ~/Downloads, as Safari
+  saves) and can be dragged out of the window to the Finder, where the
+  file is downloaded from the session's host once it is dropped.
 - **Read-only sessions look like the ones the app controls**: a pi
   subagent (driven by its parent) has the same header (its kind reads
   `pi`), transcript, extension widgets, status line and dialog cards, each

@@ -715,6 +715,9 @@ fn described_tool_calls_show_the_description_alone() {
         .map(|v| v["summary_is_code"].as_bool().unwrap())
         .collect();
     assert_eq!(code, [false, true, true, true, false, false, false]);
+    // A path summary names its file; other summaries name none.
+    let files: Vec<&str> = tools.iter().map(|v| v["file"].as_str().unwrap()).collect();
+    assert_eq!(files, ["", "", "", "", "a.txt", "a.txt", "a.txt"]);
     // The described call keeps its arguments and result for the body.
     assert!(tools[0]["args_text"].as_str().unwrap().contains("make all"));
     assert!(

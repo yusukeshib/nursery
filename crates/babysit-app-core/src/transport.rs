@@ -58,6 +58,12 @@ pub(crate) mod args {
         owned(&["screenshot", "-s", &s.id, "--format", "json"])
     }
 
+    /// `babysit cat` (0.26.0): a relative `path` starts at the session's
+    /// working directory. `--` keeps a path that starts with `-` a path.
+    pub fn cat(s: &SessionRef, path: &str) -> Vec<String> {
+        owned(&["cat", "-s", &s.id, "--", path])
+    }
+
     pub fn list() -> Vec<String> {
         owned(&["list", "--json"])
     }
@@ -408,6 +414,15 @@ pub trait Transport: Send + Sync + 'static {
     fn log(&self, session: &SessionRef, since: u64, follow: bool) -> Result<LogStream>;
     /// The session's current rendered terminal screen.
     fn screenshot(&self, session: &SessionRef) -> impl Future<Output = Result<Screen>> + Send;
+    /// The bytes of the file at `path` on the session's host (`babysit
+    /// cat`, babysit 0.26.0): `~` is that host's home directory and a
+    /// relative path starts at the session's working directory. The file
+    /// is complete only when [`StreamGuard::finish`] succeeds; an older
+    /// babysit fails there with a usage error ([`ProcessFailed`]).
+    fn read_file(&self, session: &SessionRef, path: &str) -> Result<LogStream> {
+        let _ = path;
+        bail!("no files on {}", session.host)
+    }
     /// `babysit events` of `host`: `hello`, a snapshot of its sessions, then
     /// their changes, as JSON lines (see [`crate::watch`]). A transport
     /// without events fails here, and a host whose babysit rejects the
@@ -460,6 +475,7 @@ trait DynTransport: Send + Sync + 'static {
     fn dyn_status<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, SessionStatus>;
     fn dyn_attach(&self, session: &SessionRef, since: u64) -> Result<Attachment>;
     fn dyn_log(&self, session: &SessionRef, since: u64, follow: bool) -> Result<LogStream>;
+    fn dyn_read_file(&self, session: &SessionRef, path: &str) -> Result<LogStream>;
     fn dyn_events(&self, host: &str) -> Result<LogStream>;
     fn dyn_screenshot<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, Screen>;
     fn dyn_list<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Vec<SessionInfo>>;
@@ -484,6 +500,9 @@ impl<T: Transport> DynTransport for T {
     }
     fn dyn_log(&self, session: &SessionRef, since: u64, follow: bool) -> Result<LogStream> {
         self.log(session, since, follow)
+    }
+    fn dyn_read_file(&self, session: &SessionRef, path: &str) -> Result<LogStream> {
+        self.read_file(session, path)
     }
     fn dyn_events(&self, host: &str) -> Result<LogStream> {
         self.events(host)
@@ -543,6 +562,9 @@ impl Transport for SharedTransport {
     }
     fn log(&self, session: &SessionRef, since: u64, follow: bool) -> Result<LogStream> {
         self.0.dyn_log(session, since, follow)
+    }
+    fn read_file(&self, session: &SessionRef, path: &str) -> Result<LogStream> {
+        self.0.dyn_read_file(session, path)
     }
     fn events(&self, host: &str) -> Result<LogStream> {
         self.0.dyn_events(host)
@@ -1000,6 +1022,16 @@ impl Transport for CliTransport {
             // session.
             .stdin(Stdio::null());
         let (reader, _, guard) = self.spawn_stream(&mut c, "log")?;
+        Ok(LogStream {
+            reader,
+            guard: Box::new(guard),
+        })
+    }
+
+    fn read_file(&self, session: &SessionRef, path: &str) -> Result<LogStream> {
+        let mut c = self.command(&session.host);
+        c.args(args::cat(session, path)).stdin(Stdio::null());
+        let (reader, _, guard) = self.spawn_stream(&mut c, "cat")?;
         Ok(LogStream {
             reader,
             guard: Box::new(guard),

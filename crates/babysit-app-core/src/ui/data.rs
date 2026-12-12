@@ -159,14 +159,31 @@ pub struct HistoryData {
 /// `$.view.notice`, shaped as `$.deck.notice`.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct ViewNotice {
-    /// Always `error`.
+    /// `error` or `info`.
     level: String,
-    /// Always true.
+    /// `level` is error.
     error: bool,
     text: String,
 }
 
 impl ViewNotice {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.error
+    }
+
+    /// An informational notice saying `text` (a download finished).
+    pub fn info(text: impl Into<String>) -> Self {
+        ViewNotice {
+            level: "info".into(),
+            error: false,
+            text: text.into(),
+        }
+    }
+
     /// An error notice saying `text`.
     pub fn error(text: impl Into<String>) -> Self {
         ViewNotice {
