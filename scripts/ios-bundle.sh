@@ -59,6 +59,19 @@ else
   security cms -D -i "$profile" > "$entitlements.full"
   /usr/libexec/PlistBuddy -x -c 'Print :Entitlements' "$entitlements.full" > "$entitlements"
   rm -f "$entitlements.full"
+  # A wildcard profile (`TEAM.*`) signs this app as `TEAM.<bundle id>`.
+  bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
+  app_id=$(/usr/libexec/PlistBuddy -c 'Print :application-identifier' "$entitlements")
+  case "$app_id" in
+    *'*')
+      app_id="${app_id%\*}$bundle_id"
+      /usr/libexec/PlistBuddy -c "Set :application-identifier $app_id" "$entitlements"
+      ;;
+  esac
+  case "$app_id" in
+    *".$bundle_id") ;;
+    *) echo "the profile is for $app_id, not $bundle_id" >&2; exit 1 ;;
+  esac
   codesign --force --sign "$identity" --entitlements "$entitlements" "$app"
 fi
 echo "$app"
