@@ -172,16 +172,25 @@ xcrun simctl launch booted dev.yusukeshib.babysit.ios
 # dev.yusukeshib.babysit.ios that lists the device.
 scripts/ios-bundle.sh device "Apple Development: …" path/to/profile.mobileprovision
 xcrun devicectl device install app --device <id> target/ios/device/babysit.app
+
+# TestFlight: an Apple Distribution identity and an App Store profile for
+# dev.yusukeshib.babysit.ios; every upload gets a new build number (BUILD,
+# default the UTC time).
+scripts/ios-bundle.sh appstore "Apple Distribution: …" path/to/appstore.mobileprovision
+xcrun altool --upload-app -t ios -f target/ios/babysit.ipa \
+  --apiKey KEY_ID --apiIssuer ISSUER_ID   # key in ~/.appstoreconnect/private_keys/
 ```
+
+The app icon is `ios/Assets.xcassets` (compiled with `actool` for every kind).
 
 CI (`.github/workflows/ios.yml`, macOS) runs clippy for `aarch64-apple-ios` and builds the simulator bundle when the app's sources change.
 
 The simulator uses this Mac's network, so the Mac's Tailscale reaches the
-hosts. At first the app has no host: add one with Add Host… (or the globe
-button), as `ts://<name>` or `<name>`. One host is enough: the others it
-knows are found through it. On an iPhone the list and a session take turns
-(the back button or the edge swipe returns to the list); a session's
-"⋯" menu has Rename, Stop and the color tags. Back in the foreground, the
+hosts. At first the app has no host: add one with + > Hosts…, as
+`ts://<name>` or `<name>`. One host is enough: the others it knows are
+found through it. On an iPhone the list and a session take turns (the back
+button or the edge swipe returns to the list). The iOS app is a limited
+edition: it has no Rename, Stop, color tags or interrupt. Back in the foreground, the
 app connects again at once. The fonts embedded for iOS (`ios/fonts`) are Noto Sans and
 Noto Sans Mono, under the SIL Open Font License.
 
