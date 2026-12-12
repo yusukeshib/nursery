@@ -843,9 +843,9 @@
         "id": "notice",
         "type": "row",
         "children": [
-          { "id": "notice-error", "type": "text", "text": "{{ item.text }}", "style": "code_error", "grow": true, "visible": "item.is_error" },
-          { "id": "notice-warning", "type": "text", "text": "{{ item.text }}", "style": "code", "tint": "orange", "grow": true, "visible": "item.is_warning" },
-          { "id": "notice-info", "type": "text", "text": "{{ item.text }}", "style": "code_tertiary", "grow": true, "visible": "item.is_info" }
+          { "id": "notice-error", "type": "text", "text": "{{ item.text }}", "style": "error", "grow": true, "visible": "item.is_error" },
+          { "id": "notice-warning", "type": "text", "text": "{{ item.text }}", "style": "body", "tint": "orange", "grow": true, "visible": "item.is_warning" },
+          { "id": "notice-info", "type": "text", "text": "{{ item.text }}", "style": "secondary", "grow": true, "visible": "item.is_info" }
         ]
       }
     },
