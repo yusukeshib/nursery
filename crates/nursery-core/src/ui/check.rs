@@ -227,6 +227,22 @@ impl Checker {
                     "a menu entry is one of: `label` (an item), `header`, `separator` or `tag`",
                     None,
                 );
+            } else if e.separator || e.header.is_some() {
+                // What only items use (a header repeats per `for_each`
+                // element; a separator does not).
+                let what = if e.separator { "separator" } else { "header" };
+                let ignored = [
+                    ("action", e.action.is_some()),
+                    ("checked", e.checked.is_some()),
+                    ("for_each", e.separator && e.for_each.is_some()),
+                ];
+                for (k, _) in ignored.into_iter().filter(|(_, set)| *set) {
+                    self.warning(
+                        &format!("{ep}/{k}"),
+                        format!("a `{what}` entry ignores `{k}`"),
+                        Some("`action` and `checked` on a `label` entry".into()),
+                    );
+                }
             }
             if let Some(f) = &e.for_each {
                 self.list_path(&format!("{ep}/for_each"), f, ctx, false);
@@ -520,6 +536,17 @@ impl Checker {
             );
         }
         self.context_defaults(ptr, spec, ctx, by);
+        if let ActionSpec::ToggleFilter {
+            field: crate::filter::FilterField::RunningOnly,
+            value: Some(_),
+        } = spec
+        {
+            self.warning(
+                &format!("{ptr}/value"),
+                "toggle_filter flips `running_only`; its `value` is ignored",
+                Some("no `value` (set_filter sets one)".into()),
+            );
+        }
         for p in spec.problems() {
             let at = match p.arg {
                 Some(arg) => format!("{ptr}/{arg}"),
@@ -961,6 +988,13 @@ impl Checker {
                 if let Some(cond) = &c.hidden {
                     self.condition(&format!("{p}/hidden"), cond, ctx);
                 }
+                if c.wrap && ty != "row" {
+                    self.warning(
+                        &format!("{p}/wrap"),
+                        format!("`wrap` applies to `row` only; a `{ty}` does not wrap"),
+                        Some("a row".into()),
+                    );
+                }
                 for (key, set) in [("hidden", c.hidden.is_some()), ("overlay", c.overlay)] {
                     if set && ty == "scroll" {
                         self.error(
@@ -1118,6 +1152,21 @@ impl Checker {
                 let t: CollapsibleProps = self.props(p, &ty, &props)?;
                 if let Some(o) = &t.open {
                     self.condition(&format!("{p}/open"), o, ctx);
+                }
+                // The children after the header: the first `preview` show
+                // while closed, the others while open.
+                let body = children.len().saturating_sub(1);
+                if let Some(n) = t.preview.filter(|&n| n > 0 && n as usize >= body) {
+                    self.warning(
+                        &format!("{p}/preview"),
+                        format!(
+                            "preview {n} takes every one of the {body} children after the header: opened, it shows nothing"
+                        ),
+                        Some(format!(
+                            "a preview of at most {} children",
+                            body.saturating_sub(1)
+                        )),
+                    );
                 }
                 if !obj
                     .get("children")
@@ -2182,6 +2231,68 @@ mod tests {
             ),
         ];
         assert_eq!(found, expected.map(|(p, m)| (p.to_owned(), m.to_owned())));
+    }
+
+    #[test]
+    fn props_without_effect_are_warnings() {
+        let warnings = |children: &str| -> Vec<String> {
+            let text = format!(
+                r#"{{"version": 1, "layout": {{"id": "root", "type": "column", "children": [{children}]}}}}"#
+            );
+            let c = check(&text);
+            assert!(c.ok(), "{:#?}", c.issues);
+            c.issues
+                .into_iter()
+                .map(|i| {
+                    assert_eq!(i.severity, Severity::Warning, "{i:?}");
+                    i.pointer
+                })
+                .collect()
+        };
+        // Menu entries that are not items.
+        assert_eq!(
+            warnings(
+                r#"{"id": "m", "type": "menu_button", "icon": "filter", "items": [
+                    {"separator": true, "action": "cancel_stop", "checked": "$.deck.busy", "for_each": "$.hosts"},
+                    {"header": "{{ item }}", "for_each": "$.hosts", "action": "cancel_stop"},
+                    {"label": "x", "action": "cancel_stop", "checked": "$.deck.busy"}
+                ]}"#
+            ),
+            [
+                "/layout/children/0/items/0/action",
+                "/layout/children/0/items/0/checked",
+                "/layout/children/0/items/0/for_each",
+                "/layout/children/0/items/1/action",
+            ]
+        );
+        // Only rows wrap.
+        assert_eq!(
+            warnings(
+                r#"{"id": "a", "type": "column", "wrap": true}, {"id": "b", "type": "scroll", "wrap": true},
+                   {"id": "c", "type": "row", "wrap": true}"#
+            ),
+            ["/layout/children/0/wrap", "/layout/children/1/wrap"]
+        );
+        // A preview of every child after the header leaves nothing to open.
+        let collapsible = |preview: u32| {
+            format!(
+                r#"{{"id": "c", "type": "collapsible", "preview": {preview}, "children": [
+                    {{"id": "h", "type": "text", "text": "h"}},
+                    {{"id": "p", "type": "text", "text": "p"}},
+                    {{"id": "b", "type": "text", "text": "b"}}
+                ]}}"#
+            )
+        };
+        assert!(warnings(&collapsible(1)).is_empty());
+        assert_eq!(warnings(&collapsible(2)), ["/layout/children/0/preview"]);
+        // running_only is flipped, not set.
+        assert_eq!(
+            warnings(
+                r#"{"id": "t", "type": "button", "label": "t",
+                    "action": {"name": "toggle_filter", "field": "running_only", "value": "true"}}"#
+            ),
+            ["/layout/children/0/action/value"]
+        );
     }
 
     #[test]

@@ -447,4 +447,9 @@ refused.
   built-in definition reads no optional field but those images. `ui check`
   accepts such definitions; with them, the fields are there.
 - An unknown node or action is a warning: it renders as a placeholder and
-  the rest of the UI keeps working.
+  the rest of the UI keeps working. So is a prop or argument that has no
+  effect: `action` or `checked` on a menu's `separator` or `header`
+  entry (and `for_each` on a separator), `wrap` on a `column` or
+  `scroll` (only rows wrap), a collapsible's `preview` that takes every
+  child after the header (opened, it would show nothing), and a `value`
+  on `toggle_filter` of `running_only` (which is flipped).
