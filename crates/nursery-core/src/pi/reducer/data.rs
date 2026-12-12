@@ -196,10 +196,10 @@ pub struct ToolItemData<'a> {
     has_diff: bool,
     /// edit: the changes as `- old` / `+ new` lines.
     diff_text: String,
-    /// What the block shows while collapsed, per tool as pi's terminal
-    /// interface does (bash: the last 5 output lines, write: the first 10
-    /// content lines, grep / find / ls: the first 15 / 20 / 20 result
-    /// lines, read and edit: none, others: the first 10; a call with a
+    /// What the block shows while collapsed, per tool mostly as pi's
+    /// terminal interface does (bash: the last 5 output lines, write: the
+    /// first 10 content lines, find / ls: the first 20 result lines, read,
+    /// edit and grep: none, others: the first 10; a call with a
     /// `description`: none; see `reducer::preview`). Empty: none.
     preview_text: String,
     /// `... (N more lines)`, or `... (N earlier lines)` when

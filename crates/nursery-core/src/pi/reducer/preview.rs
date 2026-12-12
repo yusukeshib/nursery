@@ -1,5 +1,5 @@
-//! What a collapsed tool block shows below its header, per tool, as pi's
-//! terminal interface (1.9.0) renders a tool that is not expanded:
+//! What a collapsed tool block shows below its header, per tool, mostly as
+//! pi's terminal interface (1.9.0) renders a tool that is not expanded:
 //!
 //! - `edit`: nothing (pi has no collapsed edit: its diff is always shown).
 //!   The default definition opens an edit block until the user collapses
@@ -7,8 +7,12 @@
 //!   error shows like the fallback.
 //! - `write`: the first 10 lines of the content written.
 //! - `bash`: the last 5 lines of the output, also while it runs.
-//! - `grep`: the first 15 lines of the result; `find` and `ls`: 20.
+//! - `find` and `ls`: the first 20 lines of the result.
 //! - `read`: nothing (images show anyway); an error shows like the fallback.
+//! - `grep`: nothing, unlike pi (which shows the first 15 lines): a search
+//!   result is often that short, so its preview was the whole result and
+//!   collapsing the block hid only the arguments. An error shows like the
+//!   fallback.
 //! - any other tool: the first 10 lines of the result
 //!   (`FALLBACK_PREVIEW_LINES`).
 //!
@@ -25,8 +29,6 @@ use serde_json::Value;
 pub const BASH_LINES: usize = 5;
 /// Lines of `write` content (write.js).
 pub const WRITE_LINES: usize = 10;
-/// Lines of a `grep` result (grep.js).
-pub const GREP_LINES: usize = 15;
 /// Lines of a `find` / `ls` result (find.js, ls.js).
 pub const LIST_LINES: usize = 20;
 /// Lines of any other tool's result (`FALLBACK_PREVIEW_LINES`).
@@ -61,13 +63,12 @@ pub fn tool_preview(name: &str, args: &Value, result: &str, is_error: bool) -> P
         return Preview::default();
     }
     let (source, pick): (&str, Pick) = match name {
-        "edit" | "read" if !is_error => ("", Pick::None),
+        "edit" | "read" | "grep" if !is_error => ("", Pick::None),
         "write" if !is_error => (
             args.get("content").and_then(Value::as_str).unwrap_or(""),
             Pick::Head(WRITE_LINES),
         ),
         "bash" => (result, Pick::Tail(BASH_LINES)),
-        "grep" if !is_error => (result, Pick::Head(GREP_LINES)),
         "find" | "ls" if !is_error => (result, Pick::Head(LIST_LINES)),
         _ => (result, Pick::Head(FALLBACK_LINES)),
     };
@@ -138,9 +139,6 @@ mod tests {
 
     #[test]
     fn listing_tools_show_their_first_lines() {
-        let p = tool_preview("grep", &json!({}), &numbered(40), false);
-        assert_eq!(p.text.lines().count(), 15);
-        assert_eq!(p.hint, "... (25 more lines)");
         for tool in ["find", "ls"] {
             let p = tool_preview(tool, &json!({}), &numbered(40), false);
             assert_eq!(p.text.lines().count(), 20, "{tool}");
@@ -149,8 +147,8 @@ mod tests {
     }
 
     #[test]
-    fn read_and_edit_show_only_the_header_unless_they_fail() {
-        for tool in ["read", "edit"] {
+    fn read_edit_and_grep_show_only_the_header_unless_they_fail() {
+        for tool in ["read", "edit", "grep"] {
             assert_eq!(
                 tool_preview(tool, &json!({}), &numbered(30), false),
                 Preview::default(),
