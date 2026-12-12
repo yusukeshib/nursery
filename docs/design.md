@@ -187,10 +187,10 @@ skipped.
   read-only one adds "The session's owner answers this request." A session row
   whose session waits on a dialog has an orange dot at its end.
 - **Composer**: a text field that grows with its text up to 8 lines, then
-  scrolls. During a run, messages sent steer it; pi queues them, and the
+  scrolls, with no buttons: the keys send and interrupt. During a run, messages sent steer it; pi queues them, and the
   composer lists them above it as pi's terminal interface does
   (`Steering: …`, `Follow-up: …`, then `↳ ⌥↑ to edit all queued
-  messages`). Interrupt (the button, Esc or ⌘.) works as pi's Esc: the
+  messages`). Interrupting (Esc in the composer, or ⌘.) works as pi's Esc: the
   queued messages are taken back (`clear_queue`) before the run is
   aborted, so no new turn starts with them, and they return to the
   composer, before the text it holds, separated by blank lines, the

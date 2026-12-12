@@ -1708,9 +1708,7 @@ fn prompts_are_sent_only_while_connected() {
     let d = deck.data();
     assert_eq!(d["session"]["status"], "connecting");
     assert_eq!(d["session"]["connected"], false);
-    for id in ["input", "send", "steer"] {
-        assert!(disabled(&d, id), "{id} enabled while connecting");
-    }
+    assert!(disabled(&d, "input"), "input enabled while connecting");
     let e = deck
         .act(json!({"name": "send_prompt", "text": "hello"}))
         .unwrap_err();
@@ -1721,9 +1719,7 @@ fn prompts_are_sent_only_while_connected() {
     deck.inject(vec![Update::Reset { messages: vec![] }]);
     let d = deck.data();
     assert_eq!(d["session"]["connected"], true);
-    for id in ["input", "send"] {
-        assert!(!disabled(&d, id), "{id} disabled while live");
-    }
+    assert!(!disabled(&d, "input"), "input disabled while live");
     // Abort is shown only while there is a run to abort.
     assert_eq!(d["session"]["can_abort"], false);
     // An empty prompt is not sent.
@@ -1752,7 +1748,7 @@ fn prompts_are_sent_only_while_connected() {
     deck.inject(vec![line(json!({"type": "agent_start"}))]);
     let d = deck.data();
     assert_eq!(d["session"]["can_abort"], true);
-    assert!(!disabled(&d, "steer"));
+    assert!(!disabled(&d, "input"));
     // While streaming a prompt steers.
     deck.act(json!({"name": "send_prompt", "text": "faster"}))
         .unwrap();
@@ -1769,9 +1765,7 @@ fn prompts_are_sent_only_while_connected() {
     assert_eq!(d["session"]["status"], "reconnecting");
     assert_eq!(d["session"]["reconnect_offset"], 4242);
     assert_eq!(d["session"]["status_text"], "reconnecting from offset 4242");
-    for id in ["input", "steer"] {
-        assert!(disabled(&d, id), "{id} enabled while reconnecting");
-    }
+    assert!(disabled(&d, "input"), "input enabled while reconnecting");
     // It still runs: the composer stays (disabled).
     assert_composer(&d, true);
     // Refused at once, with the reason in the transcript; never queued.
@@ -4247,8 +4241,6 @@ fn a_read_only_session_has_the_data_of_a_deck_session() {
             "queue-hint",
             "composer",
             "input",
-            "composer-buttons",
-            "send",
             "read-only-note",
             "read-only-kind",
             "read-only-pi",
