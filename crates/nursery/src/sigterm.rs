@@ -31,13 +31,13 @@ extern "C" fn on_signal(_: libc::c_int) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 unsafe fn errno_location() -> *mut libc::c_int {
     // SAFETY: the calling thread's errno.
     unsafe { libc::__error() }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 unsafe fn errno_location() -> *mut libc::c_int {
     // SAFETY: the calling thread's errno.
     unsafe { libc::__errno_location() }

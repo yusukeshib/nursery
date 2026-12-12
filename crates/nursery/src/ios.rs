@@ -1,0 +1,85 @@
+//! The iOS app: the same window, engine and UI definition as the Mac app,
+//! on the tailnet transport.
+//!
+//! iOS cannot start processes, so there is no `babysit` CLI, no updater,
+//! no login-shell `PATH` and no SIGTERM handling. Sessions are read from
+//! `babysit serve` on tailnet hosts through the iOS Tailscale app
+//! ([`TailnetTransport`]); the hosts to start from are added in the app
+//! (`add_host`). There is one full-screen window, so no window bounds are
+//! kept. The definition is the built-in one unless the app's configuration
+//! directory holds a `ui.json`, read at start.
+
+use gpui_kit::*;
+use nursery_core::engine::{Engine, StateFile};
+use nursery_core::link;
+use nursery_core::transport::{SharedTransport, TailnetTransport};
+
+use crate::definition::{self, DefinitionStore};
+use crate::style;
+use crate::window::{self, WindowView};
+
+pub fn run() {
+    let store = DefinitionStore::load(definition::default_definition_path(), true);
+    if !store.errors.is_empty() {
+        eprintln!(
+            "nursery: {} has errors; using the built-in default",
+            store.path.display()
+        );
+    }
+    let platform = gpui_platform::current_platform(false);
+    let app = gpui::Application::with_platform(platform).with_assets(gpui_kit::assets::Assets);
+    // `babysit://` links (the bundle declares the scheme), held until the
+    // window exists.
+    let (url_tx, mut url_rx) = futures::channel::mpsc::unbounded::<String>();
+    app.on_open_urls(move |urls| {
+        for url in urls {
+            let _ = url_tx.unbounded_send(url);
+        }
+    });
+    app.run(move |cx| {
+        // Before GPUI Kit's init, whose theme probes the monospace font.
+        style::load_fonts(cx);
+        gpui_kit::init(cx);
+        window::bind_keys(cx);
+        let transport = SharedTransport::new(TailnetTransport::new());
+        let first = store.definition.clone();
+        let first_errors = store.errors.clone();
+        let opening = gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+            cx.new(|cx| {
+                let state = definition::config_dir().join("state.json");
+                let engine = Engine::spawn(transport, Some(StateFile::read_write(state)));
+                let mut v = WindowView::new(first, Some(engine), window, cx);
+                if !first_errors.is_empty() {
+                    v.set_ui_errors(first_errors, cx);
+                }
+                v.restore_session(cx);
+                v
+            })
+        });
+        cx.spawn(async move |cx| {
+            use futures::StreamExt as _;
+            let (handle, view) = opening.await?;
+            // A link from outside: `local` is no host here, so it is
+            // reported as not found.
+            while let Some(url) = url_rx.next().await {
+                let session = match link::parse(&url) {
+                    Ok(link::Link::Open(session)) => session,
+                    Err(e) => {
+                        eprintln!("nursery: ignoring URL {url}: {e}");
+                        continue;
+                    }
+                };
+                let view = view.clone();
+                let opened = cx.update_window(handle, move |_, _, cx| {
+                    view.update(cx, |v, cx| v.open_link(session, false, cx));
+                });
+                if opened.is_err() {
+                    break;
+                }
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}

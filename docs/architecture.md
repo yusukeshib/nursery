@@ -111,7 +111,12 @@ check with `ui check` and `ui render`, which renders recorded data or, with
     `go_forward` through the window's history). A definition's action prop is an
     `ActionProp`: the parsed action, or the JSON as written when it does
     not parse, so `ui check` can say why.
-- **`crates/nursery`**: the GPUI app. The window holds only view state
+- **`crates/nursery`**: the GPUI app. `main.rs` starts `desktop` (the
+  command line, the window on `CliTransport`, the updater, SIGTERM, window
+  bounds) or, on iOS, `ios` (one window on `TailnetTransport`, the platform
+  from `gpui_platform`, embedded fonts because GPUI's iOS text system loads
+  no installed font but the system UI font; no command line, updater or
+  processes). The desktop parts stay compiled on iOS, unused. The window holds only view state
   (scroll, expanded blocks, focus, hover, draft text, the New Session and
   Rename sheets, its notice, the app update, the history of sessions it
   showed: every change of the header's session is a visit, and
