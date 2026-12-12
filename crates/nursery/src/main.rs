@@ -243,7 +243,7 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
         eprintln!(
             "nursery: {} has errors; using the built-in default (see {})",
             store.path.display(),
-            definition::status_path().display()
+            store.status_path().display()
         );
     }
     let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
@@ -316,7 +316,7 @@ fn run_window(preselect: Option<SessionRef>, ui_path: Option<PathBuf>) {
                     // resizable containers for the next start.
                     v.keep_window_state(window_path, saved_widths);
                     cx.observe_window_bounds(window, |v: &mut WindowView, window, cx| {
-                        v.save_window_state(window, cx);
+                        v.window_bounds_changed(window, cx);
                     })
                     .detach();
                     v

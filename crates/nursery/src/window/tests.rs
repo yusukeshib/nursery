@@ -2649,3 +2649,418 @@ fn a_read_only_session_looks_like_a_deck_session(cx: &mut TestAppContext) {
     assert_eq!(same(&deck), same(&sub));
     assert!(deck.iter().any(|(n, _)| n == "assistant"));
 }
+
+/// A window without an engine, on `definition` (the built-in one when
+/// `None`).
+fn bare_window(
+    cx: &mut TestAppContext,
+    definition: Option<nursery_core::ui::Definition>,
+) -> (Entity<WindowView>, &mut VisualTestContext) {
+    cx.update(gpui_kit::init);
+    let definition = definition.unwrap_or_else(crate::definition::builtin);
+    cx.add_window_view(|window, cx| WindowView::new(definition, None, window, cx))
+}
+
+/// Applies engine events as if they came from the engine.
+fn events(
+    cx: &mut VisualTestContext,
+    view: &Entity<WindowView>,
+    events: Vec<nursery_core::engine::Event>,
+) {
+    cx.update(|window, cx| view.update(cx, |v, cx| v.apply_events(events, window, cx)));
+}
+
+fn snapshot(data: Value, session: &str) -> nursery_core::engine::Event {
+    let header = nursery_core::engine::SessionHeader {
+        session: Some(SessionRef::new("local", session)),
+        ..Default::default()
+    };
+    nursery_core::engine::Event::Snapshot {
+        rev: 1,
+        data,
+        header,
+    }
+}
+
+fn patch(
+    ops: Vec<nursery_core::engine::Op>,
+    session: &str,
+    prepended: i64,
+) -> nursery_core::engine::Event {
+    let header = nursery_core::engine::SessionHeader {
+        session: Some(SessionRef::new("local", session)),
+        prepended,
+        ..Default::default()
+    };
+    nursery_core::engine::Event::Patch {
+        rev: 2,
+        ops,
+        header,
+    }
+}
+
+fn splice(path: &str, start: usize, delete: usize, insert: Vec<Value>) -> nursery_core::engine::Op {
+    nursery_core::engine::Op::Splice {
+        path: path.into(),
+        start,
+        delete,
+        insert,
+    }
+}
+
+fn rows(keys: std::ops::Range<u64>, text: &str) -> Vec<Value> {
+    keys.map(|k| json!({"key": k, "kind": "raw", "text": format!("{text}{k}")}))
+        .collect()
+}
+
+fn scroll(cx: &mut VisualTestContext, view: &Entity<WindowView>, list: &str, ix: usize, y: f32) {
+    view.read_with(cx, |v, _| {
+        v.lists[list].state.scroll_to(gpui_kit::ListOffset {
+            item_ix: ix,
+            offset_in_item: gpui_kit::px(y),
+        })
+    });
+}
+
+fn scroll_top(cx: &mut VisualTestContext, view: &Entity<WindowView>, list: &str) -> (usize, f32) {
+    view.read_with(cx, |v, _| {
+        let top = v.lists[list].state.logical_scroll_top();
+        (top.item_ix, f32::from(top.offset_in_item))
+    })
+}
+
+/// The transcript keeps showing what it showed while items come and go
+/// around it; earlier output loaded above keeps the reading position
+/// (`$.current.prepended`), also on the `earlier` row, which stays first.
+#[gpui_kit::test]
+fn the_transcript_keeps_its_position(cx: &mut TestAppContext) {
+    let (view, cx) = bare_window(cx, None);
+    let earlier = |loading: bool| json!({"key": "earlier", "kind": "earlier", "loading": loading});
+    let mut items = vec![earlier(true)];
+    items.extend(rows(0..300, "t"));
+    events(
+        cx,
+        &view,
+        vec![snapshot(
+            json!({"sessions": [], "current": {"items": items}}),
+            "s1",
+        )],
+    );
+    // An item below goes (an info notice replaced): nothing moves.
+    scroll(cx, &view, "transcript", 100, 3.);
+    events(
+        cx,
+        &view,
+        vec![patch(
+            vec![splice("/current/items", 250, 1, vec![])],
+            "s1",
+            0,
+        )],
+    );
+    assert_eq!(scroll_top(cx, &view, "transcript"), (100, 3.));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.list_item_count("transcript")),
+        300
+    );
+
+    // Earlier output: five items below the `earlier` row.
+    let mut loaded = vec![earlier(false)];
+    loaded.extend(rows(1000..1005, "e"));
+    events(
+        cx,
+        &view,
+        vec![patch(
+            vec![splice("/current/items", 0, 1, loaded.clone())],
+            "s1",
+            5,
+        )],
+    );
+    assert_eq!(scroll_top(cx, &view, "transcript"), (105, 3.));
+    // Shown from the `earlier` row: the items that were below it stay where
+    // they were.
+    scroll(cx, &view, "transcript", 0, 7.);
+    let mut more = vec![earlier(false)];
+    more.extend(rows(2000..2003, "e"));
+    events(
+        cx,
+        &view,
+        vec![patch(vec![splice("/current/items", 0, 1, more)], "s1", 8)],
+    );
+    assert_eq!(scroll_top(cx, &view, "transcript"), (3, 7.));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.list_item_count("transcript"), 308);
+        assert_eq!(
+            *v.lists["transcript"].items,
+            *v.data()["current"]["items"].as_array().unwrap()
+        );
+    });
+}
+
+/// Another session's lists start anew (the transcript at its end, a log
+/// that lost its lines too); the sidebar keeps its place.
+#[gpui_kit::test]
+fn another_session_starts_its_lists_anew(cx: &mut TestAppContext) {
+    let (view, cx) = bare_window(cx, None);
+    let data = json!({"sessions": rows(0..300, "s"), "current": {"items": rows(0..300, "a")},
+        "log": {"lines": rows(0..300, "l")}});
+    events(cx, &view, vec![snapshot(data, "s1")]);
+    scroll(cx, &view, "sessions", 50, 2.);
+    scroll(cx, &view, "transcript", 100, 3.);
+    scroll(cx, &view, "log", 20, 1.);
+    let mut selected = rows(3..4, "s");
+    selected[0]["selected"] = json!(true);
+    events(
+        cx,
+        &view,
+        vec![patch(
+            vec![
+                splice("/sessions", 3, 1, selected),
+                // The other session's items have the same keys.
+                splice("/current/items", 0, 300, rows(0..300, "b")),
+                splice("/log/lines", 0, 300, rows(1000..1300, "m")),
+            ],
+            "s2",
+            0,
+        )],
+    );
+    assert_eq!(scroll_top(cx, &view, "sessions"), (50, 2.));
+    assert_eq!(scroll_top(cx, &view, "transcript"), (300, 0.));
+    assert_eq!(scroll_top(cx, &view, "log"), (300, 0.));
+}
+
+/// A batch with a patch that does not apply and later ones: the lists
+/// follow the data (and the window subscribes again for a snapshot).
+#[gpui_kit::test]
+fn lists_follow_the_data_after_a_bad_patch_in_a_batch(cx: &mut TestAppContext) {
+    let (view, cx) = bare_window(cx, None);
+    events(
+        cx,
+        &view,
+        vec![snapshot(json!({"sessions": rows(0..3, "s")}), "s1")],
+    );
+    events(
+        cx,
+        &view,
+        vec![
+            patch(vec![splice("/sessions", 7, 1, vec![])], "s1", 0),
+            patch(vec![splice("/sessions", 3, 0, rows(3..5, "s"))], "s1", 0),
+        ],
+    );
+    view.read_with(cx, |v, _| {
+        let data = v.data()["sessions"].as_array().unwrap().clone();
+        assert_eq!(data.len(), 5);
+        assert_eq!(*v.lists["sessions"].items, data);
+        assert_eq!(v.list_item_count("sessions"), 5);
+    });
+}
+
+/// A virtual list's `padding` is above its first item and below its last;
+/// `gap` is between items.
+#[gpui_kit::test]
+fn a_virtual_list_is_padded_at_both_ends(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::find;
+    let definition = nursery_core::ui::check(
+        r#"{"version": 1, "layout": {"id": "root", "type": "column", "grow": true, "children": [
+            {"id": "list", "type": "virtual_list", "items": "$.sessions", "padding": 16, "gap": 12}
+        ]}, "templates": [
+            {"name": "row", "match": {"kind": "raw"}, "layout": {"id": "row", "type": "column",
+             "children": [{"id": "t", "type": "text", "text": "{{ item.text }}"}]}}
+        ]}"#,
+    )
+    .definition
+    .unwrap();
+    let (view, cx) = bare_window(cx, Some(definition));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.show_data(json!({"sessions": rows(0..200, "r")}), window, cx)
+        })
+    });
+    redraw(cx, &view);
+    let row = |cx: &mut VisualTestContext, key: u64| {
+        cx.update(|window, _| {
+            find(window, &[], &format!("list-{key}-row").into())
+                .unwrap_or_else(|| panic!("row {key} is drawn"))
+                .bounds()
+        })
+    };
+    let viewport = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| v.lists["list"].state.viewport_bounds())
+    };
+    // Following its tail: at the end.
+    let (last, before) = (row(cx, 199), row(cx, 198));
+    assert!(viewport(cx).size.height > gpui_kit::px(100.));
+    assert_eq!(viewport(cx).bottom() - last.bottom(), gpui_kit::px(16.));
+    assert_eq!(last.top() - before.bottom(), gpui_kit::px(12.));
+    // At the start.
+    scroll(cx, &view, "list", 0, 0.);
+    redraw(cx, &view);
+    assert_eq!(row(cx, 0).top() - viewport(cx).top(), gpui_kit::px(16.));
+    assert_eq!(row(cx, 1).top() - row(cx, 0).bottom(), gpui_kit::px(12.));
+}
+
+/// A second Return before the engine answered sends nothing more, and
+/// text typed after Return stays once the prompt is written.
+#[gpui_kit::test]
+fn a_prompt_is_sent_once_and_text_typed_after_it_stays(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    live_s1(cx, &view, &fake);
+    let prompts = || {
+        fake.log(|l| {
+            l.writes
+                .iter()
+                .filter(|w| w["type"] == "prompt")
+                .map(|w| w["message"].as_str().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    let answered = |v: &WindowView, _: &App| v.prompts_in_flight.is_empty();
+    // Return twice (or Return and Send) before the answer.
+    set_input(cx, &view, "input", "hello");
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.submit("input", window, cx);
+            v.submit("input", window, cx);
+        })
+    });
+    action(
+        cx,
+        &view,
+        json!({"name": "send_prompt", "input": "input"}),
+        None,
+    );
+    settle(cx, &view, "the answer", answered);
+    assert_eq!(input_text(cx, &view, "input"), "");
+    assert_eq!(prompts(), ["hello"]);
+
+    // The next message typed while the prompt is written stays.
+    set_input(cx, &view, "input", "steer left");
+    cx.update(|window, cx| view.update(cx, |v, cx| v.submit("input", window, cx)));
+    set_input(cx, &view, "input", "steer left\nand then right");
+    settle(cx, &view, "the answer", answered);
+    assert_eq!(input_text(cx, &view, "input"), "and then right");
+    // Text replaced meanwhile is left alone.
+    cx.update(|window, cx| view.update(cx, |v, cx| v.submit("input", window, cx)));
+    set_input(cx, &view, "input", "something else");
+    settle(cx, &view, "the answer", answered);
+    assert_eq!(input_text(cx, &view, "input"), "something else");
+    assert_eq!(prompts(), ["hello", "steer left", "and then right"]);
+}
+
+/// A sheet is modal: with the Rename sheet open, the keys of the window
+/// behind it (a button's `shortcut`, `shortcuts`) do nothing.
+#[gpui_kit::test]
+fn keys_do_not_reach_behind_a_sheet(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    live_s1(cx, &view, &fake);
+    fake.output(&json!({"type": "agent_start"}));
+    settle(cx, &view, "the run", |v, _| {
+        v.data()["session"]["can_abort"] == true
+    });
+    action(
+        cx,
+        &view,
+        json!({"name": "begin_rename", "host": "local", "session": "s1"}),
+        None,
+    );
+    redraw(cx, &view);
+    assert_eq!(data(cx, &view)["view"]["rename"]["id"], "s1");
+    // ⌘. (the Interrupt button's), ⌘N and ⌘[ (`shortcuts`).
+    cx.simulate_keystrokes("cmd-. cmd-n cmd-[");
+    idle(cx);
+    let d = data(cx, &view);
+    assert_eq!(d["view"]["rename"]["id"], "s1");
+    assert_eq!(d["view"]["new_session"], Value::Null);
+    assert_eq!(d["session"]["id"], "s1");
+    assert!(fake.log(|l| !l.writes.iter().any(|w| w["type"] == "abort")));
+    // Closed, ⌘. interrupts again.
+    action(cx, &view, json!("cancel_rename"), None);
+    redraw(cx, &view);
+    cx.simulate_keystrokes("cmd-.");
+    settle(cx, &view, "the abort", |_, _| {
+        fake.log(|l| l.writes.iter().any(|w| w["type"] == "abort"))
+    });
+}
+
+/// A hot reload drops the textareas, selects and lists the new layout no
+/// longer has: a removed textarea's text is no longer `$.input`.
+#[gpui_kit::test]
+fn a_reload_drops_the_widgets_of_removed_nodes(cx: &mut TestAppContext) {
+    let definition = |children: &str| {
+        let text = format!(
+            r#"{{"version": 1, "layout": {{"id": "root", "type": "column", "children": [{children}]}},
+            "templates": []}}"#
+        );
+        let checked = nursery_core::ui::check(&text);
+        checked
+            .definition
+            .unwrap_or_else(|| panic!("{:#?}", checked.issues))
+    };
+    let all = r#"{"id": "x", "type": "textarea"}, {"id": "y", "type": "textarea"},
+        {"id": "s", "type": "select", "options": "$.hosts"},
+        {"id": "l", "type": "virtual_list", "items": "$.sessions"}"#;
+    let (view, cx) = bare_window(cx, Some(definition(all)));
+    set_input(cx, &view, "x", "draft");
+    let inputs = |cx: &mut VisualTestContext| view.read_with(cx, |v, cx| v.input_values(cx));
+    assert_eq!(inputs(cx)["x"], "draft");
+    let reloaded = definition(r#"{"id": "y", "type": "textarea"}"#);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_definition(reloaded, Vec::new(), window, cx)
+        })
+    });
+    assert_eq!(inputs(cx), json!({"y": ""}));
+    view.read_with(cx, |v, _| {
+        assert!(v.selects.is_empty());
+        assert!(!v.lists.contains_key("l"));
+        let mut subscribed: Vec<&String> = v.widget_subscriptions.keys().collect();
+        subscribed.sort();
+        assert_eq!(subscribed, ["y"]);
+    });
+    // Back again: a new, empty field.
+    let again = definition(all);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.set_definition(again, Vec::new(), window, cx))
+    });
+    assert_eq!(inputs(cx)["x"], "");
+}
+
+/// The bounds are saved once a move or resize has stopped, not at every
+/// step of it.
+#[gpui_kit::test]
+fn window_bounds_are_saved_once_they_settle(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("nursery-bounds-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("window.json");
+    let (view, cx) = bare_window(cx, None);
+    view.update(cx, |v, _| {
+        v.keep_window_state(path.clone(), Default::default())
+    });
+    for _ in 0..3 {
+        cx.update(|window, cx| view.update(cx, |v, cx| v.window_bounds_changed(window, cx)));
+        cx.run_until_parked();
+    }
+    assert!(!path.exists());
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(path.exists());
+    view.read_with(cx, |v, _| assert!(v.unsaved_bounds.is_none()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The accent color is read again when the window becomes active, so a
+/// change in System Settings shows without a restart.
+#[gpui_kit::test]
+fn the_accent_color_follows_the_system(cx: &mut TestAppContext) {
+    use crate::style::{Accent, Palette};
+    let (view, cx) = bare_window(cx, None);
+    let before = cx.update(|_, cx| Palette::global(cx).accent);
+    view.update(cx, |v, _| v.read_accent = || Accent::Red);
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert_eq!(v.accent, Accent::Red));
+    assert_ne!(cx.update(|_, cx| Palette::global(cx).accent), before);
+}

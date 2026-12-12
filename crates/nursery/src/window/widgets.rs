@@ -276,7 +276,10 @@ impl WindowView {
         }
     }
 
-    /// Creates textarea, select and list states for nodes that need them.
+    /// Creates textarea, select and list states for the nodes of the
+    /// layout that need them, and drops those of nodes it no longer has (a
+    /// hot reload that removed or renamed them), with their subscriptions:
+    /// a removed textarea's value would still be sent as `$.input.<id>`.
     pub(super) fn sync_widgets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut textareas = Vec::new();
         let mut selects = Vec::new();
@@ -287,7 +290,22 @@ impl WindowView {
             &mut selects,
             &mut lists,
         );
+        let textarea_ids: HashSet<&str> = textareas.iter().map(|(id, _)| id.as_str()).collect();
+        let select_ids: HashSet<&str> = selects.iter().map(|(id, _)| id.as_str()).collect();
+        let list_ids: HashSet<&str> = lists.iter().map(|(id, ..)| id.as_str()).collect();
         let mut inputs = (*self.inputs).clone();
+        inputs.retain(|id, _| textarea_ids.contains(id.as_str()));
+        let mut select_states = (*self.selects).clone();
+        select_states.retain(|id, _| select_ids.contains(id.as_str()));
+        self.select_options
+            .retain(|id, _| select_ids.contains(id.as_str()));
+        self.widget_subscriptions.retain(|id, _| {
+            textarea_ids.contains(id.as_str()) && inputs.contains_key(id)
+                || select_ids.contains(id.as_str()) && select_states.contains_key(id)
+        });
+        self.lists.retain(|id, _| list_ids.contains(id.as_str()));
+        self.prompts_in_flight
+            .retain(|id| textarea_ids.contains(id.as_str()));
         for (id, props) in textareas {
             if inputs.contains_key(&id) {
                 continue;
@@ -298,7 +316,7 @@ impl WindowView {
                 .map(|v| path::interpolate(v, Scope::new(&self.data)));
             let state = textarea_state(&props, initial, window, cx);
             let input_id = id.clone();
-            self._subscriptions.push(cx.subscribe_in(
+            let subscription = cx.subscribe_in(
                 &state,
                 window,
                 move |view, _, event: &InputEvent, window, cx| match event {
@@ -310,18 +328,18 @@ impl WindowView {
                     InputEvent::Change => view.input_changed(&input_id, window, cx),
                     _ => {}
                 },
-            ));
+            );
+            self.widget_subscriptions.insert(id.clone(), subscription);
             inputs.insert(id, state);
         }
         self.inputs = Rc::new(inputs);
-        let mut select_states = (*self.selects).clone();
         for (id, _) in selects {
             if select_states.contains_key(&id) {
                 continue;
             }
             let state = cx.new(|cx| OptionSelect::new(Vec::new(), None, window, cx));
             let select_id = id.clone();
-            self._subscriptions.push(cx.subscribe_in(
+            let subscription = cx.subscribe_in(
                 &state,
                 window,
                 move |view, _, event: &SelectEvent<Vec<String>>, window, cx| {
@@ -329,7 +347,8 @@ impl WindowView {
                     view.select_changed(&select_id, window, cx);
                     cx.notify();
                 },
-            ));
+            );
+            self.widget_subscriptions.insert(id.clone(), subscription);
             select_states.insert(id, state);
         }
         self.selects = Rc::new(select_states);

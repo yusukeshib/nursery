@@ -573,18 +573,13 @@ fn images(node: &Node, v: &Value, max_height: f32, env: &Env) -> AnyElement {
 type ContentImage = (Arc<Image>, Option<(f32, f32)>);
 
 /// The image of a pi `{"type": "image", "data", "mimeType"}` block and
-/// its size in pixels (when its header can be read). Images are cached by
-/// their base64 text, so a redraw does not decode them again.
+/// its size in pixels (when its header can be read). Images are cached
+/// ([`ImageCache`]), so a redraw does not decode them again.
 fn content_image(block: &Value) -> Option<ContentImage> {
-    use base64::Engine as _;
     use std::cell::RefCell;
-    use std::hash::{BuildHasher as _, RandomState};
 
-    /// Images kept decoded; the cache is cleared when it grows past this.
-    const CACHE_LIMIT: usize = 64;
     thread_local! {
-        static CACHE: RefCell<(RandomState, HashMap<u64, ContentImage>)> =
-            RefCell::new((RandomState::new(), HashMap::new()));
+        static CACHE: RefCell<ImageCache> = RefCell::new(ImageCache::new(IMAGE_CACHE_LIMIT));
     }
 
     if block.get("type").and_then(Value::as_str) != Some("image") {
@@ -601,10 +596,67 @@ fn content_image(block: &Value) -> Option<ContentImage> {
         "image/tiff" => ImageFormat::Tiff,
         _ => return None,
     };
-    CACHE.with_borrow_mut(|(hasher, cache)| {
-        let key = hasher.hash_one((format, data));
-        if let Some(entry) = cache.get(&key) {
-            return Some(entry.clone());
+    CACHE.with_borrow_mut(|cache| cache.get(format, data))
+}
+
+/// Images kept decoded; past this the least recently drawn goes.
+const IMAGE_CACHE_LIMIT: usize = 64;
+
+/// Decoded images by their base64 text. Every frame draws each visible
+/// image (up to about 30 frames a second while a transcript streams), and
+/// a screenshot's text is megabytes: a lookup hashes only the text's length
+/// and its first and last [`ImageCache::SAMPLE`] bytes, then compares the
+/// whole text with the cached one, which is much faster than hashing it.
+struct ImageCache {
+    limit: usize,
+    hasher: std::hash::RandomState,
+    entries: Vec<CachedImage>,
+    /// Counts lookups, for [`CachedImage::used`].
+    clock: u64,
+}
+
+struct CachedImage {
+    fingerprint: u64,
+    format: ImageFormat,
+    data: String,
+    image: ContentImage,
+    /// The lookup that last found it.
+    used: u64,
+}
+
+impl ImageCache {
+    const SAMPLE: usize = 4096;
+
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            hasher: std::hash::RandomState::new(),
+            entries: Vec::new(),
+            clock: 0,
+        }
+    }
+
+    fn fingerprint(&self, format: ImageFormat, data: &str) -> u64 {
+        use std::hash::BuildHasher as _;
+        let bytes = data.as_bytes();
+        let head = &bytes[..bytes.len().min(Self::SAMPLE)];
+        let tail = &bytes[bytes.len().saturating_sub(Self::SAMPLE)..];
+        self.hasher.hash_one((format, bytes.len(), head, tail))
+    }
+
+    /// The image of base64 `data` in `format`, decoded once; `None` when
+    /// it is not base64.
+    fn get(&mut self, format: ImageFormat, data: &str) -> Option<ContentImage> {
+        use base64::Engine as _;
+        self.clock += 1;
+        let fingerprint = self.fingerprint(format, data);
+        if let Some(e) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.fingerprint == fingerprint && e.format == format && e.data == data)
+        {
+            e.used = self.clock;
+            return Some(e.image.clone());
         }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(data)
@@ -612,13 +664,21 @@ fn content_image(block: &Value) -> Option<ContentImage> {
         let size = imagesize::blob_size(&bytes)
             .ok()
             .map(|s| (s.width as f32, s.height as f32));
-        if cache.len() >= CACHE_LIMIT {
-            cache.clear();
+        let image = (Arc::new(Image::from_bytes(format, bytes)), size);
+        if self.entries.len() >= self.limit
+            && let Some(oldest) = (0..self.entries.len()).min_by_key(|&i| self.entries[i].used)
+        {
+            self.entries.swap_remove(oldest);
         }
-        let entry = (Arc::new(Image::from_bytes(format, bytes)), size);
-        cache.insert(key, entry.clone());
-        Some(entry)
-    })
+        self.entries.push(CachedImage {
+            fingerprint,
+            format,
+            data: data.to_owned(),
+            image: image.clone(),
+            used: self.clock,
+        });
+        Some(image)
+    }
 }
 
 /// A collapsible block: `header` always, then `body(open)` (the body while
@@ -1587,14 +1647,21 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                     Some(t) => render_node(&t.layout, &env, cx),
                     None => untemplated(item, &env, cx),
                 };
+                // The gap goes above every item but the first. Only being
+                // first changes an item's spacing, so the list remeasures
+                // just the old and new first item when that changes, not
+                // the last one on every append.
                 div()
                     .px(px(padding))
-                    .pt(px(if ix == 0 { padding } else { gap / 2. }))
-                    .pb(px(gap / 2.))
+                    .pt(px(if ix == 0 { 0. } else { gap }))
                     .child(body)
                     .into_any_element()
             })
-            .size_full();
+            .size_full()
+            // The padding above the first item and below the last, which
+            // scrolls with them.
+            .pt(px(padding))
+            .pb(px(padding));
             // Clipped: items scrolled out of the list must not draw over (or
             // take clicks from) the nodes around it.
             let mut d = div().relative().overflow_hidden().child(l).child(bar);
@@ -1625,4 +1692,53 @@ fn unsupported(type_name: &str, reason: &str, cx: &App) -> AnyElement {
         .p(px(4.))
         .child(format!("unsupported: {type_name} ({reason})"))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod image_cache_tests {
+    // Not `super::*`: GPUI's `test` attribute would replace the standard one.
+    use std::sync::Arc;
+
+    use gpui_kit::ImageFormat;
+
+    use super::ImageCache;
+
+    /// Base64 text `len` long of `A`s, with `B`s from `at` on for `n`.
+    fn text(len: usize, at: usize, n: usize) -> String {
+        let mut s = "A".repeat(len);
+        s.replace_range(at..at + n, &"B".repeat(n));
+        s
+    }
+
+    #[test]
+    fn images_are_decoded_once_and_told_apart_by_their_whole_text() {
+        let mut cache = ImageCache::new(8);
+        let a = text(3 * ImageCache::SAMPLE, 0, 0);
+        let first = cache.get(ImageFormat::Png, &a).unwrap();
+        let again = cache.get(ImageFormat::Png, &a.clone()).unwrap();
+        assert!(Arc::ptr_eq(&first.0, &again.0));
+        // Same length, same start and end: only the middle differs.
+        let b = text(3 * ImageCache::SAMPLE, ImageCache::SAMPLE + 8, 4);
+        let other = cache.get(ImageFormat::Png, &b).unwrap();
+        assert!(!Arc::ptr_eq(&first.0, &other.0));
+        // Another format of the same text is another image.
+        let jpeg = cache.get(ImageFormat::Jpeg, &a).unwrap();
+        assert!(!Arc::ptr_eq(&first.0, &jpeg.0));
+        assert!(cache.get(ImageFormat::Png, "not base64!").is_none());
+    }
+
+    #[test]
+    fn the_least_recently_drawn_image_goes_first() {
+        let mut cache = ImageCache::new(2);
+        let (a, b, c) = ("AAAA", "BBBB", "CCCC");
+        let first = cache.get(ImageFormat::Png, a).unwrap();
+        cache.get(ImageFormat::Png, b).unwrap();
+        // `a` drawn again, then a third image: `b` goes, `a` stays.
+        cache.get(ImageFormat::Png, a).unwrap();
+        cache.get(ImageFormat::Png, c).unwrap();
+        assert_eq!(cache.entries.len(), 2);
+        let kept = cache.get(ImageFormat::Png, a).unwrap();
+        assert!(Arc::ptr_eq(&first.0, &kept.0));
+        assert!(cache.entries.iter().all(|e| e.data != b));
+    }
 }
