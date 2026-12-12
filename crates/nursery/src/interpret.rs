@@ -26,7 +26,9 @@ use nursery_core::ui::{
 };
 use serde_json::Value;
 
-use crate::style::{MONO_FONT, Palette, RADIUS, ROW_HEIGHT, TITLEBAR_HEIGHT, text_metrics};
+use crate::style::{
+    MONO_FONT, Palette, RADIUS, ROW_HEIGHT, TITLEBAR_HEIGHT, UI_FONT, text_metrics,
+};
 use crate::window::{OptionSelect, WindowView};
 
 /// A list state and the items it was last synced to.
@@ -212,6 +214,11 @@ fn surface(d: Div, s: Option<Surface>, cx: &App) -> Div {
     }
 }
 
+/// The face of a text role: monospaced or the UI font.
+fn font_of(mono: bool) -> &'static str {
+    if mono { MONO_FONT } else { UI_FONT }
+}
+
 fn container(base: Div, props: &ContainerProps, env: &Env, cx: &App) -> Div {
     let p = Palette::global(cx);
     let mut d = base;
@@ -229,6 +236,9 @@ fn container(base: Div, props: &ContainerProps, env: &Env, cx: &App) -> Div {
     }
     if props.grow {
         d = d.flex_1().min_h_0().min_w_0();
+    }
+    if props.wrap {
+        d = d.flex_wrap();
     }
     if let Some(w) = props.width {
         d = d.w(px(w)).flex_none().min_h_0();
@@ -782,9 +792,9 @@ fn text_with(
             .children(lines.collect::<Vec<_>>())
             .into_any_element();
     }
-    if mono {
-        d = d.font_family(MONO_FONT);
-    }
+    // The role decides the face, also inside a `mono` container (a
+    // dialog's title and message in the transcript are UI text).
+    d = d.font_family(font_of(mono));
     if style == TextStyle::Numeric {
         // Tabular (monospaced) digits.
         d = d.font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
@@ -1081,10 +1091,8 @@ fn spans(node: &Node, p: &nursery_core::ui::SpansProps, env: &Env, cx: &App) -> 
         .text_size(px(size))
         .line_height(px((size * 1.35).round()))
         .font_weight(weight)
-        .text_color(env.text_color(style, None, cx));
-    if mono {
-        d = d.font_family(MONO_FONT);
-    }
+        .text_color(env.text_color(style, None, cx))
+        .font_family(font_of(mono));
     if style == TextStyle::Numeric {
         d = d.font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
     }
@@ -1414,8 +1422,10 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             } else {
                 text
             };
+            // Replies are text to read: the body size of SF Pro, as the
+            // user's messages and thinking.
             div()
-                .text_size(env.size(12.))
+                .text_size(env.size(13.))
                 .text_color(pal.label)
                 .child(
                     TextView::markdown(env.element_id(&node.id), text).selectable(env.selectable),
@@ -1476,7 +1486,8 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 let disabled = env.condition(&p.disabled);
                 let field = Textarea::new(state).disabled(disabled);
                 let mut d = match p.variant.unwrap_or(TextareaVariant::Field) {
-                    TextareaVariant::Field => div().child(field.small()),
+                    // Controls use the UI font, also in a `mono` container.
+                    TextareaVariant::Field => div().font_family(UI_FONT).child(field.small()),
                     TextareaVariant::Search => div()
                         .flex()
                         .flex_row()
@@ -1531,7 +1542,8 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 // row's text is not cut short for buttons nobody sees.
                 div().into_any_element()
             } else {
-                b.into_any_element()
+                // Controls use the UI font, also in a `mono` container.
+                div().font_family(UI_FONT).child(b).into_any_element()
             }
         }
         NodeKind::MenuButton(p) => menu_button(node, p, env, cx),

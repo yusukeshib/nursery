@@ -805,7 +805,7 @@ fn one_tool_link_is_the_summary(cx: &mut TestAppContext) {
         .clone();
     let block = format!("transcript-{key}-tool-block");
     let toggle = format!("{block}-toggle");
-    let summary = format!("transcript-{key}-tool-summary-text");
+    let summary = format!("transcript-{key}-tool-summary-prose-text");
     let bounds = |cx: &mut VisualTestContext, id: &str| {
         cx.update(|window, _| find(window, &[], &id.to_owned().into()).map(|e| e.bounds()))
     };
@@ -2396,9 +2396,19 @@ fn dialogs_answer_with_their_own_fields(cx: &mut TestAppContext) {
         cx.update(|_, cx| editor.read(cx).value().to_string()),
         "draft"
     );
-    // Return in the input dialog's field sends its text.
+    // Return in the input dialog's field sends its text. A click puts
+    // focus in it and the composer does not take it back: typing goes in.
     let (element, input) = field(cx, "i1");
-    cx.update(|window, cx| input.update(cx, |s, cx| s.set_value("Ada", window, cx)));
+    use gpui_kit::Focusable as _;
+    cx.update(|window, cx| input.update(cx, |s, cx| s.focus(window, cx)));
+    redraw(cx, &view);
+    assert!(
+        cx.update(|window, cx| input.read(cx).focus_handle(cx).is_focused(window)),
+        "the dialog's field keeps focus"
+    );
+    assert!(!focused(cx, &view, "input"));
+    cx.simulate_input("Ada");
+    assert_eq!(cx.update(|_, cx| input.read(cx).value().to_string()), "Ada");
     cx.update(|window, cx| view.update(cx, |v, cx| v.submit_item(&element, window, cx)));
     // Submit in the editor dialog sends its own text, not the other's.
     cx.update(|window, cx| editor.update(cx, |s, cx| s.set_value("draft\nmore", window, cx)));

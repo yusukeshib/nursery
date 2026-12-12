@@ -35,8 +35,11 @@ Decide details from these.
 
 - Follows the system appearance (light and dark) and the user's accent color.
 - System semantic colors only; no custom badges or pills.
-- SF Pro at macOS sizes (body 13 pt, small 11 pt); transcripts and code in
-  SF Mono (12 pt). These are the default text size; View > Make Text
+- SF Pro at macOS sizes (body 13 pt, small 11 pt) for everything written
+  to be read: the user's messages, replies, thinking, dialogs, notices
+  and a tool call's summary unless it is a command or pattern; SF Mono
+  (12 pt) where the exact characters matter: tool names, commands,
+  patterns, arguments, results, diffs, raw JSON, logs and code in replies. These are the default text size; View > Make Text
   Bigger (⌘+ or ⌘=), Make Text Smaller (⌘-) and Make Text Normal Size (⌘0)
   scale every text role of the window together, sidebar rows and text
   fields included, in steps of a body size of 10, 11, 12, 13, 14, 15, 16,
@@ -94,7 +97,7 @@ Decide details from these.
 - **Header**: the session title with its color dot and one line of
   secondary text (host · kind · status; the id first when the session has
   a title). Renaming is in the session row's context menu.
-- **Transcript**: SF Mono. The user's messages are on an accent-tinted band.
+- **Transcript**: the fonts above. The user's messages are on an accent-tinted band.
   Thinking is dim italic. A tool call is a one-line header (tool name,
   summary, links, status) that expands to its arguments and result on a
   click. When a tool result carries exactly one link (`details.links`),
@@ -137,13 +140,15 @@ Decide details from these.
   by; a dialog's answer controls write, so a read-only session shows what
   the dialog offers and who answers instead (below).
 - **Extension dialogs** sit in the transcript as pi's terminal interface
-  shows them, without a card: an orange warning symbol while pi waits,
-  the title and message, then the answer controls of pi's dialog: one
-  push button per option, stacked as pi lists them and as wide as the
-  widest (select), a text field with a default Submit
-  button (input; editor, prefilled with the extension's text; Return
-  submits, ⇧Return breaks the line), a default Confirm and a Deny button
-  (confirm), and a Cancel push button set apart below them.
+  shows them, without a card, in SF Pro (they are UI, not transcript
+  text): an orange warning symbol while pi waits, the title and message,
+  then the answer controls of pi's dialog: one push button per option,
+  side by side and wrapping onto further lines like words (select), a
+  text field with a default Submit button (input; editor, prefilled with
+  the extension's text; Return submits, ⇧Return breaks the line), a
+  default Confirm and a Deny button (confirm), and a Cancel push button
+  on its own line below them. A click in the text field keeps the focus
+  there (the composer does not take it back).
 - **Extension notifications**: warnings (orange) and errors (red) are
   transcript lines; an info notification is a quiet line there that the
   next info notification replaces while nothing came after it, as pi's
