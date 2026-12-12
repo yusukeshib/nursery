@@ -428,7 +428,7 @@ impl Transport for Fake {
             .cloned()
             .collect())
     }
-    async fn hosts(&self) -> Result<Vec<String>> {
+    async fn hosts(&self, _known: &[String]) -> Result<Vec<String>> {
         Ok(self.hosts.lock().unwrap().clone())
     }
     async fn self_host(&self) -> Result<Option<String>> {
@@ -3045,7 +3045,7 @@ impl Transport for Events {
         self.lists.fetch_add(1, Ordering::SeqCst);
         anyhow::bail!("events instead")
     }
-    async fn hosts(&self) -> Result<Vec<String>> {
+    async fn hosts(&self, _known: &[String]) -> Result<Vec<String>> {
         while !self.hosts_released.load(Ordering::SeqCst) {
             async_io::Timer::after(Duration::from_millis(5)).await;
         }

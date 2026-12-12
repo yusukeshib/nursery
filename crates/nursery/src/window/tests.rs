@@ -233,7 +233,7 @@ impl Transport for Fake {
         anyhow::bail!("events instead")
     }
     /// `ts://h1` and the remote hosts of the rows.
-    async fn hosts(&self) -> Result<Vec<String>> {
+    async fn hosts(&self, _known: &[String]) -> Result<Vec<String>> {
         let mut hosts = vec!["ts://h1".to_owned()];
         for r in self.rows.lock().unwrap().iter() {
             if r.host != "local" && !hosts.contains(&r.host) {

@@ -1,9 +1,11 @@
 //! How bytes reach a babysit session. Views and the reducer never see this.
 //!
 //! [`Transport`] is the interface; [`CliTransport`] runs the `babysit` CLI
-//! (macOS). A direct serve-protocol transport (iOS, later) implements the same
-//! trait. [`SharedTransport`] is a cheap, cloneable, type-erased handle the
-//! app keeps so it does not need to be generic over the transport.
+//! (macOS), and [`TailnetTransport`] speaks babysit's exec protocol to
+//! `babysit serve` on tailnet hosts directly (iOS). Both send the same
+//! `babysit` arguments ([`args`]). [`SharedTransport`] is a cheap,
+//! cloneable, type-erased handle the app keeps so it does not need to be
+//! generic over the transport.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -18,6 +20,88 @@ use futures::io::{AsyncRead, AsyncWrite};
 use serde_json::Value;
 
 use crate::screen::{Screen, parse_screenshot};
+
+mod tailnet;
+pub use tailnet::TailnetTransport;
+
+/// The `babysit` arguments (after `--host <host>`) of each operation, the
+/// same for every transport.
+pub(crate) mod args {
+    use super::{RunSpec, SessionRef};
+
+    fn owned(args: &[&str]) -> Vec<String> {
+        args.iter().map(|&a| a.to_owned()).collect()
+    }
+
+    pub fn status(s: &SessionRef) -> Vec<String> {
+        owned(&["status", "-s", &s.id, "--json"])
+    }
+
+    pub fn attach(s: &SessionRef, since: u64) -> Vec<String> {
+        owned(&["attach", "-s", &s.id, "--since", &since.to_string()])
+    }
+
+    pub fn log(s: &SessionRef, since: u64, follow: bool) -> Vec<String> {
+        let mut a = owned(&["log", "-s", &s.id, "--raw"]);
+        if follow {
+            a.push("--follow".to_owned());
+        }
+        a.extend(owned(&["--since", &since.to_string()]));
+        a
+    }
+
+    pub fn events() -> Vec<String> {
+        owned(&["events", "--interval", "1s"])
+    }
+
+    pub fn screenshot(s: &SessionRef) -> Vec<String> {
+        owned(&["screenshot", "-s", &s.id, "--format", "json"])
+    }
+
+    pub fn list() -> Vec<String> {
+        owned(&["list", "--json"])
+    }
+
+    pub fn hosts() -> Vec<String> {
+        owned(&["hosts", "--json"])
+    }
+
+    pub fn tailnet_status() -> Vec<String> {
+        owned(&["tailnet", "status", "--json"])
+    }
+
+    /// `babysit run`, detached, in `cwd` when given.
+    pub fn run(spec: &RunSpec, cwd: Option<&str>) -> Vec<String> {
+        let mut a = owned(&[
+            "run",
+            "-d",
+            "--no-tty",
+            "--json",
+            "--namespace",
+            &spec.namespace,
+        ]);
+        if let Some(cwd) = cwd {
+            a.extend(owned(&["--cwd", cwd]));
+        }
+        a.push("--".to_owned());
+        a.extend(spec.command.iter().cloned());
+        a
+    }
+
+    pub fn kill(s: &SessionRef) -> Vec<String> {
+        owned(&["kill", "-s", &s.id])
+    }
+
+    /// `babysit title`: sets `title`, or clears it with `None`.
+    pub fn title(s: &SessionRef, title: Option<&str>) -> Vec<String> {
+        let mut a = owned(&["title", "-s", &s.id]);
+        match title {
+            Some(t) => a.extend(owned(&["--", t])),
+            None => a.push("--clear".to_owned()),
+        }
+        a
+    }
+}
 
 /// A session on a host. `host` is `local`, an SSH destination or `ts://name`.
 #[derive(
@@ -332,7 +416,9 @@ pub trait Transport: Send + Sync + 'static {
     /// Every session of `host`, any namespace (rows have `host` set).
     fn list(&self, host: &str) -> impl Future<Output = Result<Vec<SessionInfo>>> + Send;
     /// Remote hosts, as `--host` values (`local` is not included).
-    fn hosts(&self) -> impl Future<Output = Result<Vec<String>>> + Send;
+    /// `known` are the hosts known so far, which a transport that cannot
+    /// list hosts on its own asks (and includes).
+    fn hosts(&self, known: &[String]) -> impl Future<Output = Result<Vec<String>>> + Send;
     /// This machine as other machines name it, `ts://<name>` (the form
     /// [`Self::hosts`] lists), when its `babysit serve` is on the tailnet.
     /// `None` when it has no tailnet identity (or the transport cannot
@@ -366,7 +452,7 @@ trait DynTransport: Send + Sync + 'static {
     fn dyn_events(&self, host: &str) -> Result<LogStream>;
     fn dyn_screenshot<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, Screen>;
     fn dyn_list<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Vec<SessionInfo>>;
-    fn dyn_hosts(&self) -> BoxFuture<'_, Vec<String>>;
+    fn dyn_hosts<'a>(&'a self, known: &'a [String]) -> BoxFuture<'a, Vec<String>>;
     fn dyn_self_host(&self) -> BoxFuture<'_, Option<String>>;
     fn dyn_run<'a>(&'a self, spec: &'a RunSpec) -> BoxFuture<'a, SessionRef>;
     fn dyn_kill<'a>(&'a self, session: &'a SessionRef) -> BoxFuture<'a, ()>;
@@ -396,8 +482,8 @@ impl<T: Transport> DynTransport for T {
     fn dyn_list<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Vec<SessionInfo>> {
         Box::pin(self.list(host))
     }
-    fn dyn_hosts(&self) -> BoxFuture<'_, Vec<String>> {
-        Box::pin(self.hosts())
+    fn dyn_hosts<'a>(&'a self, known: &'a [String]) -> BoxFuture<'a, Vec<String>> {
+        Box::pin(self.hosts(known))
     }
     fn dyn_self_host(&self) -> BoxFuture<'_, Option<String>> {
         Box::pin(self.self_host())
@@ -452,8 +538,8 @@ impl Transport for SharedTransport {
     async fn list(&self, host: &str) -> Result<Vec<SessionInfo>> {
         self.0.dyn_list(host).await
     }
-    async fn hosts(&self) -> Result<Vec<String>> {
-        self.0.dyn_hosts().await
+    async fn hosts(&self, known: &[String]) -> Result<Vec<String>> {
+        self.0.dyn_hosts(known).await
     }
     async fn self_host(&self) -> Result<Option<String>> {
         self.0.dyn_self_host().await
@@ -874,14 +960,13 @@ pub fn parse_status(json: &[u8]) -> Result<SessionStatus> {
 impl Transport for CliTransport {
     async fn status(&self, session: &SessionRef) -> Result<SessionStatus> {
         let mut c = self.command(&session.host);
-        c.args(["status", "-s", &session.id, "--json"]);
+        c.args(args::status(session));
         parse_status(&self.output(c).await?)
     }
 
     fn attach(&self, session: &SessionRef, since: u64) -> Result<Attachment> {
         let mut c = self.command(&session.host);
-        c.args(["attach", "-s", &session.id, "--since", &since.to_string()])
-            .stdin(Stdio::piped());
+        c.args(args::attach(session, since)).stdin(Stdio::piped());
         let (reader, stdin, guard) = self.spawn_stream(&mut c, "attach")?;
         Ok(Attachment {
             reader,
@@ -892,11 +977,7 @@ impl Transport for CliTransport {
 
     fn log(&self, session: &SessionRef, since: u64, follow: bool) -> Result<LogStream> {
         let mut c = self.command(&session.host);
-        c.args(["log", "-s", &session.id, "--raw"]);
-        if follow {
-            c.arg("--follow");
-        }
-        c.args(["--since", &since.to_string()])
+        c.args(args::log(session, since, follow))
             // No stdin pipe at all: this connection cannot write to the
             // session.
             .stdin(Stdio::null());
@@ -911,7 +992,7 @@ impl Transport for CliTransport {
         let mut c = self.command(host);
         // `babysit events` ends when its stdin closes: keep a pipe open
         // (nothing is ever written to it).
-        c.args(["events", "--interval", "1s"]).stdin(Stdio::piped());
+        c.args(args::events()).stdin(Stdio::piped());
         let (reader, stdin, mut guard) = self.spawn_stream(&mut c, "events")?;
         guard._stdin = stdin;
         Ok(LogStream {
@@ -922,42 +1003,33 @@ impl Transport for CliTransport {
 
     async fn screenshot(&self, session: &SessionRef) -> Result<Screen> {
         let mut c = self.command(&session.host);
-        c.args(["screenshot", "-s", &session.id, "--format", "json"]);
+        c.args(args::screenshot(session));
         parse_screenshot(&self.output(c).await?)
     }
 
     async fn list(&self, host: &str) -> Result<Vec<SessionInfo>> {
         let mut c = self.command(host);
-        c.args(["list", "--json"]);
+        c.args(args::list());
         parse_host_list(&self.output(c).await?, host)
     }
 
-    async fn hosts(&self) -> Result<Vec<String>> {
+    /// `babysit hosts` of this machine, which lists them on its own.
+    async fn hosts(&self, _known: &[String]) -> Result<Vec<String>> {
         let mut c = self.base_command();
-        c.args(["hosts", "--json"]);
+        c.args(args::hosts());
         parse_hosts(&self.output(c).await?)
     }
 
     async fn self_host(&self) -> Result<Option<String>> {
         let mut c = self.base_command();
-        c.args(["tailnet", "status", "--json"]);
+        c.args(args::tailnet_status());
         parse_tailnet_self(&self.output(c).await?)
     }
 
     async fn run(&self, spec: &RunSpec) -> Result<SessionRef> {
         let mut c = self.command(&spec.host);
-        c.args([
-            "run",
-            "-d",
-            "--no-tty",
-            "--json",
-            "--namespace",
-            &spec.namespace,
-        ]);
-        if let Some(cwd) = run_cwd(spec, std::env::var_os("HOME")) {
-            c.arg("--cwd").arg(cwd);
-        }
-        c.arg("--").args(&spec.command);
+        let cwd = run_cwd(spec, std::env::var("HOME").ok());
+        c.args(args::run(spec, cwd.as_deref()));
         let v: Value = serde_json::from_slice(&self.output(c).await?)?;
         let id = v
             .get("id")
@@ -968,17 +1040,13 @@ impl Transport for CliTransport {
 
     async fn kill(&self, session: &SessionRef) -> Result<()> {
         let mut c = self.command(&session.host);
-        c.args(["kill", "-s", &session.id]);
+        c.args(args::kill(session));
         self.output(c).await.map(|_| ())
     }
 
     async fn set_title(&self, session: &SessionRef, title: Option<&str>) -> Result<()> {
         let mut c = self.command(&session.host);
-        c.args(["title", "-s", &session.id]);
-        match title {
-            Some(t) => c.arg("--").arg(t),
-            None => c.arg("--clear"),
-        };
+        c.args(args::title(session, title));
         self.output(c).await.map(|_| ())
     }
 }
@@ -987,9 +1055,9 @@ impl Transport for CliTransport {
 /// `home` on `local`. Without `--cwd`, babysit starts a local command in
 /// the caller's working directory, which is `/` for an app opened from the
 /// Finder; other hosts already start in the login home.
-fn run_cwd(spec: &RunSpec, home: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+fn run_cwd(spec: &RunSpec, home: Option<String>) -> Option<String> {
     match &spec.cwd {
-        Some(cwd) => Some(cwd.into()),
+        Some(cwd) => Some(cwd.clone()),
         None if spec.host == "local" => home.filter(|h| !h.is_empty()),
         None => None,
     }

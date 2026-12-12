@@ -464,7 +464,7 @@ mod tests {
             self.lists.fetch_add(1, Ordering::SeqCst);
             Ok(Vec::new())
         }
-        async fn hosts(&self) -> Result<Vec<String>> {
+        async fn hosts(&self, _known: &[String]) -> Result<Vec<String>> {
             Ok(Vec::new())
         }
         async fn run(&self, _: &RunSpec) -> Result<SessionRef> {

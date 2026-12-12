@@ -1,0 +1,399 @@
+//! [`TailnetTransport`] against a fake `babysit serve` on localhost that
+//! speaks the exec protocol from the server's side.
+
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream as StdTcpStream};
+use std::sync::mpsc as std_mpsc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use zstd::stream::raw::{Encoder, InBuffer, Operation, OutBuffer};
+
+use super::*;
+
+const HOST: &str = "ts://h";
+
+/// One accepted connection, seen from the server.
+struct Conn {
+    reader: BufReader<StdTcpStream>,
+    writer: StdTcpStream,
+    header: Value,
+}
+
+impl Conn {
+    fn args(&self) -> Vec<String> {
+        serde_json::from_value(self.header["args"].clone()).unwrap()
+    }
+
+    /// The next frame other than a ping; `None` at the end.
+    fn frame(&mut self) -> Option<(u8, Vec<u8>)> {
+        loop {
+            let mut head = [0u8; 5];
+            self.reader.read_exact(&mut head).ok()?;
+            let len = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+            let mut payload = vec![0u8; len];
+            self.reader.read_exact(&mut payload).ok()?;
+            if head[0] != PING {
+                return Some((head[0], payload));
+            }
+        }
+    }
+
+    fn send(&mut self, kind: u8, payload: &[u8]) {
+        let mut buf = vec![kind];
+        buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        buf.extend_from_slice(payload);
+        let _ = self.writer.write_all(&buf);
+    }
+
+    fn exit(&mut self, code: i32) {
+        self.send(EXIT, &code.to_be_bytes());
+    }
+}
+
+/// A fake serve answering one connection with `script` on a thread; the
+/// transport dials it for [`HOST`].
+fn serve(script: impl FnOnce(&mut Conn) + Send + 'static) -> TailnetTransport {
+    serve_many(vec![Box::new(script)])
+}
+
+type Script = Box<dyn FnOnce(&mut Conn) + Send>;
+
+/// Like [`serve`], one script per connection in order.
+fn serve_many(scripts: Vec<Script>) -> TailnetTransport {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for script in scripts {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let header = serde_json::from_str(&line).unwrap();
+            let mut conn = Conn {
+                reader,
+                writer: stream,
+                header,
+            };
+            script(&mut conn);
+            // Close as serve does: half-close, then read until the client
+            // hangs up, so nothing unread turns the close into a reset that
+            // drops output the client has not read yet.
+            let _ = conn.writer.shutdown(std::net::Shutdown::Write);
+            while conn.frame().is_some() {}
+        }
+    });
+    let t = TailnetTransport::new();
+    t.set_address(HOST, addr);
+    t
+}
+
+/// Compresses chunks as babysit's server does: one zstd stream, flushed
+/// after each chunk.
+struct Compressor(Encoder<'static>);
+
+impl Compressor {
+    fn new() -> Self {
+        Self(Encoder::new(3).unwrap())
+    }
+
+    fn compress(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut input = InBuffer::around(data);
+        loop {
+            out.reserve(16 * 1024);
+            let pos = out.len();
+            let mut output = OutBuffer::around_pos(&mut out, pos);
+            if input.pos() < data.len() {
+                self.0.run(&mut input, &mut output).unwrap();
+            } else if self.0.flush(&mut output).unwrap() == 0 {
+                return out;
+            }
+        }
+    }
+}
+
+fn session() -> SessionRef {
+    SessionRef::new(HOST, "s1")
+}
+
+#[test]
+fn short_calls_send_the_cli_arguments_and_decode_compressed_output() {
+    let t = serve(|c| {
+        assert_eq!(c.args(), ["list", "--json"]);
+        assert_eq!(c.header["version"], 1);
+        assert_eq!(c.header["compress"], json!(["zstd"]));
+        // The stdin is closed at once.
+        assert_eq!(c.frame(), Some((STDIN_EOF, Vec::new())));
+        let rows = json!([
+            {"id": "a1", "namespace": "pi-rpc", "cmd": ["pi", "--mode", "rpc"], "alive": true},
+            {"id": "b2", "namespace": "default", "cmd": ["sleep", "9"], "alive": true}
+        ])
+        .to_string();
+        let (first, rest) = rows.as_bytes().split_at(rows.len() / 2);
+        let mut z = Compressor::new();
+        c.send(STDOUT_ZSTD, &z.compress(first));
+        c.send(STDOUT_ZSTD, &z.compress(rest));
+        c.exit(0);
+    });
+    let rows = async_io::block_on(t.list(HOST)).unwrap();
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|r| (r.host.as_str(), r.id.as_str()))
+        .collect();
+    assert_eq!(ids, [(HOST, "a1"), (HOST, "b2")]);
+}
+
+#[test]
+fn a_failing_command_reports_its_stderr() {
+    let t = serve(|c| {
+        assert_eq!(c.args(), ["kill", "-s", "s1"]);
+        c.send(STDERR, b"error: no such session s1\n");
+        c.exit(1);
+    });
+    let e = async_io::block_on(t.kill(&session())).unwrap_err();
+    let text = format!("{e:#}");
+    assert!(text.contains("exit 1"), "{text}");
+    assert!(text.contains("no such session s1"), "{text}");
+}
+
+#[test]
+fn a_refusal_is_an_error() {
+    let t = serve(|c| c.send(ERROR, b"peer is not owned by this node's user"));
+    let e = async_io::block_on(t.status(&session())).unwrap_err();
+    assert!(format!("{e:#}").contains("not owned"), "{e:#}");
+}
+
+#[test]
+fn a_lost_connection_is_an_error() {
+    let t = serve(|_| {});
+    assert!(async_io::block_on(t.list(HOST)).is_err());
+}
+
+#[test]
+fn a_silent_server_times_out_and_is_pinged() {
+    let (tx, rx) = std_mpsc::channel();
+    let t = serve(move |c| {
+        let mut head = [0u8; 5];
+        // STDIN_EOF, then pings until the client gives up.
+        let mut pings = 0;
+        while c.reader.read_exact(&mut head).is_ok() {
+            let len = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+            let mut payload = vec![0u8; len];
+            c.reader.read_exact(&mut payload).unwrap();
+            pings += usize::from(head[0] == PING);
+        }
+        tx.send(pings).unwrap();
+    });
+    let e = async_io::block_on(t.list(HOST)).unwrap_err();
+    assert!(format!("{e:#}").contains("stopped responding"), "{e:#}");
+    assert!(rx.recv().unwrap() >= 2);
+}
+
+#[test]
+fn attach_relays_stdin_and_streams_stdout() {
+    let (tx, rx) = std_mpsc::channel();
+    let t = serve(move |c| {
+        assert_eq!(c.args(), ["attach", "-s", "s1", "--since", "42"]);
+        c.send(STDOUT, b"{\"type\":\"ready\"}\n");
+        let mut got = Vec::new();
+        while got.len() < 6 {
+            let (kind, payload) = c.frame().expect("stdin");
+            assert_eq!(kind, STDIN);
+            got.extend(payload);
+        }
+        c.send(STDOUT, b"{\"type\":\"done\"}\n");
+        // Dropping the attachment ends the connection (its writer, dropped
+        // first, may close the stdin just before).
+        let mut after = Vec::new();
+        while let Some(f) = c.frame() {
+            after.push(f);
+        }
+        tx.send((got, after)).unwrap();
+    });
+    let mut a = t.attach(&session(), 42).unwrap();
+    async_io::block_on(async {
+        let mut buf = vec![0u8; 17];
+        a.reader.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, b"{\"type\":\"ready\"}\n");
+        a.writer.write_all(b"hello\n").await.unwrap();
+        a.writer.flush().await.unwrap();
+        let mut buf = vec![0u8; 16];
+        a.reader.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, b"{\"type\":\"done\"}\n");
+    });
+    drop(a);
+    let (got, after) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(got, b"hello\n");
+    assert!(
+        after.is_empty() || after == [(STDIN_EOF, Vec::new())],
+        "the connection closed without more input: {after:?}"
+    );
+}
+
+#[test]
+fn log_closes_stdin_and_ends_with_the_command() {
+    let t = serve(|c| {
+        assert_eq!(
+            c.args(),
+            ["log", "-s", "s1", "--raw", "--follow", "--since", "7"]
+        );
+        assert_eq!(c.frame(), Some((STDIN_EOF, Vec::new())));
+        c.send(STDOUT, b"line 1\nline 2\n");
+        c.exit(0);
+    });
+    let mut s = t.log(&session(), 7, true).unwrap();
+    let mut out = Vec::new();
+    async_io::block_on(s.reader.read_to_end(&mut out)).unwrap();
+    assert_eq!(out, b"line 1\nline 2\n");
+    async_io::block_on(s.guard.finish()).unwrap();
+}
+
+#[test]
+fn a_stream_whose_command_fails_finishes_with_its_stderr() {
+    let t = serve(|c| {
+        c.send(
+            STDERR,
+            b"error: unrecognized subcommand 'events'\n\nUsage: babysit",
+        );
+        c.exit(2);
+    });
+    let mut s = t.events(HOST).unwrap();
+    let mut out = Vec::new();
+    async_io::block_on(s.reader.read_to_end(&mut out)).unwrap();
+    assert!(out.is_empty());
+    let e = async_io::block_on(s.guard.finish()).unwrap_err();
+    let failed = e.downcast_ref::<ProcessFailed>().expect("ProcessFailed");
+    assert_eq!(failed.command, "babysit events");
+    assert_eq!(failed.code, Some(2));
+    assert!(failed.is_usage_error(), "{failed:?}");
+}
+
+#[test]
+fn a_stream_whose_connection_is_lost_finishes_with_an_error() {
+    let t = serve(|c| {
+        assert_eq!(c.frame(), Some((STDIN_EOF, Vec::new())));
+        // Ends without an exit frame.
+        c.send(STDOUT, b"partial");
+    });
+    let mut s = t.log(&session(), 0, false).unwrap();
+    let mut out = Vec::new();
+    async_io::block_on(s.reader.read_to_end(&mut out)).unwrap();
+    assert_eq!(out, b"partial");
+    let e = async_io::block_on(s.guard.finish()).unwrap_err();
+    assert!(e.downcast_ref::<ProcessFailed>().is_none());
+    assert!(format!("{e:#}").contains("lost"), "{e:#}");
+}
+
+#[test]
+fn events_keep_stdin_open() {
+    let (tx, rx) = std_mpsc::channel();
+    let t = serve(move |c| {
+        assert_eq!(c.args(), ["events", "--interval", "1s"]);
+        c.send(STDOUT, b"{\"event\":\"hello\"}\n");
+        // For a while, only pings come (no STDIN_EOF).
+        let until = std::time::Instant::now() + Duration::from_millis(300);
+        let mut kinds = Vec::new();
+        let mut head = [0u8; 5];
+        while std::time::Instant::now() < until && c.reader.read_exact(&mut head).is_ok() {
+            let len = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+            let mut payload = vec![0u8; len];
+            c.reader.read_exact(&mut payload).unwrap();
+            kinds.push(head[0]);
+        }
+        tx.send(kinds).unwrap();
+    });
+    let mut s = t.events(HOST).unwrap();
+    let mut buf = vec![0u8; 18];
+    async_io::block_on(s.reader.read_exact(&mut buf)).unwrap();
+    assert_eq!(buf, b"{\"event\":\"hello\"}\n");
+    let kinds = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        !kinds.is_empty() && kinds.iter().all(|&k| k == PING),
+        "{kinds:?}"
+    );
+    drop(s);
+}
+
+#[test]
+fn run_and_title_send_the_cli_arguments() {
+    let t = serve_many(vec![
+        Box::new(|c: &mut Conn| {
+            assert_eq!(
+                c.args(),
+                [
+                    "run",
+                    "-d",
+                    "--no-tty",
+                    "--json",
+                    "--namespace",
+                    "pi-rpc",
+                    "--cwd",
+                    "/srv",
+                    "--",
+                    "pi",
+                    "--mode",
+                    "rpc"
+                ]
+            );
+            c.send(STDOUT, br#"{"id":"n1"}"#);
+            c.exit(0);
+        }),
+        Box::new(|c: &mut Conn| {
+            assert_eq!(c.args(), ["title", "-s", "s1", "--", "Fix it"]);
+            c.exit(0);
+        }),
+    ]);
+    let spec = RunSpec {
+        host: HOST.into(),
+        namespace: "pi-rpc".into(),
+        cwd: Some("/srv".into()),
+        command: vec!["pi".into(), "--mode".into(), "rpc".into()],
+    };
+    let started = async_io::block_on(t.run(&spec)).unwrap();
+    assert_eq!(started, SessionRef::new(HOST, "n1"));
+    async_io::block_on(t.set_title(&session(), Some("Fix it"))).unwrap();
+}
+
+#[test]
+fn hosts_asks_the_known_hosts_and_learns_addresses() {
+    let t = serve(|c| {
+        assert_eq!(c.args(), ["hosts", "--json"]);
+        let rows = json!([
+            {"host": "ts://a", "name": "a", "node": "babysit-a", "ipv4": "100.64.0.1", "online": true},
+            {"name": "b", "node": "babysit-b", "ipv4": "100.64.0.2"},
+            {"host": "ts://h", "name": "h", "ipv4": null}
+        ]);
+        c.send(STDOUT, rows.to_string().as_bytes());
+        c.exit(0);
+    });
+    let known = ["local".to_owned(), "ts://down".to_owned(), HOST.to_owned()];
+    // `ts://down` is asked first and cannot be reached (no such name).
+    t.set_address("ts://down", SocketAddr::from(([127, 0, 0, 1], 1)));
+    let hosts = async_io::block_on(t.hosts(&known)).unwrap();
+    assert_eq!(hosts, ["ts://down", "ts://h", "ts://a", "ts://b"]);
+    assert_eq!(
+        t.address("ts://a"),
+        Some(SocketAddr::from(([100, 64, 0, 1], PORT)))
+    );
+    assert_eq!(
+        t.address("ts://b"),
+        Some(SocketAddr::from(([100, 64, 0, 2], PORT)))
+    );
+}
+
+#[test]
+fn hosts_without_tailnet_hosts_known_is_empty() {
+    let t = TailnetTransport::new();
+    let hosts = async_io::block_on(t.hosts(&["local".to_owned()])).unwrap();
+    assert!(hosts.is_empty());
+}
+
+#[test]
+fn other_hosts_are_refused() {
+    let t = TailnetTransport::new();
+    assert!(t.events("local").is_err());
+    assert!(t.log(&SessionRef::new("me@box", "s1"), 0, false).is_err());
+    let e = async_io::block_on(t.list("local")).unwrap_err();
+    assert!(format!("{e:#}").contains("only tailnet hosts"), "{e:#}");
+}
