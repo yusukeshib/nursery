@@ -419,10 +419,28 @@ impl Engine {
     /// resolved (see [`crate::link::resolve`]). Opened as
     /// [`Self::open_session`] does, whether the filter or a closed host
     /// section hides its row or not; a session its host does not list is
-    /// not found (a notice), not opened.
+    /// not found (a notice), not opened. A host nursery does not know is
+    /// never connected to (see [`Self::unknown_link_host`]).
     pub(super) fn open_link(&mut self, session: SessionRef, from: Option<&str>) {
         let session = crate::link::resolve(session, from, self.list.this_host.as_deref());
+        if !self.list.may_know_host(&session.host) {
+            return self.unknown_link_host(&session);
+        }
         self.open_listed(session, true);
+    }
+
+    /// A link names a session on a host nursery does not read sessions
+    /// from: refused with a notice. Any web page or document can open a
+    /// `babysit://` URL, and opening it would make babysit connect (ssh)
+    /// to whatever host it names, with the user's keys.
+    fn unknown_link_host(&mut self, session: &SessionRef) {
+        let text = format!(
+            "unknown host {}: session {} not opened",
+            session.host, session.id
+        );
+        // An error, as an action that failed: the open did.
+        self.notify(NoticeLevel::Error, text);
+        self.mark();
     }
 
     /// See [`Self::open_session`] and [`Self::open_link`] (`link`).
@@ -480,6 +498,12 @@ impl Engine {
     /// anything else opens as what the list says now (a host that has not
     /// reported, or cannot be read, may still have it).
     fn pending_open_ended(&mut self, session: SessionRef, link: bool) {
+        // A link waited for its host to become known (see `open_link`):
+        // one still unknown (`babysit hosts` failing, or this machine's
+        // tailnet name never told) is not connected to.
+        if link && !self.list.knows_host(&session.host) {
+            return self.unknown_link_host(&session);
+        }
         if link && self.list.healthy_hosts.contains(&session.host) {
             let text = format!(
                 "session {} not found on {}",
@@ -904,8 +928,7 @@ impl Engine {
     /// built from, so notices and the session's end stay, and the dialogs
     /// keep their expiry (when nursery saw them is not in the output).
     /// Items keep their keys (they derive from the offsets of their lines),
-    /// and
-    /// `$.current.prepended` grows by exactly how far the items shown
+    /// and `$.current.prepended` grows by exactly how far the items shown
     /// before moved in `$.current.items`.
     pub(super) fn prepend_history(&mut self, frames: Vec<Frame>, from: u64) {
         let Some(open) = self.open.as_mut() else {

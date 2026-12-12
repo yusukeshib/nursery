@@ -4,6 +4,8 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::rc::Weak;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,8 +32,8 @@ pub(super) const LIST_COALESCE: Duration = if cfg!(test) {
 } else {
     Duration::from_millis(500)
 };
-/// How often `babysit hosts` is read again once it has answered. (Short in
-/// tests.)
+/// How long after an answer `babysit hosts` is read again (after a failed
+/// call, [`POLL_INTERVAL`]). (Short in tests.)
 const HOSTS_INTERVAL: Duration = if cfg!(test) {
     Duration::from_millis(200)
 } else {
@@ -48,6 +50,8 @@ pub(super) struct SessionList {
     pub(super) listed: Arc<BTreeSet<SessionRef>>,
     /// Remote hosts from `babysit hosts`.
     pub(super) hosts: Vec<String>,
+    /// `babysit hosts` has answered once: `hosts` is the host set.
+    pub(super) hosts_read: bool,
     /// This machine's tailnet host (`ts://<name>`), once babysit has told
     /// it (see [`crate::transport::Transport::self_host`]).
     pub(super) this_host: Option<String>,
@@ -73,33 +77,19 @@ pub(super) struct SessionList {
 
 impl SessionList {
     /// An empty list with the state persisted in `state_file` (defaults
-    /// without one), and why that state could not be read.
-    pub(super) fn load(state_file: Option<StateFile>) -> (Self, Option<String>) {
-        let (state, error) = match &state_file {
+    /// without one), and what to tell about reading it (see
+    /// [`read_state`]).
+    pub(super) fn load(mut state_file: Option<StateFile>) -> (Self, Option<(NoticeLevel, String)>) {
+        let (state, error) = match state_file.as_mut() {
             None => (SavedState::default(), None),
-            Some(StateFile { path: p, .. }) => match std::fs::read_to_string(p) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (SavedState::default(), None),
-                Err(e) => (
-                    SavedState::default(),
-                    Some(format!("cannot read {}: {e}", p.display())),
-                ),
-                Ok(text) => match SavedState::parse(&text) {
-                    Ok(s) => (s, None),
-                    Err(e) => (
-                        SavedState::default(),
-                        Some(format!(
-                            "{} is invalid ({e}); default filter in use",
-                            p.display()
-                        )),
-                    ),
-                },
-            },
+            Some(file) => read_state(file),
         };
         let list = Self {
             sessions: Vec::new(),
             list_rev: 0,
             listed: Arc::default(),
             hosts: Vec::new(),
+            hosts_read: false,
             this_host: None,
             list_error: None,
             hosts_error: None,
@@ -130,6 +120,24 @@ impl SessionList {
     /// The session's title from its list row.
     pub(super) fn title_of(&self, session: &SessionRef) -> Option<&str> {
         self.row(session).and_then(|s| s.title.as_deref())
+    }
+
+    /// Whether nursery reads sessions from `host` (resolved, see
+    /// [`crate::link::resolve`]): `local`, a host `babysit hosts` names, or
+    /// one with listed rows.
+    pub(super) fn knows_host(&self, host: &str) -> bool {
+        host == "local"
+            || self.hosts.iter().any(|h| h == host)
+            || self.sessions.iter().any(|s| s.host == host)
+    }
+
+    /// Whether `host` is known ([`Self::knows_host`]) or may still turn out
+    /// to be: any host before `babysit hosts` has answered, and a `ts://`
+    /// host, which may be this machine, before its tailnet name is known.
+    pub(super) fn may_know_host(&self, host: &str) -> bool {
+        self.knows_host(host)
+            || !self.hosts_read
+            || (self.this_host.is_none() && host.starts_with("ts://"))
     }
 
     /// `local`, then the remote hosts.
@@ -173,11 +181,86 @@ impl SessionList {
             }),
             tags: self.tags.clone(),
         };
-        path.parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(path, state.to_json()))
-            .map_err(|e| format!("cannot save {}: {e}", path.display()))
+        // Through a file beside it, renamed over it once complete: a crash
+        // or a full disk while writing leaves the old file, never a part.
+        let tmp = with_suffix(path, ".tmp");
+        let write = || -> std::io::Result<()> {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(state.to_json().as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, path)
+        };
+        write().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("cannot save {}: {e}", path.display())
+        })
     }
+}
+
+/// Reads the persisted state. What this nursery cannot read is never
+/// overwritten with defaults: an invalid file is moved aside to
+/// `state.json.bad`, and a copy of one that lost values (a newer nursery's
+/// kinds, colors or fields) is kept there. When that fails, or the file
+/// cannot be read, nothing is saved in this run (`file` becomes
+/// read-only). Returns the state and what to tell about it.
+fn read_state(file: &mut StateFile) -> (SavedState, Option<(NoticeLevel, String)>) {
+    let path = file.path.clone();
+    let bad = with_suffix(&path, ".bad");
+    let shown = path.display();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (SavedState::default(), None);
+        }
+        Err(e) => {
+            file.read_only = true;
+            let text = format!("cannot read {shown}: {e}; default filter in use, not saved");
+            return (SavedState::default(), Some((NoticeLevel::Error, text)));
+        }
+    };
+    match SavedState::parse(&text) {
+        Ok((state, dropped)) if dropped.is_empty() => (state, None),
+        Ok((state, dropped)) => {
+            let what = format!("{shown}: left out {}", dropped.join("; "));
+            let text = if file.read_only {
+                what
+            } else {
+                match std::fs::copy(&path, &bad) {
+                    Ok(_) => format!("{what} (the file is kept as {})", bad.display()),
+                    Err(e) => {
+                        file.read_only = true;
+                        format!("{what}; not saved (cannot keep a copy: {e})")
+                    }
+                }
+            };
+            (state, Some((NoticeLevel::Warning, text)))
+        }
+        Err(e) => {
+            let what = format!("{shown} is invalid ({e}); default filter in use");
+            let text = if file.read_only {
+                what
+            } else {
+                match std::fs::rename(&path, &bad) {
+                    Ok(()) => format!("{what}; moved to {}", bad.display()),
+                    Err(e) => {
+                        file.read_only = true;
+                        format!("{what}, not saved (cannot move it aside: {e})")
+                    }
+                }
+            };
+            (SavedState::default(), Some((NoticeLevel::Error, text)))
+        }
+    }
+}
+
+/// `path` with `suffix` added to its file name.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 impl Engine {
@@ -253,6 +336,7 @@ impl Engine {
         match result {
             Ok(hosts) => {
                 self.list.hosts = hosts;
+                self.list.hosts_read = true;
                 self.list.hosts_error = None;
             }
             Err(e) => self.list.hosts_error = Some(format!("babysit hosts failed: {e:#}")),
@@ -462,8 +546,8 @@ impl Watch {
 }
 
 /// Keeps the session list current: the one owner of the host set. It
-/// follows `local` from the start, reads `babysit hosts` (every
-/// [`HOSTS_INTERVAL`] once it answers, every [`POLL_INTERVAL`] until then)
+/// follows `local` from the start, reads `babysit hosts` ([`HOSTS_INTERVAL`]
+/// after each answer, [`POLL_INTERVAL`] after each failed call)
 /// and keeps one watcher per host ([`watch_host`]: `babysit events`, or
 /// polling where a host has none), adding and removing watchers, rows and
 /// `$.hosts` as hosts come and go. A host's first report and host set

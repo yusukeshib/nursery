@@ -2296,7 +2296,9 @@ fn filter_changes_are_persisted() {
             .iter()
             .all(|r| r["id"].as_str().unwrap().contains("worker"))
     );
-    let saved = crate::filter::SavedState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let saved = crate::filter::SavedState::parse(&std::fs::read_to_string(&path).unwrap())
+        .unwrap()
+        .0;
     assert_eq!(saved.filter.query, "worker");
     assert!(
         saved
@@ -2315,7 +2317,9 @@ fn filter_changes_are_persisted() {
 
     deck.act(json!({"name": "reset_filter"})).unwrap();
     assert_eq!(deck.data()["filter"]["is_default"], true);
-    let saved = crate::filter::SavedState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let saved = crate::filter::SavedState::parse(&std::fs::read_to_string(&path).unwrap())
+        .unwrap()
+        .0;
     assert_eq!(saved.filter, Default::default());
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
@@ -2341,7 +2345,9 @@ fn color_tags_are_toggled_persisted_and_searched() {
     set("purple").unwrap();
     assert!(set("pink").is_err());
     assert_eq!(row(&deck.data(), h, i)["tag"], "purple");
-    let saved = crate::filter::SavedState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let saved = crate::filter::SavedState::parse(&std::fs::read_to_string(&path).unwrap())
+        .unwrap()
+        .0;
     assert_eq!(saved.tags.get(h, i), Some(crate::tags::TagColor::Purple));
     // The filter query matches color names.
     deck.act(json!({"name": "set_filter", "field": "query", "value": "purple"}))
@@ -2388,7 +2394,9 @@ fn last_session_is_saved_and_restored() {
     let fake = Fake::new();
     let deck = Deck::with_state(&fake, Some(path.clone()));
     deck.open("local", "s1");
-    let saved = crate::filter::SavedState::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let saved = crate::filter::SavedState::parse(&std::fs::read_to_string(&path).unwrap())
+        .unwrap()
+        .0;
     assert_eq!(
         saved.last_session,
         Some(crate::filter::SavedSession {
@@ -2453,8 +2461,54 @@ fn invalid_state_file_falls_back_to_defaults() {
     let d = deck.data();
     assert_eq!(d["filter"]["is_default"], true);
     assert_eq!(d["deck"]["notice"]["level"], "error");
-    // Not overwritten until the filter changes.
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ nope");
+    // Moved aside, never overwritten: the next save writes a new file.
+    let bad = path.with_file_name("state.json.bad");
+    assert_eq!(std::fs::read_to_string(&bad).unwrap(), "{ nope");
+    assert!(!path.exists());
+    deck.act(json!({"name": "toggle_filter", "field": "running_only"}))
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("running_only")
+    );
+    assert_eq!(std::fs::read_to_string(&bad).unwrap(), "{ nope");
+    // Written through a file beside it, which is gone.
+    assert!(!path.with_file_name("state.json.tmp").exists());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// A state file with a value this nursery cannot read (a newer one's kind
+/// and tag color) keeps everything else, and a copy of it is kept before
+/// it is saved again.
+#[test]
+fn a_state_file_with_unknown_values_keeps_the_others() {
+    let path = scratch_state("unknown-values");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let text = r#"{"filter": {"kinds": ["deck", "robot"], "running_only": false},
+        "collapsed_hosts": ["ts://h1"],
+        "tags": {"local/s1": {"color": "red", "seen": 1},
+                 "local/s2": {"color": "teal", "seen": 1}}}"#;
+    std::fs::write(&path, text).unwrap();
+    let fake = Fake::new();
+    let deck = Deck::with_state(&fake, Some(path.clone()));
+    let d = deck.data();
+    assert_eq!(d["deck"]["notice"]["level"], "warning");
+    assert_eq!(d["filter"]["kinds"], json!(["deck"]));
+    assert_eq!(d["filter"]["running_only"], false);
+    let bad = path.with_file_name("state.json.bad");
+    assert_eq!(std::fs::read_to_string(&bad).unwrap(), text);
+    deck.act(json!({"name": "toggle_host", "host": "ts://h2"}))
+        .unwrap();
+    let saved = crate::filter::SavedState::parse(&std::fs::read_to_string(&path).unwrap())
+        .unwrap()
+        .0;
+    assert_eq!(saved.collapsed_hosts, ["ts://h1", "ts://h2"]);
+    assert_eq!(
+        saved.tags.get("local", "s1"),
+        Some(crate::tags::TagColor::Red)
+    );
+    assert_eq!(saved.filter.kinds, [crate::sessions::SessionKind::Deck]);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
@@ -3517,6 +3571,58 @@ fn a_link_to_a_missing_session_says_so() {
     });
     let d = wait_open(&deck, "ts://h1", "late");
     assert_eq!(d["session"]["kind"], "deck");
+}
+
+/// A link to a host nursery does not know (any web page can open one) is
+/// refused with a notice: babysit is never asked to connect to it, neither
+/// at once nor once the wait for a row would have ended.
+#[test]
+fn a_link_to_an_unknown_host_is_refused() {
+    let fake = link_fake();
+    let deck = Deck::new(&fake);
+    wait_for("this machine's host", || {
+        deck.h.with(|e| e.list.this_host.is_some())
+    });
+    deck.open("ts://h1", "r1");
+    let calls = || {
+        fake.log(|l| {
+            let mut hosts: Vec<String> = l.attaches.iter().map(|s| s.host.clone()).collect();
+            hosts.extend(l.logs.iter().map(|(s, _)| s.host.clone()));
+            hosts.extend(l.screenshots.iter().map(|s| s.host.clone()));
+            hosts
+        })
+    };
+    for host in ["attacker.example", "ts://elsewhere"] {
+        open_link(&deck, host, "x", None);
+        let d = deck.wait_data("the notice", |d| {
+            d["deck"]["notice"]["text"] == format!("unknown host {host}: session x not opened")
+        });
+        assert_eq!(d["deck"]["notice"]["level"], "error");
+        assert_eq!(d["session"]["id"], "r1", "the open session stays");
+    }
+    // Past the wait for a row (short in tests).
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(deck.data()["session"]["id"], "r1");
+    assert!(calls().iter().all(|h| h == "ts://h1"), "{:?}", calls());
+    // Before `babysit hosts` has answered, a link waits for its row; a host
+    // still unknown when the wait ends is refused too.
+    deck.h.with(|e| {
+        e.list.hosts_read = false;
+        e.open_link(SessionRef::new("attacker.example", "z"), None);
+        assert!(e.pending_open.is_some(), "waits for the host set");
+    });
+    deck.wait_data("the notice after the wait", |d| {
+        d["deck"]["notice"]["text"] == "unknown host attacker.example: session z not opened"
+    });
+    assert_eq!(deck.data()["session"]["id"], "r1");
+    assert!(calls().iter().all(|h| h == "ts://h1"), "{:?}", calls());
+    // A host `babysit hosts` names (without rows) is known: the link waits
+    // for its row.
+    open_link(&deck, "ts://h2", "y", None);
+    assert!(
+        deck.h.with(|e| e.pending_open.is_some()),
+        "waits for the row"
+    );
 }
 
 /// Load earlier rebuilds the transcript with the earlier lines in front:

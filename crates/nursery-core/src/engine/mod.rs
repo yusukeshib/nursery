@@ -71,7 +71,7 @@ use futures::channel::oneshot;
 use serde_json::{Value, json};
 
 use crate::filter::Filter;
-use crate::pi::reducer::{NoticeLevel, OpenDialog};
+use crate::pi::reducer::OpenDialog;
 use crate::transport::{SessionRef, SharedTransport};
 use crate::ui::DataUses;
 use actions::{Notice, PendingStop};
@@ -226,8 +226,8 @@ impl Engine {
         });
         {
             let mut e = engine.borrow_mut();
-            if let Some(err) = state_error {
-                e.notify(NoticeLevel::Error, err);
+            if let Some((level, text)) = state_error {
+                e.notify(level, text);
             }
             e.publishing.published = e.data();
             e.publishing.header = e.header();

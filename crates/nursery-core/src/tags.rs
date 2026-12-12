@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// The tag colors, in Finder's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -109,6 +110,26 @@ pub fn now() -> u64 {
 }
 
 impl Tags {
+    /// Reads a state file's `tags` entry by entry: an entry this nursery
+    /// cannot read (a color of a newer one) loses only itself; why is
+    /// added to `dropped`.
+    pub fn from_value_lenient(value: &Value, dropped: &mut Vec<String>) -> Self {
+        let Some(entries) = value.as_object() else {
+            dropped.push("tags: not an object".to_owned());
+            return Self::default();
+        };
+        let mut tags = BTreeMap::new();
+        for (k, v) in entries {
+            match serde_json::from_value::<TagEntry>(v.clone()) {
+                Ok(e) => {
+                    tags.insert(k.clone(), e);
+                }
+                Err(e) => dropped.push(format!("the tag of {k}: {e}")),
+            }
+        }
+        Self(tags)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -223,5 +244,21 @@ mod tests {
         let text = serde_json::to_string(&t).unwrap();
         assert_eq!(text, r#"{"ts://h/s1":{"color":"purple","seen":5}}"#);
         assert_eq!(serde_json::from_str::<Tags>(&text).unwrap(), t);
+    }
+
+    #[test]
+    fn unreadable_entries_lose_only_themselves() {
+        let v = serde_json::json!({
+            "local/a": {"color": "red", "seen": 1},
+            "local/b": {"color": "teal", "seen": 2},
+            "local/c": {"color": "gray"},
+        });
+        let mut dropped = Vec::new();
+        let t = Tags::from_value_lenient(&v, &mut dropped);
+        assert_eq!(t.get("local", "a"), Some(TagColor::Red));
+        assert_eq!(t.get("local", "b"), None);
+        assert_eq!(t.get("local", "c"), Some(TagColor::Gray));
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(dropped[0].contains("local/b"), "{dropped:?}");
     }
 }

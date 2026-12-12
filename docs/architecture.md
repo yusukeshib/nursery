@@ -286,6 +286,21 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   was last listed. An entry whose session has not been listed for 7 days
   is dropped, but only while its host's list is read without an error,
   so an unreachable host keeps its sessions' colors.
+- **`state.json`** (the filter, collapsed hosts, the session opened last,
+  color tags) is read value by value: a value nursery cannot read (a
+  kind, color or field of a newer version) loses only itself, and a copy
+  of the file is kept as `state.json.bad` before it is saved again. A
+  file that is not JSON is moved to `state.json.bad`; when it cannot be
+  read or moved aside, nothing is saved in that run. It is written
+  through a file beside it, renamed over it once complete.
+- **Links** (`babysit://open?host=…&session=…`, from a session's view or
+  from the system) open the session they name, with `local` meaning the
+  host of the session that shows the link. Any web page or document can
+  open one, so a link to a host nursery does not read sessions from (not
+  `local`, not in `babysit hosts`, without listed rows) is refused with a
+  notice: babysit is never asked to connect to it. Until `babysit hosts`
+  (or, for a `ts://` host, this machine's tailnet name) is known, the
+  link waits for its row as any open does and is refused then.
 - **Actions on the open session** (`send_prompt`, `abort`, `dequeue`,
   `send_rpc`, `answer_dialog`, `set_view`, `load_earlier`) name the session the window
   shows; the engine refuses them when another session is open by then.
