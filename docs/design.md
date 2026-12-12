@@ -369,10 +369,10 @@ the same on both. The UI definition names the differing ones by role
   page slides in from the right with a shadow while the page left
   slides 30 % of the width to the left under it and dims. Back (the
   button, ⌘[, the edge swipe) is a pop: the page shown slides out to
-  the right over the one gone back to. 300 ms, ease-out; nothing takes
+  the right over the one gone back to; Forward (the button, ⌘]) is a
+  push again. 300 ms, ease-out; nothing takes
   a tap meanwhile. The page left is drawn from what it showed (its
-  fields and menus as plain shapes). Opening a session from the list,
-  Forward, iPad in a regular width and the Mac switch at once; so does
+  fields and menus as plain shapes). Opening a session from the list, iPad in a regular width and the Mac switch at once; so does
   everything when the system asks for reduced motion. Only the view
   moves: the history and the engine are as without it.
 - **List (the drawer on iPhone)**: a bar with the close button (the list

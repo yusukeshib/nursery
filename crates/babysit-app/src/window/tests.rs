@@ -3333,12 +3333,14 @@ fn a_compact_window_pushes_and_pops_sessions(cx: &mut TestAppContext) {
     slid(cx);
     assert_eq!(sliding(cx, &view), None, "the pop ended");
 
-    // Forward: at once.
+    // Forward: a push again.
     action(cx, &view, json!("go_forward"), None);
     settle(cx, &view, "s2 again", |v, _| {
         v.data()["session"]["id"] == "s2"
     });
-    assert_eq!(sliding(cx, &view), None, "forward");
+    assert_eq!(sliding(cx, &view), Some(Move::Push), "forward");
+    slid(cx);
+    assert_eq!(sliding(cx, &view), None, "the push ended");
 
     // A link in the transcript: a push.
     view.update(cx, |v, cx| {

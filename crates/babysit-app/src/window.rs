@@ -586,9 +586,12 @@ impl WindowView {
             .history
             .go(step, shown.as_ref(), |s| listed.contains(s))
         {
-            if step == Step::Back {
-                self.arm_move(Move::Pop);
-            }
+            // Back slides the page out to the right, Forward in again
+            // from the right, as a link opened it.
+            self.arm_move(match step {
+                Step::Back => Move::Pop,
+                Step::Forward => Move::Push,
+            });
             self.open_session(s, cx);
         }
         self.compose();
