@@ -17,8 +17,13 @@ use super::history::Step;
 /// What to do when the engine answers an action.
 pub(super) enum Then {
     Nothing,
-    /// Clear the textarea (its prompt was sent).
-    ClearInput(Entity<TextareaState>),
+    /// The prompt `text` of textarea `input` (`state`) was sent: once it
+    /// is written, take it out of the textarea (see [`unsent_text`]).
+    PromptSent {
+        input: String,
+        state: Entity<TextareaState>,
+        text: String,
+    },
     /// Put the texts taken from the queue (`abort`, `dequeue`) back in the
     /// composer; `dequeue` says when there were none.
     RestoreQueue {
@@ -108,8 +113,19 @@ impl WindowView {
         cx: &mut Context<Self>,
     ) {
         match (then, result) {
-            (Then::ClearInput(state), Ok(_)) => {
-                state.update(cx, |s, cx| s.set_value("", window, cx));
+            (Then::PromptSent { input, state, text }, result) => {
+                self.prompts_in_flight.remove(&input);
+                if result.is_err() {
+                    return;
+                }
+                state.update(cx, |s, cx| {
+                    let Some(rest) = unsent_text(&s.value(), &text) else {
+                        return;
+                    };
+                    let end = text_end(&rest);
+                    s.set_value(rest, window, cx);
+                    s.set_cursor_position(end, window, cx);
+                });
             }
             (Then::RestoreQueue { composer, dequeue }, Ok(r)) => {
                 let texts = queued_texts(&r);
@@ -250,12 +266,18 @@ impl WindowView {
         s
     }
 
-    /// Sends the text of textarea `input` to the open session; it is cleared
-    /// once written to the session (it stays when it could not be).
+    /// Sends the text of textarea `input` to the open session; it is taken
+    /// out once written to the session (it stays when it could not be).
+    /// Nothing is sent while the textarea's last prompt is being written: a
+    /// second Return (or a click on Send) before the answer would send the
+    /// same text again.
     fn send_prompt(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(state) = self.inputs.get(id).cloned() else {
             return self.set_local_notice(format!("send_prompt: no textarea `{id}`"), cx);
         };
+        if self.prompts_in_flight.contains(id) {
+            return;
+        }
         let text = state.read(cx).value().to_string();
         if text.trim().is_empty() {
             return;
@@ -263,16 +285,33 @@ impl WindowView {
         let Some(s) = self.open_target("send_prompt", cx) else {
             return;
         };
+        if self.engine.is_some() {
+            self.prompts_in_flight.insert(id.to_owned());
+        }
         self.send_action(
             Action::SendPrompt {
                 host: s.host,
                 id: s.id,
+                text: text.clone(),
+            },
+            Then::PromptSent {
+                input: id.to_owned(),
+                state,
                 text,
             },
-            Then::ClearInput(state),
             cx,
         );
     }
+}
+
+/// What textarea text `now` becomes once the prompt `sent` (its text when
+/// it was sent) is written: empty when it still holds just that, the text
+/// typed after it when it starts with it (the next message, typed while
+/// the prompt was being written), and `None` (left as it is) when it was
+/// edited otherwise.
+pub(super) fn unsent_text(now: &str, sent: &str) -> Option<String> {
+    now.strip_prefix(sent)
+        .map(|rest| rest.trim_start().to_owned())
 }
 
 /// The texts an `abort` or `dequeue` reply says were taken from the

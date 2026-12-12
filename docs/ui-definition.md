@@ -12,7 +12,8 @@ the pieces fit.
   built-in default (`crates/nursery-core/src/ui/default.json`) is used.
 - The file is watched. A valid edit applies at once (text, focus and scroll
   are kept by node `id`); an invalid one keeps the last good definition. The
-  load status is written to `~/.config/nursery/ui.status.json`.
+  load status is written next to the file, named after it
+  (`~/.config/nursery/ui.status.json` for `ui.json`).
 
 ```sh
 nursery schema                      # JSON Schema with the data model
@@ -159,8 +160,11 @@ refused.
   textarea while the node is shown and enabled, and does nothing
   otherwise. Keys for actions no button shows go in the top-level
   `shortcuts`: `{"key": "cmd-n", "action": "begin_new_session", "when":
-  "<condition>"}`. A textarea's `keys` (entries of the same form) run
-  while it has focus and is enabled and no menu, preview or sheet is
+  "<condition>"}`. A sheet is modal, as on macOS: while one is shown,
+  only the buttons and textareas of the topmost sheet take keys, and
+  `shortcuts` and File > New Session… do nothing; while a menu or the
+  image preview is open, no definition key does. A textarea's `keys`
+  (entries of the same form) run while it has focus and is enabled and no menu, preview or sheet is
   open; they go first, and may also be `escape` or `alt` with a named key
   (`alt-up`); the action's textarea is that one. A key is written as GPUI writes keystrokes: modifiers
   (`cmd`, `ctrl`, `alt`, `shift`) and a key joined by `-` (`cmd-shift-k`,
@@ -393,9 +397,12 @@ refused.
   `send_prompt`, `abort`, `send_rpc` and `answer_dialog` are refused (with a transcript
   notice) unless the session is controlled and live
   (`$.session.connected`); the composer's text stays until the prompt is
-  written. `abort` interrupts as pi's Esc does (`clear_queue`, then
-  `abort`) and `dequeue` only takes the queue (`clear_queue`); the texts
-  taken go back to the textarea that ran the action (one of whose `keys`
+  written. Until the engine answers, `send_prompt` from the same textarea
+  sends nothing (a second Return would send the text again); once the
+  prompt is written, only its text is taken out: what was typed after it
+  stays, and text edited otherwise is left as it is. `abort` interrupts
+  as pi's Esc does (`clear_queue`, then `abort`) and `dequeue` only
+  takes the queue (`clear_queue`); the texts taken go back to the textarea that ran the action (one of whose `keys`
   it is), else to the composer (the first `autofocus` textarea), before
   its text. The default definition runs `abort` from the Interrupt button
   (and its `shortcut` ⌘.), and from the composer's `keys` Esc (while

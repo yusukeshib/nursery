@@ -1,7 +1,10 @@
 //! Virtual list states: kept in line with the lists of `$` they show
-//! (filled from snapshots, spliced by patches, kept in place when earlier
-//! output is prepended), the collapsibles in them, and `on_reach_start`.
+//! (filled from snapshots, spliced by patches by item key, kept in place
+//! when earlier output is prepended), the collapsibles in them, and
+//! `on_reach_start`.
 
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::*;
@@ -46,23 +49,121 @@ impl ListEntry {
             reach_pending: false,
         }
     }
+
+    /// Shows `items` as a new list: every measurement and the scroll
+    /// position go. A list that does not follow its tail starts at its
+    /// first item (without an anchor a long list filled at startup opened
+    /// scrolled to the end); one that does, at its end.
+    fn reset(&mut self, items: Vec<Value>) {
+        self.state.reset(items.len());
+        if !self.follow_tail {
+            self.state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+        }
+        self.items = Rc::new(items);
+    }
+
+    /// Replaces all items (a resync from the data): as a splice of the
+    /// whole list, so the items that keep their keys keep their
+    /// measurements and the scroll position stays on them. A list with no
+    /// item in common with the old one is shown anew.
+    fn replace_all(&mut self, items: Vec<Value>) {
+        let diff = key_diff(&self.items, &items);
+        if self.items.is_empty() || diff.kept == 0 {
+            return self.reset(items);
+        }
+        let old_len = self.items.len();
+        self.apply(0, old_len, &items, &diff);
+        self.items = Rc::new(items);
+    }
+
+    /// Applies an engine splice (`delete` items at `start` replaced by
+    /// `insert`). Within the replaced range, items are matched by key:
+    /// the list state is spliced only where items came or went, so
+    /// gpui keeps the scroll position on the items around them (shifted as
+    /// they moved) and their measurements, and an item that kept its key
+    /// but changed is remeasured. An error (and nothing changed) when the
+    /// range is not in the list.
+    fn splice(&mut self, start: usize, delete: usize, insert: &[Value]) -> Result<(), String> {
+        let old_len = self.items.len();
+        if start.checked_add(delete).is_none_or(|end| end > old_len) {
+            return Err(format!(
+                "splice {start}..{start}+{delete} out of a list of {old_len}"
+            ));
+        }
+        // Filling an empty list is a reset: splicing into an empty list
+        // left long top-aligned lists scrolled into the middle.
+        if old_len == 0 {
+            self.reset(insert.to_vec());
+            return Ok(());
+        }
+        let diff = key_diff(&self.items[start..start + delete], insert);
+        self.apply(start, delete, insert, &diff);
+        Rc::make_mut(&mut self.items).splice(start..start + delete, insert.iter().cloned());
+        Ok(())
+    }
+
+    /// Tells the list state about `diff`, the change of the `delete` items
+    /// at `start` to `insert`, before `items` changes.
+    fn apply(&self, start: usize, delete: usize, insert: &[Value], diff: &KeyDiff) {
+        // From the last run back, so the earlier runs' indices still hold.
+        for run in diff.runs.iter().rev() {
+            let at = start + run.old.start;
+            self.state.splice(at..at + run.old.len(), run.insert);
+        }
+        for range in ranges(diff.changed.iter().map(|i| start + i)) {
+            self.state.remeasure_items(range);
+        }
+        // The first item has no gap above it (see the `virtual_list` arm of
+        // `render_node`): when another item becomes the first, the old and
+        // the new first are measured again.
+        let new_len = self.items.len() - delete + insert.len();
+        let new_first = insert.first().or(self.items.get(start + delete));
+        if start == 0
+            && let (Some(old_first), Some(new_first)) = (self.items.first(), new_first)
+            && !same_item(old_first, new_first)
+        {
+            self.state
+                .remeasure_items(0..(insert.len() + 1).min(new_len));
+        }
+    }
 }
 
 impl WindowView {
     /// Fills every list from the data.
     pub(super) fn sync_all_lists(&mut self) {
-        self.sync_lists(&[], true, 0);
+        self.sync_lists(&[], true, 0, false);
     }
 
     /// Updates the list states after `ops` (all of them from the data when
     /// `full`). The items of the header's list ([`SessionHeader::ITEMS`])
     /// moved down by `added` (earlier output was loaded; negative when only
-    /// its `earlier` row went).
-    pub(super) fn sync_lists(&mut self, ops: &[Op], full: bool, added: i64) {
+    /// its `earlier` row went). `new_session`: the header's session changed.
+    pub(super) fn sync_lists(&mut self, ops: &[Op], full: bool, added: i64, new_session: bool) {
         let data = self.data.clone();
-        let prepended_list = list_pointer(SessionHeader::ITEMS);
+        let eval = |items_path: &str| {
+            path::eval(items_path, Scope::new(&data))
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        };
+        let header_list = list_pointer(SessionHeader::ITEMS);
         for entry in self.lists.values_mut() {
             let pointer = list_pointer(&entry.items_path);
+            let is_header_list = pointer.is_some() && pointer == header_list;
+            // Another session's lists are other lists, shown anew: the
+            // header's, and any that lost items with the switch (a process's
+            // log). The sidebar keeps its rows (only which one is selected
+            // changes), so it stays where it is.
+            if new_session {
+                let new = eval(&entry.items_path);
+                if is_header_list || !keeps_every_key(&entry.items, &new) {
+                    entry.reset(new);
+                    continue;
+                }
+            }
             let resync = full
                 || pointer.as_deref().is_none_or(|p| {
                     ops.iter().any(|op| {
@@ -73,15 +174,9 @@ impl WindowView {
                         covers && !matches!(op, Op::Splice { path, .. } if path == p)
                     })
                 });
-            let top = (added != 0 && pointer.is_some() && pointer == prepended_list)
-                .then(|| entry.state.logical_scroll_top());
+            let top = (added != 0 && is_header_list).then(|| entry.state.logical_scroll_top());
             if resync {
-                let new = path::eval(&entry.items_path, Scope::new(&data))
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                update_list_state(entry, 0, new.len(), |i| &new[i]);
-                entry.items = Rc::new(new);
+                entry.replace_all(eval(&entry.items_path));
             } else if let Some(p) = &pointer {
                 for op in ops {
                     if let Op::Splice {
@@ -91,18 +186,31 @@ impl WindowView {
                         insert,
                     } = op
                         && path == p
+                        && let Err(e) = entry.splice(*start, *delete, insert)
                     {
-                        splice_list(entry, *start, *delete, insert);
+                        // The data took the batch (or the view subscribes
+                        // again), so the list follows the data, not the ops.
+                        eprintln!("nursery: {e}; the list {p} is filled again");
+                        entry.replace_all(eval(&entry.items_path));
+                        break;
                     }
                 }
             }
             // Keep showing what was shown: the old items moved by `added`.
+            // gpui's splice already moved a position on an item after the
+            // prepended ones; one on an item above them (the `earlier` row,
+            // which stays first) or on one that went is moved here.
             if let Some(top) = top {
                 let moved = i64::try_from(top.item_ix).unwrap_or(i64::MAX) + added;
-                entry.state.scroll_to(ListOffset {
-                    item_ix: usize::try_from(moved.max(0)).unwrap_or(0),
+                let shown = ListOffset {
+                    item_ix: usize::try_from(moved.max(0))
+                        .unwrap_or(0)
+                        .min(entry.state.item_count()),
                     offset_in_item: top.offset_in_item,
-                });
+                };
+                if entry.state.logical_scroll_top() != shown {
+                    entry.state.scroll_to(shown);
+                }
             }
         }
     }
@@ -189,63 +297,123 @@ fn list_pointer(items_path: &str) -> Option<String> {
     ok.then(|| format!("/{}", rest.replace('.', "/")))
 }
 
-/// Updates a list state for new items (`new_len`, item `i` is `new_at(i)`);
-/// the items before `from` are unchanged. Appending keeps the list where it
-/// is; anything else that moves items resets it.
-fn update_list_state<'a>(
-    entry: &ListEntry,
-    from: usize,
-    new_len: usize,
-    new_at: impl Fn(usize) -> &'a Value,
-) {
-    let old = &entry.items;
-    let common = old.len().min(new_len);
-    let same_prefix = (from..common).all(|i| old[i].get("key") == new_at(i).get("key"));
-    // Filling an empty list is a reset too: splicing into an empty list left
-    // long top-aligned lists scrolled into the middle.
-    if !same_prefix || new_len < old.len() || old.is_empty() {
-        entry.state.reset(new_len);
-        if !entry.follow_tail {
-            // Anchored at the first item: without an anchor a long list
-            // filled at startup opened scrolled to the end.
-            entry.state.scroll_to(ListOffset {
-                item_ix: 0,
-                offset_in_item: px(0.),
-            });
-        }
-    } else {
-        let changed: Vec<usize> = (from..common).filter(|&i| old[i] != *new_at(i)).collect();
-        if new_len > old.len() {
-            entry
-                .state
-                .splice(old.len()..old.len(), new_len - old.len());
-        }
-        if let (Some(&first), Some(&last)) = (changed.first(), changed.last()) {
-            entry.state.remeasure_items(first..last + 1);
-        }
+/// An item's key (`None` without one).
+fn key(item: &Value) -> Option<&Value> {
+    item.get("key")
+}
+
+/// Whether `a` and `b` are the same item, perhaps changed: they have the
+/// same key, or, without keys, are equal.
+fn same_item(a: &Value, b: &Value) -> bool {
+    match (key(a), key(b)) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => a == b,
+        _ => false,
     }
 }
 
-/// Applies an engine splice to a list.
-fn splice_list(entry: &mut ListEntry, start: usize, delete: usize, insert: &[Value]) {
-    let old_len = entry.items.len();
-    if start + delete > old_len {
-        eprintln!("nursery: splice out of range");
-        return;
-    }
-    let new_len = old_len - delete + insert.len();
-    {
-        let old = entry.items.clone();
-        let new_at = |i: usize| {
-            if i < start {
-                &old[i]
-            } else if i < start + insert.len() {
-                &insert[i - start]
-            } else {
-                &old[i - insert.len() + delete]
-            }
-        };
-        update_list_state(entry, start, new_len, new_at);
-    }
-    Rc::make_mut(&mut entry.items).splice(start..start + delete, insert.iter().cloned());
+/// Whether every item of `old` is in `new` (by key; an item without a key
+/// counts as gone).
+fn keeps_every_key(old: &[Value], new: &[Value]) -> bool {
+    let keys: HashSet<String> = new.iter().filter_map(key).map(Value::to_string).collect();
+    old.iter()
+        .all(|o| key(o).is_some_and(|k| keys.contains(&k.to_string())))
 }
+
+/// Old items replaced by new ones, in a [`KeyDiff`].
+#[derive(Debug, PartialEq)]
+struct Run {
+    /// The old items replaced (indices into the old list).
+    old: Range<usize>,
+    /// How many new items replace them.
+    insert: usize,
+}
+
+/// How a list changed, by item key.
+#[derive(Debug, PartialEq)]
+struct KeyDiff {
+    /// Where items came or went, in old order.
+    runs: Vec<Run>,
+    /// The new indices of items that kept their key but changed.
+    changed: Vec<usize>,
+    /// How many items kept their key.
+    kept: usize,
+}
+
+/// The change from `old` to `new` by item key ([`same_item`]): items are
+/// matched in order; an old item whose key is not ahead in `new` went, a
+/// new item whose key is not ahead in `old` came, and where items moved
+/// (both are ahead in the other list), the shorter way to the next match
+/// is taken: the items in between went, or came.
+fn key_diff(old: &[Value], new: &[Value]) -> KeyDiff {
+    let index = |items: &[Value]| -> HashMap<String, usize> {
+        items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| key(v).map(|k| (k.to_string(), i)))
+            .collect()
+    };
+    let (old_at, new_at) = (index(old), index(new));
+    // Where `item` is in `at` (the other list), at `from` or later.
+    let ahead = |item: &Value, at: &HashMap<String, usize>, from: usize| {
+        key(item)
+            .and_then(|k| at.get(&k.to_string()).copied())
+            .filter(|&i| i >= from)
+    };
+    let mut diff = KeyDiff {
+        runs: Vec::new(),
+        changed: Vec::new(),
+        kept: 0,
+    };
+    let mut run: Option<Run> = None;
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() && same_item(&old[i], &new[j]) {
+            diff.runs.extend(run.take());
+            if old[i] != new[j] {
+                diff.changed.push(j);
+            }
+            diff.kept += 1;
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let r = run.get_or_insert(Run {
+            old: i..i,
+            insert: 0,
+        });
+        let old_goes = match (i < old.len(), j < new.len()) {
+            (true, false) => true,
+            (false, _) => false,
+            (true, true) => match (ahead(&old[i], &new_at, j), ahead(&new[j], &old_at, i)) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(in_new), Some(in_old)) => in_old - i < in_new - j,
+            },
+        };
+        if old_goes {
+            r.old.end += 1;
+            i += 1;
+        } else {
+            r.insert += 1;
+            j += 1;
+        }
+    }
+    diff.runs.extend(run);
+    diff
+}
+
+/// Sorted indices as ranges of consecutive ones.
+fn ranges(indices: impl IntoIterator<Item = usize>) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for i in indices {
+        match out.last_mut() {
+            Some(r) if r.end == i => r.end += 1,
+            _ => out.push(i..i + 1),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

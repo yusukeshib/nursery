@@ -8,7 +8,7 @@ use nursery_core::ui::path::{self, Scope};
 use nursery_core::ui::{ActionProp, ActionSpec, Definition, Node, NodeKind, shortcut};
 
 use super::WindowView;
-use super::layout::{sheet_dismiss, sheet_shown, shown_nodes, shown_textareas};
+use super::layout::{sheet_dismiss, sheet_shown, shown_nodes, shown_sheets, shown_textareas};
 use crate::style::TextSize;
 
 actions!(
@@ -312,8 +312,12 @@ impl WindowView {
     /// entry (while it is enabled and no menu, preview or sheet is open),
     /// else presses the button, or focuses the textarea, whose `shortcut`
     /// it is while it is shown and enabled, else runs the `shortcuts`
-    /// entry's action. An entry runs only while its `when` holds. Passed
-    /// on when nothing takes it (e.g. to Esc's Dismiss), and a caret key
+    /// entry's action. An entry runs only while its `when` holds. A sheet
+    /// is modal, as on macOS: while one is shown only the nodes of the
+    /// topmost take keys and `shortcuts` do not run (⌘. would interrupt the
+    /// session behind the Rename sheet, ⌘N drop the rename); while a menu
+    /// or the image preview is open nothing does. Passed on when nothing
+    /// takes it (e.g. to Esc's Dismiss), and a caret key
     /// ([`shortcut::CARET_KEYS`]) while the focused text field has text,
     /// to move its caret.
     pub(super) fn on_definition_key(
@@ -339,8 +343,15 @@ impl WindowView {
                 .is_some_and(|k| shortcut::parse(k).ok().as_ref() == Some(&key.key))
         };
         let enabled = |d: &Option<String>| !d.as_ref().is_some_and(|d| path::condition(d, scope));
+        let overlay = self.context_menu.is_some() || self.preview.is_some();
+        let mut sheets = Vec::new();
+        shown_sheets(&self.definition.layout, scope, &mut sheets);
         let mut shown = Vec::new();
-        shown_nodes(&self.definition.layout, scope, &mut shown);
+        if !overlay {
+            // Later sheets draw on top of earlier ones.
+            let root = sheets.last().copied().unwrap_or(&self.definition.layout);
+            shown_nodes(root, scope, &mut shown);
+        }
         for node in shown {
             match &node.kind {
                 NodeKind::Button(p) if binds(&p.shortcut) && enabled(&p.disabled) => {
@@ -356,6 +367,9 @@ impl WindowView {
                 _ => {}
             }
         }
+        if overlay || !sheets.is_empty() {
+            return cx.propagate();
+        }
         let entry = self.definition.shortcuts.iter().find(|s| {
             binds(&Some(s.key.clone())) && s.when.as_ref().is_none_or(|w| path::condition(w, scope))
         });
@@ -365,17 +379,26 @@ impl WindowView {
         }
     }
 
+    /// Whether a sheet, a menu or the image preview is open: the window
+    /// behind takes no keys or menu commands.
+    pub(super) fn modal_shown(&self, cx: &App) -> bool {
+        let input = self.input_values(cx);
+        self.context_menu.is_some()
+            || self.preview.is_some()
+            || sheet_shown(
+                &self.definition.layout,
+                Scope::new(&self.data).with_input(&input),
+            )
+    }
+
     /// The focused textarea and the action of its `keys` entry for `key`,
     /// if it takes the key now (see [`Self::on_definition_key`]).
     fn focused_key(&self, key: &str, window: &Window, cx: &App) -> Option<(String, ActionProp)> {
-        if self.context_menu.is_some() || self.preview.is_some() {
+        if self.modal_shown(cx) {
             return None;
         }
         let input = self.input_values(cx);
         let scope = Scope::new(&self.data).with_input(&input);
-        if sheet_shown(&self.definition.layout, scope) {
-            return None;
-        }
         let mut shown = Vec::new();
         shown_textareas(&self.definition.layout, scope, &mut shown);
         let (id, props) = shown.into_iter().find(|(id, _)| {

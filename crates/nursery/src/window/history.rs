@@ -49,7 +49,11 @@ impl History {
 
     /// Moves one entry back or forward, past (and dropping) sessions that
     /// are not `listed`. Returns the session to open: the entry moved to,
-    /// unless it is the session `shown` now. `None` without one.
+    /// unless the window will show it anyway: it is the session opened by
+    /// the last step still in flight, or the one `shown` now when none is.
+    /// (Back, then Forward before the window showed the first, has to open
+    /// the session shown again: the first step's session opens otherwise.)
+    /// `None` without one.
     pub fn go(
         &mut self,
         step: Step,
@@ -63,7 +67,7 @@ impl History {
         };
         self.index = index;
         let target = self.entries[index].clone();
-        if shown == Some(&target) {
+        if self.opening.last().or(shown) == Some(&target) {
             return None;
         }
         self.opening.push(target.clone());
@@ -246,5 +250,27 @@ mod tests {
         assert_eq!(h.index, 0);
         h.shown(&s("c"));
         assert_eq!(ids(&h), ["a", "c"]);
+    }
+
+    #[test]
+    fn a_step_back_to_the_session_shown_opens_it_again() {
+        // Back, then Forward before the window showed the first: the window
+        // would show `b` with the index on `c` (Forward enabled but doing
+        // nothing) unless Forward opens `c` again.
+        let mut h = visited(&["a", "b", "c"]);
+        assert_eq!(h.go(Step::Back, Some(&s("c")), all), Some(s("b")));
+        assert_eq!(h.go(Step::Forward, Some(&s("c")), all), Some(s("c")));
+        h.shown(&s("b"));
+        h.shown(&s("c"));
+        assert!(h.opening.is_empty());
+        assert_eq!(ids(&h), ["a", "b", "c"]);
+        assert_eq!(h.index, 2);
+        assert!(!h.can_go(Step::Forward, all));
+        // Each step in flight opens its session, in order.
+        let mut h = visited(&["a", "b", "c"]);
+        assert_eq!(h.go(Step::Back, Some(&s("c")), all), Some(s("b")));
+        assert_eq!(h.go(Step::Back, Some(&s("c")), all), Some(s("a")));
+        assert_eq!(h.go(Step::Forward, Some(&s("c")), all), Some(s("b")));
+        assert_eq!(h.opening, [s("b"), s("a"), s("b")]);
     }
 }

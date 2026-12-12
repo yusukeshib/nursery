@@ -1,6 +1,6 @@
-//! Loading the UI definition: built-in default or `~/.config/nursery/ui.json`,
-//! keeping the last good definition when a reload fails, and writing the
-//! load status to `~/.config/nursery/ui.status.json`.
+//! Loading the UI definition: built-in default or `~/.config/nursery/ui.json`
+//! (or `--ui FILE`), keeping the last good definition when a reload fails,
+//! and writing the load status next to the file (`ui.status.json`).
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -19,8 +19,13 @@ pub fn default_definition_path() -> PathBuf {
     config_dir().join("ui.json")
 }
 
-pub fn status_path() -> PathBuf {
-    config_dir().join("ui.status.json")
+/// Where the load status of the definition file `path` is written: next
+/// to it, named after it (`ui.json`: `ui.status.json`), so two nursery
+/// windows on different files do not overwrite each other's status.
+pub fn status_path_for(path: &Path) -> PathBuf {
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(".status.json");
+    path.with_file_name(name)
 }
 
 pub fn builtin() -> Definition {
@@ -109,6 +114,11 @@ impl DefinitionStore {
         }
     }
 
+    /// Where this definition's load status is written.
+    pub fn status_path(&self) -> PathBuf {
+        status_path_for(&self.path)
+    }
+
     pub fn status_json(&self) -> Value {
         json!({
             "status": if self.errors.is_empty() { "ok" } else { "error" },
@@ -124,7 +134,7 @@ impl DefinitionStore {
     }
 
     fn write_status_file(&self) {
-        let path = status_path();
+        let path = self.status_path();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -132,5 +142,28 @@ impl DefinitionStore {
         if let Err(e) = std::fs::write(&path, text + "\n") {
             eprintln!("nursery: cannot write {}: {e}", path.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::status_path_for;
+
+    #[test]
+    fn the_status_file_is_named_after_the_definition() {
+        assert_eq!(
+            status_path_for(Path::new("/home/u/.config/nursery/ui.json")),
+            PathBuf::from("/home/u/.config/nursery/ui.status.json")
+        );
+        assert_eq!(
+            status_path_for(Path::new("/tmp/other.json")),
+            PathBuf::from("/tmp/other.status.json")
+        );
+        assert_eq!(
+            status_path_for(Path::new("layouts/compact")),
+            PathBuf::from("layouts/compact.status.json")
+        );
     }
 }

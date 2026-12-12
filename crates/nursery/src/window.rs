@@ -44,7 +44,7 @@ mod overlays;
 mod update_offer;
 mod widgets;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -105,6 +105,9 @@ pub struct WindowView {
     item_inputs: HashMap<String, ItemInput>,
     selects: Rc<HashMap<String, Entity<OptionSelect>>>,
     select_options: HashMap<String, Vec<String>>,
+    /// The subscriptions to the events of `inputs` and `selects`, by node
+    /// id: dropped with their state.
+    widget_subscriptions: HashMap<String, Subscription>,
     lists: HashMap<String, ListEntry>,
     /// Collapsibles the user toggled (element id → open), for the open
     /// session.
@@ -139,17 +142,32 @@ pub struct WindowView {
     context_menu: Option<ContextMenuState>,
     /// The text ⌃K, ⌃U and ⌃W cut last, for ⌃Y.
     kill_buffer: String,
+    /// Textareas whose prompt (`send_prompt`) the engine has not answered
+    /// yet: they send nothing more until it has.
+    prompts_in_flight: HashSet<String>,
     /// The sessions shown, for `go_back` and `go_forward`
     /// (`$.view.history`).
     history: History,
     /// `window.json`, where the bounds and `widths` are saved (`None` in
     /// `ui render` and tests).
     window_state: Option<PathBuf>,
+    /// Bounds a move or resize gave that are not saved yet, and the timer
+    /// that saves them (see [`Self::window_bounds_changed`]).
+    unsaved_bounds: Option<WindowBounds>,
+    bounds_save: Option<Task<()>>,
     accent: Accent,
+    /// Reads the system's accent color ([`Accent::from_system`]; tests
+    /// give their own).
+    read_accent: fn() -> Accent,
+    /// The accent color being read again, while it is.
+    accent_read: Option<Task<()>>,
     focus_handle: FocusHandle,
     _events: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// How long the window's bounds stay unchanged before they are saved.
+const SAVE_BOUNDS_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A drag on the right edge of a `resizable` container.
 struct Resize {
@@ -171,18 +189,22 @@ impl WindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Read here, once, so the first frame has the right accent; later
+        // reads are off the UI thread (see `refresh_accent`).
         let accent = Accent::from_system();
         style::load_fonts(cx);
         style::apply_appearance(accent, window, cx);
         let appearance = cx.observe_window_appearance(window, |v: &mut Self, window, cx| {
             style::apply_appearance(v.accent, window, cx);
+            v.refresh_accent(window, cx);
             cx.notify();
         });
         let activation = cx.observe_window_activation(window, |v: &mut Self, window, cx| {
-            if window.is_window_active()
-                && let Some(checker) = &v.update_checker
-            {
-                checker.activated();
+            if window.is_window_active() {
+                if let Some(checker) = &v.update_checker {
+                    checker.activated();
+                }
+                v.refresh_accent(window, cx);
             }
             cx.notify();
         });
@@ -202,6 +224,7 @@ impl WindowView {
             item_inputs: HashMap::new(),
             selects: Rc::new(HashMap::new()),
             select_options: HashMap::new(),
+            widget_subscriptions: HashMap::new(),
             lists: HashMap::new(),
             expanded: Rc::new(HashMap::new()),
             focus_pending: true,
@@ -218,13 +241,27 @@ impl WindowView {
             preview: None,
             context_menu: None,
             kill_buffer: String::new(),
+            prompts_in_flight: HashSet::new(),
             history: History::default(),
             window_state: None,
+            unsaved_bounds: None,
+            bounds_save: None,
             accent,
+            read_accent: Accent::from_system,
+            accent_read: None,
             focus_handle: cx.focus_handle(),
             _events: None,
             _subscriptions: vec![appearance, activation],
         };
+        // Bounds a move left unsaved are written when the app quits or the
+        // window closes (which drops the view).
+        cx.on_app_quit(|v: &mut Self, cx| {
+            v.flush_window_state(cx);
+            async {}
+        })
+        .detach();
+        cx.on_release(|v: &mut Self, cx| v.flush_window_state(cx))
+            .detach();
         bind_definition_keys(&view.definition, cx);
         if let Some(engine) = engine {
             // Before subscribing: the snapshot has only the fields in use.
@@ -415,7 +452,7 @@ impl WindowView {
             0
         };
         self.compose();
-        self.sync_lists(&ops, full, added);
+        self.sync_lists(&ops, full, added, session != session_before);
         self.sync_item_inputs(window, cx);
         if diverged {
             self.resubscribe(window, cx);
@@ -490,6 +527,25 @@ impl WindowView {
         cx.notify();
     }
 
+    /// Reads the accent color again and applies it when it changed: the
+    /// user can change it in System Settings while nursery runs. The read
+    /// runs a process (`defaults`), so it is off the UI thread; a newer read
+    /// replaces one still running.
+    fn refresh_accent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let read = self.read_accent;
+        let accent = cx.background_spawn(async move { read() });
+        self.accent_read = Some(cx.spawn_in(window, async move |this, cx| {
+            let accent = accent.await;
+            let _ = this.update_in(cx, |v, window, cx| {
+                if accent != v.accent {
+                    v.accent = accent;
+                    style::apply_appearance(accent, window, cx);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     /// Restores the widths of `resizable` containers and saves them (with
     /// the window bounds) to `path` from now on.
     pub fn keep_window_state(&mut self, path: PathBuf, widths: HashMap<String, f32>) {
@@ -497,12 +553,42 @@ impl WindowView {
         self.window_state = Some(path);
     }
 
-    /// Saves the window bounds, container widths and text size.
-    pub fn save_window_state(&self, window: &Window, cx: &App) {
+    /// Saves the window bounds, container widths and text size now.
+    pub fn save_window_state(&mut self, window: &Window, cx: &App) {
+        self.bounds_save = None;
+        self.unsaved_bounds = None;
+        self.write_window_state(window.window_bounds(), cx);
+    }
+
+    /// The window moved or was resized: its bounds are saved once they
+    /// have stayed for [`SAVE_BOUNDS_AFTER`] (a live move or resize reports
+    /// every step, and each save writes the file), or when the app quits
+    /// or the window closes.
+    pub fn window_bounds_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.window_state.is_none() {
+            return;
+        }
+        self.unsaved_bounds = Some(window.window_bounds());
+        // Replacing the timer cancels the one before.
+        self.bounds_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_BOUNDS_AFTER).await;
+            let _ = this.update(cx, |v, cx| v.flush_window_state(cx));
+        }));
+    }
+
+    /// Writes the bounds a move or resize left unsaved, if any.
+    fn flush_window_state(&mut self, cx: &App) {
+        self.bounds_save = None;
+        if let Some(bounds) = self.unsaved_bounds.take() {
+            self.write_window_state(bounds, cx);
+        }
+    }
+
+    fn write_window_state(&self, bounds: WindowBounds, cx: &App) {
         if let Some(path) = &self.window_state {
             let size = TextSize::global(cx);
             let size = (!size.is_default()).then_some(size.0);
-            window_state::save(path, window.window_bounds(), &self.widths, size);
+            window_state::save(path, bounds, &self.widths, size);
         }
     }
 
@@ -642,6 +728,10 @@ impl Render for WindowView {
             .on_action(cx.listener(Self::on_dismiss))
             .on_action(cx.listener(Self::on_definition_key))
             .on_action(cx.listener(|v, _: &NewSessionSheet, window, cx| {
+                // As a definition's key: nothing while a sheet is shown.
+                if v.modal_shown(cx) {
+                    return;
+                }
                 let action = ActionProp::Valid(ActionSpec::BeginNewSession { host: None });
                 v.run_action(&action, None, None, window, cx);
             }))
