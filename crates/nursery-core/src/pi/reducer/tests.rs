@@ -426,6 +426,57 @@ fn unknown_malformed_and_text_lines_are_shown() {
     assert_eq!(t.items[4].to_value()["count"], 1);
 }
 
+/// An info `notify` is pi's status line: a quiet transcript line that the
+/// next info replaces while nothing came after it (`showStatus`).
+#[test]
+fn info_notifications_are_a_replaceable_status_line() {
+    let mut t = Transcript::new();
+    let info = |id: &str, message: &str| {
+        line(
+            json!({"type": "extension_ui_request", "id": id, "method": "notify",
+            "message": message}),
+        )
+    };
+    apply(
+        &mut t,
+        &info(
+            "n1",
+            "Sign in to MCP server \"linear\" in your browser:\nhttps://x",
+        ),
+    );
+    let key = t.items[0].key;
+    apply(&mut t, &info("n2", "Signed in to MCP server \"linear\"."));
+    assert_eq!(kinds(&t), vec!["notice"]);
+    let v = t.items[0].to_value();
+    assert_eq!(v["level"], "info");
+    assert_eq!(v["is_info"], true);
+    assert_eq!(v["text"], "Signed in to MCP server \"linear\".");
+    assert_eq!(t.items[0].key, key, "replaced in place");
+
+    // Anything after it ends the line: the next info is a new one.
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "extension_ui_request", "id": "d1", "method": "select",
+            "title": "MCP server", "options": ["notion"]}),
+        ),
+    );
+    apply(&mut t, &info("n3", "Signed in to MCP server \"notion\"."));
+    // The engine's own info notices are not replaced by it.
+    t.push_notice(NoticeLevel::Info, "reconnected");
+    apply(&mut t, &info("n4", "later"));
+    assert_eq!(
+        kinds(&t),
+        vec!["notice", "extension_ui", "notice", "notice", "notice"]
+    );
+    assert_eq!(
+        t.items[2].to_value()["text"],
+        "Signed in to MCP server \"notion\"."
+    );
+    assert_eq!(t.items[3].to_value()["text"], "reconnected");
+    assert_eq!(t.items[4].to_value()["text"], "later");
+}
+
 #[test]
 fn extension_dialogs_and_fire_and_forget_requests() {
     let mut t = Transcript::new();

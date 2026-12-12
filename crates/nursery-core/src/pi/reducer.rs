@@ -68,8 +68,6 @@ pub struct ExtensionState {
     pub widgets: BTreeMap<String, Widget>,
     /// Last `setTitle`.
     pub title: Option<String>,
-    /// Last info `notify` (a transient toast in pi).
-    pub toast: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -178,6 +176,9 @@ pub enum ItemBody {
     Notice {
         level: NoticeLevel,
         text: String,
+        /// An info `notify` from an extension, shown as pi's status line:
+        /// the next one replaces it while it is the last item.
+        status: bool,
     },
 }
 
@@ -309,6 +310,32 @@ impl Transcript {
         self.push(ItemBody::Notice {
             level,
             text: text.into(),
+            status: false,
+        });
+    }
+
+    /// An info `notify`, as pi's interactive mode shows it (`showStatus`):
+    /// a quiet line in the transcript that the next one replaces while
+    /// nothing came after it.
+    fn push_status(&mut self, message: &str) {
+        if let Some(Item {
+            body: ItemBody::Notice {
+                text, status: true, ..
+            },
+            rev,
+            ..
+        }) = self.items.last_mut()
+        {
+            if text != message {
+                message.clone_into(text);
+                *rev = next_rev();
+            }
+            return;
+        }
+        self.push(ItemBody::Notice {
+            level: NoticeLevel::Info,
+            text: message.to_owned(),
+            status: true,
         });
     }
 
@@ -894,9 +921,9 @@ impl Transcript {
     fn extension_ui(&mut self, req: &ExtensionUiRequest, raw: &Value) {
         let s = |k: &str| req.str(k);
         match req.method.as_str() {
-            // Info notifications are transient toasts in pi; only the
-            // latest is kept (`extension.toast`). Warnings and errors stay
-            // in the transcript.
+            // pi's interactive mode shows warnings and errors in the
+            // transcript, and info as a status line there that the next
+            // info replaces while nothing came after it.
             "notify" => match s("notifyType") {
                 Some("error") => {
                     self.push_notice(NoticeLevel::Error, s("message").unwrap_or_default())
@@ -904,7 +931,7 @@ impl Transcript {
                 Some("warning") => {
                     self.push_notice(NoticeLevel::Warning, s("message").unwrap_or_default())
                 }
-                _ => self.extension.toast = s("message").map(str::to_owned),
+                _ => self.push_status(s("message").unwrap_or_default()),
             },
             "setStatus" => {
                 let key = s("statusKey").unwrap_or("").to_owned();
