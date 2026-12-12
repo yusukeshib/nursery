@@ -1454,6 +1454,58 @@ fn dialogs_close_and_expire() {
     assert!(!t.has_pending_dialog());
 }
 
+/// Keys never repeat, also past the items one key source counts (a deck
+/// transcript keys every item from one source for its whole life).
+#[test]
+fn keys_stay_unique_past_one_sources_count() {
+    let mut t = Transcript::new();
+    for _ in 0..=SUB_MASK + 2 {
+        t.push_notice(NoticeLevel::Info, "n");
+    }
+    let keys: HashSet<u64> = t.items.iter().map(|i| i.key).collect();
+    assert_eq!(keys.len(), t.items.len());
+    assert_eq!(t.items.last().unwrap().key, SUB_MASK + 2, "counts on");
+}
+
+/// A transcript that starts inside the output does not know whether a run
+/// was active: a dialog before the first `agent_settled` was that run's and
+/// closes with it, as when the transcript also holds the `agent_start`. One
+/// before an `agent_start` was asked outside a run.
+#[test]
+fn a_replay_that_starts_inside_a_run_closes_its_dialogs() {
+    let request = |id: &str| {
+        line(
+            json!({"type": "extension_ui_request", "id": id, "method": "confirm",
+            "title": "?"}),
+        )
+    };
+    let start = || line(json!({"type": "agent_start"}));
+    let settled = || line(json!({"type": "agent_settled", "aborted": false}));
+    let from_inside = |lines: &[Line]| {
+        let mut t = Transcript::new();
+        t.run_state_unknown();
+        for l in lines {
+            apply(&mut t, l);
+        }
+        t
+    };
+    let pending = |t: &Transcript, id: &str| t.dialog(id).map(|(_, p)| p);
+
+    let t = from_inside(&[request("a"), settled(), request("b"), start(), settled()]);
+    assert_eq!(pending(&t, "a"), Some(false));
+    assert_eq!(pending(&t, "b"), Some(true), "asked outside a run");
+    // The same as with the `agent_start` in the transcript.
+    let whole = replay(&[start(), request("a"), settled(), request("b")]);
+    assert_eq!(pending(&whole, "a"), Some(false));
+    assert_eq!(pending(&whole, "b"), Some(true));
+
+    let t = from_inside(&[request("c"), start(), settled()]);
+    assert_eq!(pending(&t, "c"), Some(true), "asked outside a run");
+    // From the start of the output, no run was active.
+    let t = replay(&[request("d"), settled()]);
+    assert_eq!(pending(&t, "d"), Some(true));
+}
+
 /// [`scan_dialogs`] applies the same rules to the output before a
 /// snapshot, [`Transcript::add_open_dialogs`] adds each one once, and
 /// [`DialogScan::restore`] adds those kept from an earlier visit unless the

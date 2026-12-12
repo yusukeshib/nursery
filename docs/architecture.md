@@ -255,7 +255,10 @@ No tokio: the GPUI process uses runtime-agnostic futures (`async-process`,
   output. After a disconnect the stream follows again from one byte before
   its offset (that byte is dropped), so a stream that works shows it at
   once, even without new output; outages are reported as for a deck
-  session. Nothing is ever written to a read-only session.
+  session. A transcript that starts inside the output tells whether a run
+  was active there from its first run boundary, as the dialog scan does:
+  a dialog before a first `agent_settled` was that run's. Nothing is ever
+  written to a read-only session.
 - **Status line**: the deck driver sends `get_state`, `get_messages` and
   `get_session_stats` when it syncs, `get_session_stats` after each
   assistant `message_end`, and `get_state` and `get_session_stats` after

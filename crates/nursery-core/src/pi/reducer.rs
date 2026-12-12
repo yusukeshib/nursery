@@ -57,6 +57,10 @@ pub struct Transcript {
     source: u64,
     /// Items keyed from `source` so far.
     sub: u64,
+    /// Whether a run was active before the first line is not known (a
+    /// replay that starts inside the output, see
+    /// [`Transcript::run_state_unknown`]), and no run boundary came since.
+    run_unknown: bool,
 }
 
 /// What extensions set through fire-and-forget UI requests.
@@ -277,12 +281,23 @@ impl Transcript {
     /// `offset`, and even numbers for updates between lines, so the same
     /// line keys its items the same in every rebuild. Without calls the keys
     /// are 0, 1, 2, ... A source must not be revisited after another one
-    /// created items.
+    /// created items. A source that keyed `SUB_MASK + 1` items goes on as
+    /// the next source (a deck transcript, which never sets one, keys every
+    /// item from source 0 and counts on; one line never makes that many).
     pub fn set_source(&mut self, source: u64) {
         if source != self.source {
             self.source = source;
             self.sub = 0;
         }
+    }
+
+    /// The lines applied next start inside the output, where whether a run
+    /// is active is not known (a read-only replay of its end). The first run
+    /// boundary tells, as [`scan_dialogs`] infers it: an `agent_start`
+    /// means none was, an `agent_settled` that one was, so the dialogs
+    /// asked before it were that run's and close with it.
+    pub fn run_state_unknown(&mut self) {
+        self.run_unknown = true;
     }
 
     /// The current key source (see [`Transcript::set_source`]).
@@ -291,7 +306,11 @@ impl Transcript {
     }
 
     fn push(&mut self, body: ItemBody) -> usize {
-        let key = (self.source << SUB_BITS) | self.sub.min(SUB_MASK);
+        if self.sub > SUB_MASK {
+            self.source += 1;
+            self.sub = 0;
+        }
+        let key = (self.source << SUB_BITS) | self.sub;
         self.sub += 1;
         self.items.push(Item {
             key,
@@ -676,7 +695,6 @@ impl Transcript {
             let result = json!({"content": raw.get("content").cloned().unwrap_or(Value::Null),
                 "details": raw.get("details").cloned().unwrap_or(Value::Null)});
             let is_error = raw.get("isError").and_then(Value::as_bool).unwrap_or(false);
-            self.drop_in_flight_if_role("toolResult");
             let t = self.tool_mut(id, tool_name, None);
             if let Some(links) = result_links(&result) {
                 t.links = links;
@@ -732,15 +750,6 @@ impl Transcript {
                     }
                 }
             }
-        }
-    }
-
-    fn drop_in_flight_if_role(&mut self, role: &str) {
-        if let Some(i) = self.in_flight
-            && item_role(&self.items[i].body) == Some(role)
-        {
-            self.items.remove(i);
-            self.in_flight = None;
         }
     }
 
@@ -1132,14 +1141,20 @@ pub fn apply(t: &mut Transcript, line: &Line) {
                 t.set_state(d.clone());
             }
         }
-        Kind::AgentStart => t.streaming = true,
+        Kind::AgentStart => {
+            t.streaming = true;
+            t.run_unknown = false;
+        }
         Kind::AgentSettled { aborted } => {
             // pi settles a run once nothing of it waits, its extensions'
             // dialogs included: a dialog of this run still pending here was
             // answered elsewhere, timed out or was aborted. Dialogs asked
-            // outside it (an extension command's) may still wait.
+            // outside it (an extension command's) may still wait. The first
+            // boundary of a transcript that started inside the output was
+            // a run's end: every dialog before it was that run's.
+            let all = std::mem::take(&mut t.run_unknown);
             t.settle();
-            t.close_dialogs(|in_run| in_run);
+            t.close_dialogs(|in_run| in_run || all);
             if *aborted {
                 t.push_notice(NoticeLevel::Info, "aborted");
             }
@@ -1175,8 +1190,9 @@ pub fn apply(t: &mut Transcript, line: &Line) {
     }
 }
 
-/// A dialog's `timeout` in milliseconds (see
-/// [`ExtensionUiRequest::timeout_ms`]).
+/// The `timeout` of a dialog's `extension_ui_request` (`raw`), in
+/// milliseconds: pi resolves the dialog on its own (with its default) once
+/// it has passed.
 fn dialog_timeout(raw: &Value) -> Option<u64> {
     raw.get("timeout")
         .and_then(Value::as_u64)

@@ -705,6 +705,9 @@ impl Engine {
                     conn.catch_up = (*output_bytes > *start).then_some((*start, *output_bytes));
                     if let Body::Replay(r) = body {
                         r.from = (*start > 0).then_some(*start);
+                        if *start > 0 {
+                            transcript.run_state_unknown();
+                        }
                     }
                 }
                 (Update::Frame { bytes, start }, Body::Replay(r)) => {
@@ -919,6 +922,9 @@ impl Engine {
         replay.history.prepend(&frames);
         let mut t = Transcript::new();
         t.set_source(gap_source(from));
+        if from > 0 {
+            t.run_state_unknown();
+        }
         replay.history.replay(&mut t);
         replay.from = (from > 0).then_some(from);
         let new_first = i64::from(replay.from.is_some());

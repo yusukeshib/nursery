@@ -3636,6 +3636,37 @@ fn load_earlier_keeps_dialog_expiries() {
     assert_eq!(dialog_item(&d, "q")["response"], "timed out");
 }
 
+/// A replay that starts inside a run (its `agent_start` before what is
+/// read) closes the run's dialog when the run settles, the same as once
+/// earlier output with the `agent_start` is loaded.
+#[test]
+fn a_replay_from_inside_a_run_closes_its_dialogs() {
+    let fake = Fake::new();
+    fake.put_row(row_json("sub", "pi/parent", PI, "running", "running"));
+    let sub = SessionRef::new("local", "sub");
+    let mut out = rec(json!({"type": "agent_start"}));
+    let mut n = 0;
+    while out.len() < (crate::tail::TRANSCRIPT_STEP_BYTES as usize) * 3 / 2 {
+        out.extend(user_rec(&format!("early {n} {}", "x".repeat(200))));
+        n += 1;
+    }
+    out.extend(rec(json!({"type": "extension_ui_request", "id": "q",
+        "method": "confirm", "title": "Go?"})));
+    out.extend(rec(json!({"type": "agent_settled", "aborted": false})));
+    fake.set_output(&sub, out);
+    let deck = Deck::new(&fake);
+    deck.open("local", "sub");
+    let d = deck.wait_data("the dialog", |d| {
+        d["session"]["status"] == "live" && items(d).iter().any(|i| i["kind"] == "extension_ui")
+    });
+    assert_eq!(items(&d)[0]["kind"], "earlier");
+    assert_eq!(dialog_item(&d, "q")["response"], "closed");
+    deck.act(json!({"name": "load_earlier"})).unwrap();
+    let d = deck.data();
+    assert_ne!(items(&d)[0]["kind"], "earlier", "rebuilt");
+    assert_eq!(dialog_item(&d, "q")["response"], "closed");
+}
+
 /// Loading earlier output of a running session ends even when no line
 /// starts after the start of what is shown (one long last line).
 #[test]
