@@ -1157,13 +1157,15 @@ fn spans(node: &Node, p: &nursery_core::ui::SpansProps, env: &Env, cx: &App) -> 
 /// other URL is opened by the system.
 fn open_link(url: &str, view: Option<&WeakEntity<WindowView>>, cx: &mut App) {
     use nursery_core::link::{self, Link, LinkError};
+    if !link::is_openable(url) {
+        return eprintln!("nursery: not opening {url}: only http, https and babysit links open");
+    }
     match (link::parse(url), view) {
         (Ok(Link::Open(session)), Some(view)) => {
             let _ = view.update(cx, |v, cx| v.open_link(session, true, cx));
         }
-        (Ok(_), None) | (Err(LinkError::Scheme(_) | LinkError::Malformed(_)), _) => {
-            cx.open_url(url)
-        }
+        // A web link (or a babysit link without a window to show it in).
+        (Ok(_), None) | (Err(LinkError::Scheme(_)), _) => cx.open_url(url),
         (Err(e), _) => eprintln!("nursery: ignoring URL {url}: {e}"),
     }
 }

@@ -53,6 +53,19 @@ impl fmt::Display for LinkError {
 
 impl std::error::Error for LinkError {}
 
+/// The schemes of the links nursery opens: web links, and `babysit://`
+/// links, which open a session in the window.
+pub const OPENABLE_SCHEMES: [&str; 3] = ["http", "https", SCHEME];
+
+/// Whether nursery opens `url` when it is clicked. Links come from any pi
+/// session on any host (extension texts, transcripts), so only web and
+/// `babysit://` links open: the system opener would also launch an app
+/// for a `file:` URL or a custom scheme, and a text that is not a URL is
+/// not a link at all.
+pub fn is_openable(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|u| OPENABLE_SCHEMES.contains(&u.scheme()))
+}
+
 /// Parses a `babysit://` URL.
 pub fn parse(url: &str) -> Result<Link, LinkError> {
     let url = Url::parse(url).map_err(|e| LinkError::Malformed(e.to_string()))?;
@@ -187,6 +200,27 @@ mod tests {
             Err(LinkError::Scheme("nursery".into()))
         );
         assert!(matches!(parse("not a url"), Err(LinkError::Malformed(_))));
+    }
+
+    #[test]
+    fn only_web_and_babysit_links_are_openable() {
+        for url in [
+            "https://example.com/a",
+            "http://localhost:8080",
+            "HTTPS://EXAMPLE.COM",
+            "babysit://open?session=ab12",
+        ] {
+            assert!(is_openable(url), "{url}");
+        }
+        for url in [
+            "file:///Applications/Calculator.app",
+            "javascript:alert(1)",
+            "x-custom-app://do",
+            "not a url",
+            "",
+        ] {
+            assert!(!is_openable(url), "{url}");
+        }
     }
 
     /// `url` parsed and resolved as when it is clicked in the view of a

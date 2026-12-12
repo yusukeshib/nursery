@@ -187,8 +187,9 @@ Decide details from these.
   the composer. Escape sequences in extension texts are not shown; OSC 8
   hyperlinks are links (accent color) that open on a click (a
   `babysit://open` link opens its session in the window, `local` being
-  the host of the session that shows it; other links open with the
-  system). A read-only session has the line in the same place, from the
+  the host of the session that shows it; `http` and `https` links open
+  with the system; a hyperlink of any other scheme, or whose target is
+  not a URL, is plain text). A read-only session has the line in the same place, from the
   latest `get_session_stats` and `get_state` answers its output holds
   (its parent asks for them). Until pi has answered (a session just
   opened, a subagent whose output holds no answer yet), the line shows
