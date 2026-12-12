@@ -14,6 +14,8 @@ mod desktop;
 mod interpret;
 #[cfg(target_os = "ios")]
 mod ios;
+#[cfg(target_os = "ios")]
+mod ios_pinch;
 mod menu;
 mod sigterm;
 mod style;

@@ -327,8 +327,8 @@ refused.
   host sections), stopping at either end; when no row is the open
   session's, `next` opens the first row and `previous` the last.
 - **Images**: clicking an image of an `images` node opens it in the
-  window's preview sheet (Esc, a click outside or its close button closes
-  it).
+  window's preview sheet, where a pinch or a double click zooms it (Esc,
+  its close button, or a click outside it while not zoomed in closes it).
 - **Roles, not values**: appearance is chosen by role names (text `style`,
   `surface`, `tint`, button and textarea variants, `symbol`); see
   [design.md](design.md). There are no colors or font sizes in a definition.

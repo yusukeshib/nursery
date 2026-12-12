@@ -59,6 +59,11 @@ pub fn run() {
         cx.spawn(async move |cx| {
             use futures::StreamExt as _;
             let (handle, view) = opening.await?;
+            // Pinch to zoom (the image preview): GPUI's iOS platform reports
+            // no pinch.
+            cx.update_window(handle, |_, window, cx| {
+                crate::ios_pinch::install(window, cx)
+            })?;
             // iOS drops a suspended app's connections: back in the
             // foreground, connect again at once instead of after the retry
             // backoff (up to a minute).

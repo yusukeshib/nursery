@@ -116,7 +116,8 @@ check with `ui check` and `ui render`, which renders recorded data or, with
   bounds) or, on iOS, `ios` (one window on `TailnetTransport`, the platform
   from `gpui_platform`, embedded fonts because GPUI's iOS text system loads
   no installed font but the system UI font; no command line, updater or
-  processes). The desktop parts stay compiled on iOS, unused. On iOS the
+  processes; `ios_pinch` adds UIKit's pinch recognizer, whose steps reach
+  GPUI as `PinchEvent`s, which its iOS platform does not report). The desktop parts stay compiled on iOS, unused. On iOS the
   window sets `$.view.touch` (and `compact`, `hide_list` for narrow
   windows, whose list is a drawer), pads its content by the window's safe-area and
   keyboard insets, and sends `reconnect` when the app comes back to the
@@ -142,7 +143,8 @@ check with `ui check` and `ui render`, which renders recorded data or, with
   `$.view` and renders, and the rest is by concern: `lists` (list states
   kept in line with `$`), `widgets` (textarea and select states and
   their actions), `actions` (running definition actions and handling the
-  answers), `overlays` (sheets, image preview, context menu), `keys`
+  answers), `overlays` (sheets, context menu), `preview` (the image preview, its
+  zoom and pan), `keys`
   (key bindings and menus), `focus` (the composer's focus), `editing`
   (readline keys, dropped files), `update_offer` (`$.view.update`),
   `history` (the sessions shown, `$.view.history`; pure) and

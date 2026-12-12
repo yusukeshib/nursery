@@ -1,26 +1,17 @@
 //! What opens over the layout: the new-session and rename sheets
 //! (`$.view.new_session`, `$.view.rename`) and the focus of shown sheets,
-//! the context menu of a row, and the image preview.
+//! and the context menu of a row (the image preview is in `preview`).
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use babysit_app_core::transport::SessionRef;
 use babysit_app_core::ui::path::{self, Scope};
-use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::*;
 use serde_json::Value;
 
 use super::WindowView;
 use super::layout::{collect, sheet_focus, shown_sheets};
 use crate::menu::{self, ContextMenuState};
-use crate::style::{self, Palette};
-
-/// An image shown in the preview sheet: the image and its size in pixels.
-pub struct Preview {
-    image: Arc<Image>,
-    size: Option<(f32, f32)>,
-}
 
 impl WindowView {
     /// Opens the new-session sheet for `host` (`$.view.new_session`).
@@ -199,110 +190,5 @@ impl WindowView {
             _ => {}
         }
         true
-    }
-
-    /// Opens the preview sheet on `image` (`size` in pixels, when known).
-    pub fn open_preview(
-        &mut self,
-        image: Arc<Image>,
-        size: Option<(f32, f32)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.preview = Some(Preview { image, size });
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
-    }
-
-    /// Closes the preview sheet; the composer gets focus again.
-    pub fn close_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.preview.take().is_some() {
-            window.focus(&self.focus_handle, cx);
-            cx.notify();
-        }
-    }
-
-    #[cfg(test)]
-    pub fn preview_open(&self) -> bool {
-        self.preview.is_some()
-    }
-
-    /// The preview sheet: the image as large as fits the window, its aspect
-    /// kept, over a dimmed backdrop.
-    /// A click outside the image, the close button or Esc closes it.
-    pub(super) fn render_preview(
-        &self,
-        p: &Preview,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        const MARGIN: f32 = 48.;
-        let pal = *Palette::global(cx);
-        let viewport = window.viewport_size();
-        let (max_w, max_h) = (
-            (f32::from(viewport.width) - 2. * MARGIN).max(40.),
-            (f32::from(viewport.height) - 2. * MARGIN).max(40.),
-        );
-        let image = img(p.image.clone()).rounded(px(style::RADIUS));
-        let image = match p.size {
-            Some((w, h)) if w > 0. && h > 0. => {
-                let scale = (max_w / w).min(max_h / h);
-                image.w(px(w * scale)).h(px(h * scale))
-            }
-            _ => image
-                .max_w(px(max_w))
-                .max_h(px(max_h))
-                .object_fit(ObjectFit::Contain),
-        };
-        let close = cx.listener(|v, _: &ClickEvent, window, cx| v.close_preview(window, cx));
-        let close_button = div()
-            .id("image-preview-close")
-            .absolute()
-            .top(px(16.))
-            .right(px(16.))
-            .size(px(28.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .bg(pal.window)
-            .border_1()
-            .border_color(pal.separator)
-            .shadow_sm()
-            .cursor_pointer()
-            .child(
-                Icon::new(IconName::Close)
-                    .with_size(px(14.))
-                    .text_color(pal.secondary),
-            )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|v, _: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                v.close_preview(window, cx)
-            }))
-            .test_support();
-        div()
-            .id("image-preview")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(hsla(0., 0., 0., 0.55))
-            // Not a window move or a text selection under the sheet.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(close)
-            .child(
-                div()
-                    .id("image-preview-image")
-                    .shadow_lg()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(image),
-            )
-            .child(close_button)
-            .test_support()
-            .into_any_element()
     }
 }

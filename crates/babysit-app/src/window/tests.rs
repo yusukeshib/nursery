@@ -18,7 +18,10 @@ use babysit_app_core::ui::ActionProp;
 use futures::Stream;
 use futures::channel::mpsc;
 use futures::io::{AsyncRead, AsyncWrite};
-use gpui_kit::{App, Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{
+    App, Entity, Modifiers, PinchEvent, ScrollDelta, ScrollEvent, TestAppContext, TouchPhase,
+    VisualTestContext, point, px,
+};
 use serde_json::{Value, json};
 
 use super::WindowView;
@@ -1792,6 +1795,59 @@ fn image_preview_opens_and_closes(cx: &mut TestAppContext) {
     redraw(cx, &view);
     view.read_with(cx, |v, _| assert!(!v.preview_open()));
     assert!(focused(cx, &view, "input"));
+}
+
+#[gpui_kit::test]
+fn image_preview_zooms_with_a_pinch_and_pans_with_a_scroll(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    cx.update(|_, cx| super::bind_keys(cx));
+    live_s1(cx, &view, &fake);
+    redraw(cx, &view);
+    let image = std::sync::Arc::new(gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Png,
+        Vec::new(),
+    ));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_preview(image, Some((400., 300.)), window, cx)
+        })
+    });
+    redraw(cx, &view);
+    let center = cx.update(|window, _| {
+        let v = window.viewport_size();
+        point(v.width / 2., v.height / 2.)
+    });
+    let zoom = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.preview_zoom().unwrap());
+    // A scroll at the fitted size moves nothing.
+    cx.simulate_event(ScrollEvent {
+        position: center,
+        delta: ScrollDelta::Pixels(point(px(30.), px(30.))),
+        ..Default::default()
+    });
+    assert_eq!(zoom(cx).offset, (0., 0.));
+    cx.simulate_event(PinchEvent {
+        position: center,
+        delta: 2.,
+        modifiers: Modifiers::default(),
+        phase: TouchPhase::Moved,
+    });
+    redraw(cx, &view);
+    assert_eq!(zoom(cx).scale, 3.);
+    // Zoomed in, a scroll moves the image and a click beside it does not
+    // close the preview.
+    cx.simulate_event(ScrollEvent {
+        position: center,
+        delta: ScrollDelta::Pixels(point(px(-15.), px(10.))),
+        ..Default::default()
+    });
+    assert_eq!(zoom(cx).offset, (-15., 10.));
+    cx.simulate_click(point(px(2.), px(2.)), Modifiers::default());
+    redraw(cx, &view);
+    view.read_with(cx, |v, _| assert!(v.preview_open()));
+    cx.simulate_keystrokes("escape");
+    redraw(cx, &view);
+    view.read_with(cx, |v, _| assert!(!v.preview_open()));
 }
 
 #[gpui_kit::test]
