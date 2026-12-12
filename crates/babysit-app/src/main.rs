@@ -11,6 +11,8 @@ extern crate gpui_kit as gpui;
 mod definition;
 #[cfg(not(target_os = "ios"))]
 mod desktop;
+#[cfg(target_os = "macos")]
+mod drag_out;
 mod interpret;
 #[cfg(target_os = "ios")]
 mod ios;

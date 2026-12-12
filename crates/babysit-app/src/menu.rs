@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::interpret::Env;
 use crate::style::{Palette, UI_FONT};
-use crate::window::WindowView;
+use crate::window::{Download, WindowView};
 
 /// An open context menu.
 pub struct ContextMenuState {
@@ -34,6 +34,18 @@ pub struct ContextMenuState {
     pub item: Option<Rc<Value>>,
     /// The highlighted row (pointer or arrow keys).
     pub highlighted: Option<usize>,
+    /// The app's own items, before the definition's `entries` (Download
+    /// on an image or a file).
+    pub commands: Vec<(String, MenuCommand)>,
+}
+
+/// What a menu item does.
+#[derive(Clone)]
+pub enum MenuCommand {
+    /// A definition's action, run with the item's template item.
+    Action(ActionProp),
+    /// Download an image or a file (to ~/Downloads).
+    Download(Download),
 }
 
 /// A row of the menu, its entries resolved.
@@ -41,7 +53,7 @@ pub struct ContextMenuState {
 pub enum Row {
     Item {
         label: String,
-        action: Option<ActionProp>,
+        action: Option<MenuCommand>,
         /// The element of the entry's `for_each` it was made for (its
         /// action runs with it), else the menu's item.
         item: Option<Rc<Value>>,
@@ -61,8 +73,17 @@ impl ContextMenuState {
     pub fn rows(&self, env: &Env) -> Vec<Row> {
         let mut env = env.clone();
         env.item = self.item.clone();
-        let mut rows = Vec::new();
-        let mut separator = false;
+        let mut rows: Vec<Row> = self
+            .commands
+            .iter()
+            .map(|(label, command)| Row::Item {
+                label: label.clone(),
+                action: Some(command.clone()),
+                item: None,
+                checked: false,
+            })
+            .collect();
+        let mut separator = !rows.is_empty();
         for e in &self.entries {
             // An entry with `for_each`: one item per element.
             if let Some(f) = &e.for_each {
@@ -83,7 +104,7 @@ impl ContextMenuState {
                         }
                         rows.push(Row::Item {
                             label: scoped.text(l),
-                            action: e.action.clone(),
+                            action: e.action.clone().map(MenuCommand::Action),
                             item: Some(el),
                             checked: e.checked.is_some() && scoped.condition(&e.checked),
                         });
@@ -114,7 +135,7 @@ impl ContextMenuState {
             } else if let Some(l) = &e.label {
                 rows.push(Row::Item {
                     label: env.text(l),
-                    action: e.action.clone(),
+                    action: e.action.clone().map(MenuCommand::Action),
                     item: self.item.clone(),
                     checked: e.checked.is_some() && env.condition(&e.checked),
                 });
@@ -329,7 +350,7 @@ pub fn render(state: &ContextMenuState, env: &Env, cx: &mut Context<WindowView>)
                             }))
                             .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
                                 v.close_context_menu(cx);
-                                v.run_action(&a, None, item.as_deref(), window, cx);
+                                v.run_menu_command(&a, item.as_deref(), window, cx);
                             }));
                     }
                 }
@@ -428,12 +449,12 @@ fn menu_text(m: &Metrics) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ActionProp, Row, step};
+    use super::{ActionProp, MenuCommand, Row, step};
 
     fn item(l: &str) -> Row {
         Row::Item {
             label: l.into(),
-            action: Some(ActionProp::parse("x".into())),
+            action: Some(MenuCommand::Action(ActionProp::parse("x".into()))),
             item: None,
             checked: false,
         }

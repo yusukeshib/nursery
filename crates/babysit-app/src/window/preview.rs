@@ -4,13 +4,14 @@
 //! moved with a scroll (two fingers on a trackpad, one on a touch screen)
 //! while zoomed in.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::WindowView;
+use super::{Download, WindowView};
 use crate::style::{self, Palette};
 
 /// Space kept around the image at its fitted size.
@@ -228,6 +229,7 @@ impl WindowView {
                 v.close_preview(window, cx)
             }))
             .test_support();
+        let download = p.image.clone();
         let image = div()
             .id("image-preview-image")
             .absolute()
@@ -248,6 +250,12 @@ impl WindowView {
                 }
             }))
             .child(image);
+        // On the Mac: Download in its context menu, or dragged out.
+        let image = crate::interpret::downloadable(
+            image,
+            cx.entity().downgrade(),
+            Rc::new(move |_| Some(Download::Image(download.clone()))),
+        );
         div()
             .id("image-preview")
             .absolute()

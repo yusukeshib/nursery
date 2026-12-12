@@ -13,6 +13,8 @@
 //!   new-session specs.
 //! - [`watch`]: the session list kept current with `babysit events`.
 //! - [`link`]: `babysit://` URLs.
+//! - [`download`]: files from a session's host written here, and the
+//!   names downloads take.
 //! - [`ansi`]: terminal text from extensions, without escape sequences.
 //! - [`filter`]: session list filters and the state the app saves
 //!   (`state.json`).
@@ -22,6 +24,7 @@
 //! - [`ui`]: UI definition model, validation, bindings, templates, schema.
 
 pub mod ansi;
+pub mod download;
 pub mod engine;
 pub mod filter;
 pub mod framing;

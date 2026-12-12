@@ -411,6 +411,15 @@ pub struct TextProps {
     /// Empty: plain text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// The path of a file on the open session's host, with `{{ path }}`
+    /// interpolation (e.g. `{{ item.file }}`). When it is not empty, the Mac
+    /// app downloads the file when the text is dragged out of the window
+    /// (to the Finder) or from its context menu (Download, to ~/Downloads).
+    /// A relative path starts at the session's working directory. The text
+    /// is then not selectable; a click still reaches what is under it.
+    /// Empty: plain text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

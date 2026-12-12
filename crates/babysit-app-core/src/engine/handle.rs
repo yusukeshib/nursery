@@ -19,6 +19,9 @@ use crate::ui::DataUses;
 pub struct EngineHandle {
     tx: mpsc::UnboundedSender<Msg>,
     next_id: Arc<AtomicU64>,
+    /// The engine's transport, for what a client fetches itself (a file to
+    /// download): not session state, so not the engine's business.
+    transport: SharedTransport,
 }
 
 enum Msg {
@@ -77,6 +80,11 @@ impl EngineHandle {
         self.call(Method::Action(action))
     }
 
+    /// The transport the engine reaches hosts with.
+    pub fn transport(&self) -> &SharedTransport {
+        &self.transport
+    }
+
     /// Runs `f` on the engine thread and returns its result.
     #[cfg(test)]
     pub(super) fn with<R: Send + 'static>(
@@ -108,13 +116,15 @@ impl Engine {
     /// Starts an engine on its own thread with `options`.
     pub fn spawn_with(transport: SharedTransport, options: Options) -> EngineHandle {
         let (tx, rx) = mpsc::unbounded();
+        let engine_transport = transport.clone();
         std::thread::Builder::new()
             .name("babysit-app-engine".into())
-            .spawn(move || run_thread(transport, options, rx))
+            .spawn(move || run_thread(engine_transport, options, rx))
             .expect("spawning the engine thread");
         EngineHandle {
             tx,
             next_id: Arc::new(AtomicU64::new(1)),
+            transport,
         }
     }
 }

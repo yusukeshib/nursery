@@ -22,6 +22,8 @@
 //!   engine actions, carrying out window-only ones) and handling the
 //!   answers;
 //! - [`overlays`]: the new-session and rename sheets and the context menu;
+//! - [`downloads`]: downloading images and files (context menu, drags out
+//!   of the window);
 //! - [`preview`]: the image preview sheet, its zoom and pan;
 //! - [`keys`]: the app's key bindings and menus, and the keys a definition
 //!   binds;
@@ -34,6 +36,7 @@
 //!   shown, sheets).
 
 mod actions;
+mod downloads;
 mod drawer;
 mod editing;
 mod focus;
@@ -75,6 +78,7 @@ use lists::ListEntry;
 use preview::Preview;
 use update_offer::{UpdateCheck, UpdateOffer, UpdateState};
 
+pub use downloads::Download;
 pub use keys::{CheckForUpdates, Quit, bind_keys, set_menus};
 use widgets::ItemInput;
 pub use widgets::OptionSelect;
@@ -95,9 +99,10 @@ pub struct WindowView {
     rev: u64,
     /// Reapply widget values once this revision is shown.
     reapply_at: Option<u64>,
-    /// An action the view could not resolve: shown as `$.view.notice` until
-    /// the next action or engine notice.
-    local_notice: Option<String>,
+    /// An action the view could not resolve, or how a download went: shown
+    /// as `$.view.notice` until the next action or engine notice (a
+    /// download's info for a few seconds).
+    local_notice: Option<ViewNotice>,
     /// The engine's event stream ended: shown as the notice from then on.
     engine_stopped: bool,
     /// Counts subscriptions to the engine's events (see `follow_events`).
@@ -152,6 +157,9 @@ pub struct WindowView {
     widths: Rc<HashMap<String, f32>>,
     /// The edge drag in progress.
     resizing: Option<Resize>,
+    /// A press on a downloadable item that may become a drag out of the
+    /// window.
+    pending_drag: Option<downloads::PendingDrag>,
     /// The image shown in the preview sheet, while it is open.
     preview: Option<Preview>,
     /// A row's context menu, while it is open.
@@ -262,6 +270,7 @@ impl WindowView {
             hovered: None,
             widths: Rc::new(HashMap::new()),
             resizing: None,
+            pending_drag: None,
             preview: None,
             context_menu: None,
             kill_buffer: String::new(),
@@ -497,7 +506,7 @@ impl WindowView {
                 "The engine stopped: nothing here updates any more. Restart babysit.",
             ))
         } else {
-            self.local_notice.as_deref().map(ViewNotice::error)
+            self.local_notice.clone()
         };
         let update = self.update.as_ref().map(|u| {
             let stage = match &u.state {
@@ -833,7 +842,17 @@ impl Render for WindowView {
             .on_key_down(cx.listener(Self::on_key_down))
             // After a click or a drag, see where focus went (a click outside
             // text fields gives it back to the composer).
-            .capture_any_mouse_up(cx.listener(|_, _: &MouseUpEvent, _, cx| cx.notify()))
+            .capture_any_mouse_up(cx.listener(|v, _: &MouseUpEvent, _, cx| {
+                v.release_download();
+                cx.notify()
+            }))
+            // A press on a downloadable item, moved far enough wherever the
+            // pointer goes, drags it out of the window.
+            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, window, _| {
+                if e.pressed_button == Some(MouseButton::Left) {
+                    v.drag_download(e.position, window);
+                }
+            }))
             // A text field passes on the Return that submits it (it reports
             // the press as `PressEnter`); taken here, so the key is not
             // inserted as text as well.

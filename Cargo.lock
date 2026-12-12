@@ -627,6 +627,7 @@ dependencies = [
  "anyhow",
  "babysit-app-core",
  "base64 0.22.1",
+ "block2 0.6.2",
  "clap",
  "futures",
  "gpui-kit",
@@ -635,8 +636,10 @@ dependencies = [
  "imagesize",
  "libc",
  "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-ui-kit",
+ "objc2-uniform-type-identifiers",
  "raw-window-handle",
  "rust-embed",
  "serde",
@@ -5421,6 +5424,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7902ac02859fc1f7045f8b598c63f1ae0cc7efeaa06a9bc9f3d9a3c955974fa4"
 dependencies = [
+ "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
 ]

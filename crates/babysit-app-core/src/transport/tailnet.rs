@@ -670,6 +670,14 @@ impl Transport for TailnetTransport {
         })
     }
 
+    fn read_file(&self, session: &SessionRef, path: &str) -> Result<LogStream> {
+        let s = self.stream(&session.host, args::cat(session, path), StreamStdin::Closed)?;
+        Ok(LogStream {
+            reader: Box::pin(s.reader),
+            guard: Box::new(s.guard),
+        })
+    }
+
     fn events(&self, host: &str) -> Result<LogStream> {
         // `babysit events` ends when its stdin closes: keep it open.
         let s = self.stream(host, args::events(), StreamStdin::Open)?;
