@@ -422,7 +422,7 @@
                 "open": "$.children",
                 "visible": "$.children",
                 "children": [
-                  { "id": "children-head", "type": "text", "text": "{{ $.children_count }} running", "style": "caption" },
+                  { "id": "children-head", "type": "text", "text": "{{ $.children_summary }}", "style": "caption" },
                   {
                     "id": "child",
                     "type": "for_each",

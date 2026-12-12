@@ -50,7 +50,7 @@ pub const DATA_ROOTS: &[&str] = &[
     "session",
     "current",
     "children",
-    "children_count",
+    "children_summary",
     "input",
     "sessions",
     "hosts",

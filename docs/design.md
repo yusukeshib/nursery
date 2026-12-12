@@ -175,8 +175,8 @@ skipped.
   the dialog offers and who answers instead (below).
 - **Running children** of the open session (subagents and processes it
   started, by babysit's `parent`, on any host) are listed above the
-  composer, all of them, oldest first, under a collapsible "N running"
-  header (open by default; the user's toggle is kept per session, the
+  composer, all of them, oldest first, under a collapsible header
+  counting them by kind ("4 agents, 1 process running") (open by default; the user's toggle is kept per session, the
   same on the Mac and iOS): kind icon, title (else the command) in the
   normal label color, the session id as a link (accent), the host when
   it is not the open session's, and how long it has run. Clicking a row

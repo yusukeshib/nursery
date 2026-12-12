@@ -30,7 +30,7 @@ pub(super) const DATA_KEYS: [&str; 10] = [
     "session",
     "current",
     "children",
-    "children_count",
+    "children_summary",
     "sessions",
     "filter",
     "log",
@@ -466,7 +466,7 @@ impl Engine {
                 current
             }
             "children" => self.children_value(),
-            "children_count" => Value::from(self.children_count()),
+            "children_summary" => Value::from(self.children_summary()),
             "sessions" => self.sessions_value(shown.get_or_insert_with(rows)),
             "filter" => self.filter_value(shown.get_or_insert_with(rows)),
             "log" => self.log_value(),
@@ -638,14 +638,13 @@ impl Engine {
         }
     }
 
-    /// `$.children_count`: how many rows [`Self::children_value`] has.
-    pub(super) fn children_count(&self) -> usize {
-        self.open.as_ref().map_or(0, |open| {
-            self.list
-                .sessions
-                .iter()
-                .filter(|s| crate::sessions::is_running_child(s, &open.session))
-                .count()
+    /// `$.children_summary`: [`Self::children_value`] counted by kind.
+    pub(super) fn children_summary(&self) -> String {
+        self.open.as_ref().map_or_else(String::new, |open| {
+            crate::sessions::children_summary(
+                self.list.sessions.iter().map(|s| &**s),
+                &open.session,
+            )
         })
     }
 

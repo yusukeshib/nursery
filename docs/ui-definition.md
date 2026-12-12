@@ -453,8 +453,10 @@ refused.
   one: babysit 0.25.0 `parent` is its id, on any host; oldest first, with
   `label`, `host_label` when another host, `url` (the session's
   `babysit://open` link) and a `duration` that ticks every second;
-  `$.children_count` is how many there are. The default definition puts
-  them in a collapsible headed "N running", open by default, with each
+  `$.children_summary` counts them by kind, e.g. `4 agents, 1 process
+  running` (agents are deck and pi RPC sessions; a kind with none is
+  left out; empty without children). The default definition puts them in
+  a collapsible headed by it, open by default, with each
   child's id as a link to it), `$.log` and
   `$.screen` (process views), `$.filter`, `$.hosts`, `$.deck` (list errors,
   busy, the engine's notice, pending Stop), `$.input.<id>` (controls) and

@@ -535,6 +535,55 @@ pub struct ChildRow<'a> {
     duration: String,
 }
 
+/// `$.children_summary`: the running children of `open` in `list` by kind,
+/// e.g. `4 agents, 1 process running` (agents: decks and pi RPC sessions;
+/// a kind with none is left out). Empty without children.
+pub fn children_summary<'a>(
+    list: impl IntoIterator<Item = &'a SessionInfo>,
+    open: &SessionRef,
+) -> String {
+    let (mut agents, mut processes) = (0usize, 0usize);
+    for s in list.into_iter().filter(|s| is_running_child(s, open)) {
+        match classify(s) {
+            SessionKind::Process => processes += 1,
+            _ => agents += 1,
+        }
+    }
+    summary_text(agents, processes)
+}
+
+fn summary_text(agents: usize, processes: usize) -> String {
+    let part = |n: usize, one: &str, many: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {many}")),
+    };
+    let parts: Vec<String> = [
+        part(agents, "agent", "agents"),
+        part(processes, "process", "processes"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{} running", parts.join(", "))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn children_summary_wording() {
+    assert_eq!(summary_text(0, 0), "");
+    assert_eq!(summary_text(1, 0), "1 agent running");
+    assert_eq!(summary_text(2, 0), "2 agents running");
+    assert_eq!(summary_text(0, 1), "1 process running");
+    assert_eq!(summary_text(0, 2), "2 processes running");
+    assert_eq!(summary_text(4, 1), "4 agents, 1 process running");
+    assert_eq!(summary_text(1, 3), "1 agent, 3 processes running");
+}
+
 /// The `$.children` rows: the running sessions in `list` whose `parent` is
 /// `open`'s id (on any host; ids are global), oldest first. `now`: seconds
 /// since the epoch.
