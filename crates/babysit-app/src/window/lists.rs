@@ -17,6 +17,7 @@ use serde_json::Value;
 use super::WindowView;
 use super::actions::Then;
 use super::layout::collect;
+use crate::interpret::ListSnapshot;
 
 pub(super) struct ListEntry {
     pub(super) state: ListState,
@@ -48,6 +49,24 @@ impl ListEntry {
             items: Rc::new(Vec::new()),
             reach_pending: false,
         }
+    }
+
+    /// A copy of the list as it is shown now, in its own state at the same
+    /// scroll position (at its end while it follows its tail), for a page
+    /// drawn while it slides away (see [`super::stack`]).
+    fn frozen(&self) -> ListSnapshot {
+        let alignment = if self.follow_tail {
+            ListAlignment::Bottom
+        } else {
+            ListAlignment::Top
+        };
+        let state = ListState::new(self.items.len(), alignment, px(400.));
+        if self.state.is_following_tail() {
+            state.set_follow_mode(FollowMode::Tail);
+        } else {
+            state.scroll_to(self.state.logical_scroll_top());
+        }
+        (state, self.items.clone())
     }
 
     /// Shows `items` as a new list: every measurement and the scroll
@@ -132,6 +151,17 @@ impl ListEntry {
 }
 
 impl WindowView {
+    /// Copies of the lists as they are shown now (see
+    /// [`ListEntry::frozen`]), by node id.
+    pub(super) fn frozen_lists(&self) -> Rc<HashMap<String, ListSnapshot>> {
+        Rc::new(
+            self.lists
+                .iter()
+                .map(|(id, entry)| (id.clone(), entry.frozen()))
+                .collect(),
+        )
+    }
+
     /// Fills every list from the data.
     pub(super) fn sync_all_lists(&mut self) {
         self.sync_lists(&[], true, 0, false);

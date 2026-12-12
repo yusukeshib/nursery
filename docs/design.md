@@ -356,6 +356,18 @@ the same on both. The UI definition names the differing ones by role
   it or the edge swipe closes it. While no session is shown, the drawer is open. iPad in
   a regular width shows both side by side, as the Mac does, with iOS
   values.
+- **Stack navigation (iPhone)**: a session opened from within the one
+  shown (a `babysit://open` link in the transcript, a tool's link, a
+  child session's row) is a push, as in `UINavigationController`: its
+  page slides in from the right with a shadow while the page left
+  slides 30 % of the width to the left under it and dims. Back (the
+  button, ⌘[, the edge swipe) is a pop: the page shown slides out to
+  the right over the one gone back to. 300 ms, ease-out; nothing takes
+  a tap meanwhile. The page left is drawn from what it showed (its
+  fields and menus as plain shapes). Opening a session from the list,
+  Forward, iPad in a regular width and the Mac switch at once; so does
+  everything when the system asks for reduced motion. Only the view
+  moves: the history and the engine are as without it.
 - **List (the drawer on iPhone)**: a bar with the close button (the list
   symbol, where the list button is; only while a session is shown) and
   `+` (tint) at the right, then a Large Title "Sessions"; `+` opens a

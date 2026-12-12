@@ -79,6 +79,11 @@ pub struct Env {
     /// Text here can be selected and copied (not inside pressables, which
     /// stay rows to click).
     pub selectable: bool,
+    /// A page drawn only while it slides away (a compact window's stack
+    /// navigation; then `view` is `None`, so nothing in it reacts): its
+    /// text fields and selects are stand-ins, as their live states belong
+    /// to the page shown.
+    pub inert: bool,
 }
 
 impl Env {
@@ -1714,6 +1719,23 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
         ),
         // A layout textarea by its id; a template's, one per list item, by
         // its element id.
+        NodeKind::Textarea(p) if env.inert => {
+            let mut d = div()
+                .min_h(px(touch::TARGET))
+                .rounded(px(10.))
+                .bg(pal.control);
+            if p.grow {
+                d = d.flex_1().min_w_0();
+            }
+            d.into_any_element()
+        }
+        NodeKind::Select(p) if env.inert => {
+            let mut d = div().min_h(px(touch::TARGET));
+            if p.grow {
+                d = d.flex_1().min_w_0();
+            }
+            d.into_any_element()
+        }
         NodeKind::Textarea(p) => match match &env.item {
             None => env.inputs.get(&node.id),
             Some(_) => env.item_inputs.get(env.element_id(&node.id).as_ref()),
