@@ -40,6 +40,9 @@ pub enum Justify {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TextStyle {
+    /// A page's large title (iOS Large Title, 34 pt bold; 26 pt bold on
+    /// the Mac), primary label.
+    LargeTitle,
     /// Window or pane title: 13 pt semibold, primary label.
     Title,
     /// Section header: 11 pt semibold, secondary label.
@@ -152,6 +155,8 @@ pub enum Symbol {
     CheckCircle,
     /// A filled circle with a downward arrow (downloading, installing).
     DownloadCircle,
+    /// An upward arrow (send).
+    ArrowUp,
 }
 
 /// Layout props shared by `row`, `column`, `scroll` and `sheet`.
@@ -551,6 +556,12 @@ pub enum ButtonVariant {
     Borderless,
     /// A push button for an action that destroys something.
     Destructive,
+    /// Text or a symbol in the accent color without a bezel: an iOS bar
+    /// button (Back, Cancel, Done, `⋯`).
+    Tinted,
+    /// A round button filled with the accent color holding a symbol: the
+    /// send button of an iOS composer.
+    Round,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

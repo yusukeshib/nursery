@@ -27,7 +27,8 @@ use nursery_core::ui::{
 use serde_json::Value;
 
 use crate::style::{
-    MONO_FONT, Palette, RADIUS, ROW_HEIGHT, TITLEBAR_HEIGHT, UI_FONT, text_metrics,
+    MONO_FONT, Palette, RADIUS, ROW_HEIGHT, TITLEBAR_HEIGHT, UI_FONT, control_text_size,
+    text_metrics, touch,
 };
 use crate::window::{OptionSelect, WindowView};
 
@@ -72,6 +73,9 @@ pub struct Env {
     pub widths: Rc<HashMap<String, f32>>,
     /// The window's text size relative to the default (⌘+ / ⌘-).
     pub scale: f32,
+    /// A touch screen (`$.view.touch`): controls take touch sizes
+    /// ([`crate::style::touch`]) and `hover_only` buttons always show.
+    pub touch: bool,
     /// Text here can be selected and copied (not inside pressables, which
     /// stay rows to click).
     pub selectable: bool,
@@ -192,6 +196,7 @@ fn symbol_icon(s: Symbol) -> Icon {
         Symbol::Pencil => Icon::default().data(PENCIL_SVG),
         Symbol::CheckCircle => Icon::default().data(CHECK_CIRCLE_SVG),
         Symbol::DownloadCircle => Icon::default().data(DOWNLOAD_CIRCLE_SVG),
+        Symbol::ArrowUp => Icon::new(IconName::ArrowUp),
     }
 }
 
@@ -932,6 +937,57 @@ fn link_text(
     }
 }
 
+/// A round accent button with a symbol (an iOS composer's send button):
+/// 28 pt drawn (30 on a touch screen) in a target of at least 44 pt there.
+#[allow(clippy::too_many_arguments)]
+fn round_button(
+    id: SharedString,
+    icon: Option<Symbol>,
+    tooltip: Option<String>,
+    disabled: bool,
+    on_click: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+    touch: bool,
+    fg: Hsla,
+    cx: &App,
+) -> Stateful<Div> {
+    let p = Palette::global(cx);
+    let (drawn, target, icon_size) = if touch {
+        (30., touch::TARGET, 18.)
+    } else {
+        (24., 24., 14.)
+    };
+    let mut disc = div()
+        .size(px(drawn))
+        .rounded_full()
+        .bg(p.accent)
+        .flex()
+        .items_center()
+        .justify_center();
+    if let Some(s) = icon {
+        disc = disc.child(icon_el(s, fg, icon_size));
+    }
+    let mut d = div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(target))
+        .child(disc);
+    if disabled {
+        d = d.opacity(0.4);
+    } else {
+        d = d.active(|s| s.opacity(0.6));
+        if let Some(h) = on_click {
+            d = d.cursor_pointer().on_click(h);
+        }
+    }
+    if let Some(t) = tooltip {
+        d = d.tooltip(move |window, cx| Tooltip::new(t.clone()).build(window, cx));
+    }
+    keep_mouse_down(d)
+}
+
 /// A macOS push / borderless button.
 #[allow(clippy::too_many_arguments)]
 fn button(
@@ -942,6 +998,7 @@ fn button(
     variant: ButtonVariant,
     disabled: bool,
     on_click: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+    touch: bool,
     cx: &App,
 ) -> Stateful<Div> {
     let p = Palette::global(cx);
@@ -950,8 +1007,21 @@ fn button(
         ButtonVariant::Bordered => (p.label, Some(p.control), Some(p.control_border)),
         ButtonVariant::Destructive => (p.red, Some(p.control), Some(p.control_border)),
         ButtonVariant::Borderless => (p.secondary, None, None),
+        ButtonVariant::Tinted => (p.accent, None, None),
+        ButtonVariant::Round => (p.on_accent, Some(p.accent), None),
     };
     let icon_only = label.is_none();
+    if variant == ButtonVariant::Round {
+        return round_button(id, icon, tooltip, disabled, on_click, touch, fg, cx);
+    }
+    // A touch screen: a 44 pt target for an icon, a taller button with a
+    // label (Apple's Human Interface Guidelines).
+    let (height, icon_size, text_size) = match (touch, icon_only) {
+        (true, true) => (touch::TARGET, touch::ICON, 0.),
+        (true, false) => (touch::BUTTON_HEIGHT, touch::ICON, control_text_size(1.)),
+        (false, true) => (24., 14., 13.),
+        (false, false) => (22., 14., 13.),
+    };
     let mut d = div()
         .id(id)
         .flex()
@@ -960,14 +1030,17 @@ fn button(
         .items_center()
         .justify_center()
         .gap(px(4.))
-        .h(px(if icon_only { 24. } else { 22. }))
-        .rounded(px(RADIUS - 1.))
-        .text_size(px(13.))
+        .h(px(height))
+        .rounded(px(if touch { 8. } else { RADIUS - 1. }))
+        .text_size(px(text_size))
         .text_color(fg);
-    d = if icon_only {
-        d.w(px(26.))
-    } else {
-        d.px(px(10.)).min_w(px(64.))
+    d = match (touch, icon_only) {
+        (true, true) => d.w(px(touch::TARGET)),
+        // A bar button: text only, its target as tall as the bar.
+        (true, false) if variant == ButtonVariant::Tinted => d.h(px(touch::TARGET)).px(px(8.)),
+        (true, false) => d.px(px(16.)).min_w(px(64.)).font_weight(FontWeight::MEDIUM),
+        (false, true) => d.w(px(26.)),
+        (false, false) => d.px(px(10.)).min_w(px(64.)),
     };
     if let Some(bg) = bg {
         d = d.bg(bg).shadow_xs();
@@ -981,7 +1054,13 @@ fn button(
         } else {
             fg
         };
-        d = d.child(icon_el(s, color, 14.));
+        // An iOS bar button's symbol is larger than a row's.
+        let size = if touch && variant == ButtonVariant::Tinted {
+            touch::BAR_ICON
+        } else {
+            icon_size
+        };
+        d = d.child(icon_el(s, color, size));
     }
     if let Some(l) = label {
         d = d.child(l);
@@ -991,7 +1070,8 @@ fn button(
     } else {
         let hover = p.hover;
         d = match variant {
-            ButtonVariant::Borderless => d.hover(move |s| s.bg(hover)),
+            ButtonVariant::Borderless if !touch => d.hover(move |s| s.bg(hover)),
+            ButtonVariant::Borderless | ButtonVariant::Tinted => d.active(|s| s.opacity(0.4)),
             _ => d.active(|s| s.opacity(0.85)),
         };
         if let Some(h) = on_click {
@@ -1008,6 +1088,58 @@ fn menu_button(node: &Node, p: &MenuButtonProps, env: &Env, cx: &App) -> AnyElem
     let pal = Palette::global(cx);
     let active = env.condition(&p.active);
     let color = if active { pal.accent } else { pal.secondary };
+    // A touch screen: a 44 pt button opening nursery's own menu, which
+    // takes iOS's sizes (GPUI Kit's popup menu keeps desktop sizes).
+    if env.touch
+        && let Some(view) = env.view.clone()
+    {
+        let entries = p.items.clone();
+        let item = env.item.clone();
+        let upward = p.upward;
+        let b = button(
+            env.element_id(&node.id),
+            None,
+            Some(p.icon),
+            None,
+            ButtonVariant::Tinted,
+            false,
+            None::<fn(&ClickEvent, &mut Window, &mut App)>,
+            true,
+            cx,
+        )
+        .on_mouse_down(MouseButton::Left, move |e, window, cx| {
+            cx.stop_propagation();
+            // An iOS pull-down menu opens from its button, aligned with it:
+            // below it (above it in the lower half of the window), its
+            // trailing edge at the button's in the right half.
+            let size = window.viewport_size();
+            let half = touch::TARGET / 2.;
+            let right = e.position.x > size.width / 2.;
+            let below = !upward && e.position.y < size.height / 2.;
+            let x = if right {
+                e.position.x + px(half)
+            } else {
+                e.position.x - px(half)
+            };
+            let y = if below {
+                e.position.y + px(half)
+            } else {
+                e.position.y - px(half)
+            };
+            let corner = match (below, right) {
+                (true, false) => Anchor::TopLeft,
+                (true, true) => Anchor::TopRight,
+                (false, false) => Anchor::BottomLeft,
+                (false, true) => Anchor::BottomRight,
+            };
+            let (entries, item) = (entries.clone(), item.clone());
+            let _ = view.update(cx, |v, cx| {
+                v.open_menu_at(point(x, y), corner, entries, item, cx)
+            });
+        });
+        let b = if active { b.text_color(color) } else { b };
+        return keep_mouse_down(div().flex_none().child(b)).into_any_element();
+    }
     let mut b = Button::new(env.element_id(&node.id))
         .ghost()
         .small()
@@ -1277,10 +1409,19 @@ fn sheet(node: &Node, p: &SheetProps, env: &Env, cx: &App) -> AnyElement {
         .max_w(relative(1.))
         .flex()
         .flex_col()
-        .gap(px(p.gap.unwrap_or(12.)))
-        .p(px(20.))
-        .bg(pal.window)
-        .rounded(px(10.))
+        .gap(px(p.gap.unwrap_or(12.)));
+    // iOS: the sheet's own bar (Cancel, title, action) is its top edge;
+    // an elevated grouped background, as the system's sheets have.
+    let card = if env.touch {
+        card.pt(px(2.))
+            .px(px(16.))
+            .pb(px(20.))
+            .bg(pal.card)
+            .rounded(px(12.))
+    } else {
+        card.p(px(20.)).bg(pal.window).rounded(px(10.))
+    };
+    let card = card
         .border_1()
         .border_color(pal.separator)
         .shadow_lg()
@@ -1410,14 +1551,29 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             };
             if style == PressStyle::Row || p.direction != Some(Direction::Column) {
                 // Taller with larger text (rows are never shorter than at
-                // the default size).
-                d = d.h(px((ROW_HEIGHT * env.scale.max(1.)).round()));
+                // the default size), and a touch target on a touch screen.
+                let height = if env.touch {
+                    touch::ROW_HEIGHT
+                } else {
+                    (ROW_HEIGHT * env.scale.max(1.)).round()
+                };
+                d = d.h(px(height));
+            }
+            if env.touch {
+                // An iOS list row: Body text, gray while pressed.
+                let pressed = pal.hover;
+                d = d
+                    .text_size(px(control_text_size(1.)))
+                    .active(move |s| s.bg(pressed));
             }
             let (mut d, mut inner) = track_hover(d, node, env);
             inner.dimmed = dimmed;
             // A row is clicked, not selected from.
             inner.selectable = false;
-            if style == PressStyle::Row && selected {
+            // On a touch screen the list and the session are separate pages
+            // (iPhone) or the selection is shown by the content (iPad): rows
+            // are not highlighted, as in Mail.
+            if style == PressStyle::Row && selected && !env.touch {
                 if env.window_active {
                     d = d.bg(pal.accent);
                     inner.on_accent = true;
@@ -1425,7 +1581,11 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                     d = d.bg(pal.inactive_selection);
                 }
             }
-            let double = p.double_action.as_ref().and_then(|a| env.on_action(a));
+            let double = p
+                .double_action
+                .as_ref()
+                .filter(|_| !env.touch)
+                .and_then(|a| env.on_action(a));
             if let Some(handler) = env.on_action(&p.action) {
                 d = d.on_click(move |e: &ClickEvent, window: &mut Window, cx: &mut App| {
                     // The first click runs `action`; a double click runs
@@ -1494,10 +1654,11 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
             } else {
                 text
             };
-            // Replies are text to read: the body size of SF Pro, as the
-            // user's messages and thinking.
+            // Replies are text to read: the `body` role, as the user's
+            // messages and thinking.
+            let (size, _, _) = text_metrics(TextStyle::Body);
             div()
-                .text_size(env.size(13.))
+                .text_size(env.size(size))
                 .text_color(pal.label)
                 .child(
                     TextView::markdown(env.element_id(&node.id), text).selectable(env.selectable),
@@ -1510,7 +1671,10 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 .expanded
                 .get(&key)
                 .copied()
-                .unwrap_or_else(|| env.condition(&p.open));
+                // A phone screen is too small for blocks open by default
+                // (an edit's diff): on a touch screen every block starts
+                // closed and opens on a tap.
+                .unwrap_or_else(|| !env.touch && env.condition(&p.open));
             let mut kids = node.children.iter();
             let header = match kids.next() {
                 Some(h) => render_node(h, env, cx),
@@ -1559,6 +1723,13 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 let field = Textarea::new(state).disabled(disabled);
                 let mut d = match p.variant.unwrap_or(TextareaVariant::Field) {
                     // Controls use the UI font, also in a `mono` container.
+                    // iOS: a borderless field on a fill, rounded.
+                    TextareaVariant::Field if env.touch => div()
+                        .font_family(UI_FONT)
+                        .rounded(px(10.))
+                        .bg(pal.control)
+                        .px(px(4.))
+                        .child(field.appearance(false).bordered(false).large()),
                     TextareaVariant::Field => div().font_family(UI_FONT).child(field.small()),
                     TextareaVariant::Search => div()
                         .flex()
@@ -1569,12 +1740,10 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                         .rounded(px(RADIUS))
                         .bg(pal.quaternary.opacity(0.6))
                         .child(icon_el(Symbol::Search, pal.secondary, 13.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(field.appearance(false).bordered(false).small()),
-                        ),
+                        .child(div().flex_1().min_w_0().child({
+                            let f = field.appearance(false).bordered(false);
+                            if env.touch { f.large() } else { f.small() }
+                        })),
                 };
                 if p.grow {
                     d = d.flex_1().min_w_0();
@@ -1606,10 +1775,12 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                 p.variant.unwrap_or(ButtonVariant::Bordered),
                 env.condition(&p.disabled),
                 env.on_action(&p.action),
+                env.touch,
                 cx,
             )
             .test_support();
-            if p.hover_only && !env.in_hover {
+            // Without hover (a touch screen) they always show.
+            if p.hover_only && !env.in_hover && !env.touch {
                 // Takes no room until the pointer is over its row, so the
                 // row's text is not cut short for buttons nobody sees.
                 div().into_any_element()
@@ -1698,7 +1869,7 @@ fn unsupported(type_name: &str, reason: &str, cx: &App) -> AnyElement {
         .border_dashed()
         .border_color(p.orange)
         .text_color(p.orange)
-        .text_size(px(11.))
+        .text_size(px(text_metrics(TextStyle::Caption).0))
         .p(px(4.))
         .child(format!("unsupported: {type_name} ({reason})"))
         .into_any_element()

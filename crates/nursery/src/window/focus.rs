@@ -81,6 +81,9 @@ impl WindowView {
         let hidden = self.focus_is_hidden(window, cx);
         let idle = hidden || self.focus_is_idle(window, cx);
         match self.composer(cx) {
+            // A touch screen opens its keyboard for a focused text field:
+            // the composer takes focus only when tapped.
+            Some(_) if self.touch => {}
             Some(state) if pending || idle => {
                 if !state.read(cx).focus_handle(cx).is_focused(window) {
                     state.update(cx, |s, cx| s.focus(window, cx));

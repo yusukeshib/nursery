@@ -3,6 +3,8 @@
 //! 13 pt items 22 pt high whose highlight is a rounded accent band with
 //! white text, inset separators, and Finder's row of color dots.
 //!
+//! On iOS the same menu takes iOS's sizes (see [`Metrics`]).
+//!
 //! gpui 0.3 has no native context menu (its platform layer builds only the
 //! application and Dock menus), and GPUI Kit's popup menu has its own
 //! look, so nursery draws the menu itself.
@@ -24,6 +26,9 @@ use crate::window::WindowView;
 pub struct ContextMenuState {
     /// Where it was opened (window coordinates).
     pub at: Point<Pixels>,
+    /// The menu's corner at `at`: top left for a context menu; for a
+    /// button's menu on a touch screen, the corner nearest the button.
+    pub corner: gpui::Anchor,
     pub entries: Vec<MenuEntry>,
     /// The template item of the row it belongs to.
     pub item: Option<Rc<Value>>,
@@ -37,6 +42,10 @@ pub enum Row {
     Item {
         label: String,
         action: Option<ActionProp>,
+        /// The element of the entry's `for_each` it was made for (its
+        /// action runs with it), else the menu's item.
+        item: Option<Rc<Value>>,
+        checked: bool,
     },
     Header(String),
     Separator,
@@ -55,6 +64,33 @@ impl ContextMenuState {
         let mut rows = Vec::new();
         let mut separator = false;
         for e in &self.entries {
+            // An entry with `for_each`: one item per element.
+            if let Some(f) = &e.for_each {
+                let elements: Vec<Value> = path::eval(f, env.scope())
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                for el in elements {
+                    let mut scoped = env.clone();
+                    let el = Rc::new(el);
+                    scoped.item = Some(el.clone());
+                    if e.visible.is_some() && !scoped.condition(&e.visible) {
+                        continue;
+                    }
+                    if let Some(l) = &e.label {
+                        if std::mem::take(&mut separator) {
+                            rows.push(Row::Separator);
+                        }
+                        rows.push(Row::Item {
+                            label: scoped.text(l),
+                            action: e.action.clone(),
+                            item: Some(el),
+                            checked: e.checked.is_some() && scoped.condition(&e.checked),
+                        });
+                    }
+                }
+                continue;
+            }
             if e.visible.is_some() && !env.condition(&e.visible) {
                 continue;
             }
@@ -79,6 +115,8 @@ impl ContextMenuState {
                 rows.push(Row::Item {
                     label: env.text(l),
                     action: e.action.clone(),
+                    item: self.item.clone(),
+                    checked: e.checked.is_some() && env.condition(&e.checked),
                 });
             }
         }
@@ -97,28 +135,92 @@ pub fn selectable(r: &Row) -> bool {
     )
 }
 
-/// Item height, inner padding and corner radii (macOS menus).
-const ITEM_HEIGHT: f32 = 22.;
-const PANEL_PADDING: f32 = 5.;
-const ITEM_INSET: f32 = 9.;
-const PANEL_RADIUS: f32 = 6.;
-const HIGHLIGHT_RADIUS: f32 = 4.;
-const DOT: f32 = 12.;
+/// Sizes of the menu: a macOS menu, or on iOS its menus (44 pt rows of
+/// 17 pt text, 13 pt corners, hairlines between items and a band between
+/// groups, a gray highlight).
+struct Metrics {
+    item_height: f32,
+    panel_padding: f32,
+    item_inset: f32,
+    panel_radius: f32,
+    highlight_radius: f32,
+    dot: f32,
+    dot_gap: f32,
+    text: f32,
+    header_text: f32,
+    min_width: f32,
+    /// Side of a checkmark, and its gap to the label.
+    check: f32,
+    check_gap: f32,
+    /// Widest the panel gets (iOS menus have one width).
+    max_width: f32,
+    /// A hairline between items (iOS).
+    item_lines: bool,
+    /// Height of a group separator.
+    separator: f32,
+}
+
+const METRICS: Metrics = if cfg!(target_os = "ios") {
+    Metrics {
+        item_height: 44.,
+        panel_padding: 0.,
+        item_inset: 16.,
+        panel_radius: 13.,
+        highlight_radius: 0.,
+        dot: 26.,
+        dot_gap: 12.,
+        text: 17.,
+        header_text: 13.,
+        min_width: 250.,
+        max_width: 250.,
+        check: 16.,
+        check_gap: 10.,
+        item_lines: true,
+        separator: 8.,
+    }
+} else {
+    Metrics {
+        item_height: 22.,
+        panel_padding: 5.,
+        item_inset: 9.,
+        panel_radius: 6.,
+        highlight_radius: 4.,
+        dot: 12.,
+        dot_gap: 8.,
+        text: 13.,
+        header_text: 11.,
+        min_width: 180.,
+        max_width: 10_000.,
+        check: 12.,
+        check_gap: 4.,
+        item_lines: false,
+        separator: 11.,
+    }
+};
 
 /// The menu over the window: a transparent layer that closes it on a click
 /// outside, and the menu at its position (kept inside the window).
 pub fn render(state: &ContextMenuState, env: &Env, cx: &mut Context<WindowView>) -> AnyElement {
     let p = *Palette::global(cx);
+    let m = &METRICS;
     let rows = state.rows(env);
     let item = state.item.clone();
     let mut panel = div()
         .id("context-menu")
         .flex()
         .flex_col()
-        .min_w(px(180.))
-        .p(px(PANEL_PADDING))
-        .rounded(px(PANEL_RADIUS))
-        .bg(p.menu)
+        .min_w(px(m.min_width))
+        .max_w(px(m.max_width))
+        .p(px(m.panel_padding))
+        .rounded(px(m.panel_radius))
+        .overflow_hidden()
+        // iOS draws no blur behind it: an opaque panel keeps the text
+        // behind from showing through.
+        .bg(if m.item_lines {
+            p.menu.opacity(1.)
+        } else {
+            p.menu
+        })
         .border_1()
         .border_color(p.menu_border)
         .shadow(vec![
@@ -138,48 +240,89 @@ pub fn render(state: &ContextMenuState, env: &Env, cx: &mut Context<WindowView>)
             },
         ])
         .font_family(UI_FONT)
-        .text_size(px(13.))
-        .line_height(px(16.))
+        .text_size(px(menu_text(m)))
+        .line_height(px((menu_text(m) * 1.25).round()))
         .text_color(p.label)
         // Clicks inside do not reach the layer that closes the menu.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+    let has_checks = state
+        .entries
+        .iter()
+        .any(|e| e.checked.is_some() && e.label.is_some());
+    let mut after_item = false;
     for (i, row) in rows.into_iter().enumerate() {
+        // iOS: a hairline between two items of a group.
+        let item_row = matches!(row, Row::Item { .. } | Row::Tags { .. });
+        if m.item_lines && item_row && std::mem::replace(&mut after_item, true) {
+            panel = panel.child(div().h(px(0.5)).ml(px(m.item_inset)).bg(p.menu_separator));
+        }
+        if !item_row {
+            after_item = false;
+        }
         panel = panel.child(match row {
+            // iOS: a darker gap between groups.
+            Row::Separator if m.item_lines => div()
+                .h(px(m.separator))
+                .bg(hsla(0., 0., 0., 0.18))
+                .into_any_element(),
             Row::Separator => div()
-                .h(px(11.))
-                .px(px(ITEM_INSET))
+                .h(px(m.separator))
+                .px(px(m.item_inset))
                 .flex()
                 .items_center()
                 .child(div().h(px(1.)).w_full().bg(p.menu_separator))
                 .into_any_element(),
             Row::Header(text) => div()
-                .h(px(ITEM_HEIGHT))
-                .px(px(ITEM_INSET))
+                .h(px(m.item_height))
+                .px(px(m.item_inset))
                 .flex()
                 .items_center()
-                .text_size(px(11.))
+                .text_size(px(m.header_text))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.secondary)
                 .child(text)
                 .into_any_element(),
-            Row::Item { label, action } => {
+            Row::Item {
+                label,
+                action,
+                item: row_item,
+                checked,
+            } => {
                 let on = state.highlighted == Some(i) && action.is_some();
                 let mut d = div()
                     .id(SharedString::from(format!("context-menu-item-{i}")))
-                    .h(px(ITEM_HEIGHT))
-                    .px(px(ITEM_INSET))
+                    .h(px(m.item_height))
+                    .px(px(m.item_inset))
                     .flex()
                     .items_center()
-                    .rounded(px(HIGHLIGHT_RADIUS))
-                    .child(label);
+                    .gap(px(m.check_gap))
+                    .rounded(px(m.highlight_radius));
+                // A menu with checkable items keeps room for the checkmark
+                // in front of every item, as the system's menus do.
+                if has_checks {
+                    let mark = div().w(px(m.check)).flex_none().flex().items_center();
+                    d = d.child(if checked {
+                        mark.child(
+                            Icon::new(IconName::Check)
+                                .with_size(px(m.check))
+                                .text_color(p.label),
+                        )
+                    } else {
+                        mark
+                    });
+                }
+                d = d.child(label);
                 match action {
                     None => d = d.text_color(p.tertiary),
                     Some(a) => {
-                        if on {
+                        if on && m.item_lines {
+                            // iOS highlights a pressed item in gray.
+                            d = d.bg(p.menu_separator);
+                        } else if on {
                             d = d.bg(p.accent).text_color(p.on_accent);
                         }
-                        let item = item.clone();
+                        let item = row_item.clone();
                         d = d
                             .on_hover(cx.listener(move |v, hovered: &bool, _, cx| {
                                 v.highlight_menu_row(i, *hovered, cx)
@@ -197,7 +340,7 @@ pub fn render(state: &ContextMenuState, env: &Env, cx: &mut Context<WindowView>)
                     let checked = set == Some(c);
                     let mut dot = div()
                         .id(SharedString::from(format!("tag-{}", c.as_str())))
-                        .size(px(DOT))
+                        .size(px(m.dot))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -209,7 +352,7 @@ pub fn render(state: &ContextMenuState, env: &Env, cx: &mut Context<WindowView>)
                     if checked {
                         dot = dot.child(
                             Icon::new(IconName::Check)
-                                .with_size(px(9.))
+                                .with_size(px(m.dot * 0.75))
                                 .text_color(hsla(0., 0., 1., 1.)),
                         );
                     }
@@ -224,11 +367,11 @@ pub fn render(state: &ContextMenuState, env: &Env, cx: &mut Context<WindowView>)
                     dot.test_support().into_any_element()
                 });
                 div()
-                    .h(px(ITEM_HEIGHT + 4.))
-                    .px(px(ITEM_INSET))
+                    .h(px(m.item_height + 4.))
+                    .px(px(m.item_inset))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(m.dot_gap))
                     .children(dots.collect::<Vec<_>>())
                     .into_any_element()
             }
@@ -248,6 +391,7 @@ pub fn render(state: &ContextMenuState, env: &Env, cx: &mut Context<WindowView>)
             .child(
                 anchored()
                     .position(state.at)
+                    .anchor(state.corner)
                     .snap_to_window_with_margin(px(4.))
                     .child(panel),
             ),
@@ -272,6 +416,16 @@ pub fn step(rows: &[Row], from: Option<usize>, down: bool) -> Option<usize> {
     None
 }
 
+/// The items' text size: Body of Dynamic Type on iOS (17 pt at the
+/// default setting), 13 pt on the Mac.
+fn menu_text(m: &Metrics) -> f32 {
+    if cfg!(target_os = "ios") {
+        crate::style::control_text_size(1.)
+    } else {
+        m.text
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ActionProp, Row, step};
@@ -280,6 +434,8 @@ mod tests {
         Row::Item {
             label: l.into(),
             action: Some(ActionProp::parse("x".into())),
+            item: None,
+            checked: false,
         }
     }
 

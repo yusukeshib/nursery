@@ -172,6 +172,9 @@ pub struct StatsData {
     /// Context usage in percent; null when unknown (right after a
     /// compaction, or without the context window).
     pub context_percent: Option<f64>,
+    /// The context usage rounded to a whole percent (`55%`); empty when
+    /// unknown.
+    pub context_percent_text: String,
     /// Over 70 % (pi shows it as a warning) / over 90 % (as an error).
     pub context_warning: bool,
     pub context_error: bool,
@@ -254,6 +257,7 @@ pub fn data(stats: Option<&Value>, state: Option<&Value>, observed: &Observed) -
         context_text,
         model_text,
         context_percent: percent,
+        context_percent_text: percent.map_or_else(String::new, |p| format!("{}%", js_fixed(p, 0))),
         context_warning: p > 70.0 && p <= 90.0,
         context_error: p > 90.0,
     }

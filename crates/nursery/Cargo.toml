@@ -43,3 +43,7 @@ gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }
 # time in debug builds unless embedded; an iOS device cannot reach that
 # folder, so they are embedded in every iOS build (feature unification).
 rust-embed = { version = "8", features = ["debug-embed"] }
+# The status bar's style (light or dark content).
+gpui_platform_ios = "=0.3.0"
+# Dynamic Type text sizes (`UIFont.preferredFont(forTextStyle:)`).
+objc2-ui-kit = { version = "0.3.2", features = ["UIFont", "UIFontDescriptor"] }
