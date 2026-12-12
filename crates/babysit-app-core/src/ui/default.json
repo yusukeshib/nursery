@@ -417,10 +417,12 @@
             "children": [
               {
                 "id": "children",
-                "type": "column",
+                "type": "collapsible",
                 "gap": 2,
+                "open": "$.children",
                 "visible": "$.children",
                 "children": [
+                  { "id": "children-head", "type": "text", "text": "{{ $.children_summary }}", "style": "caption" },
                   {
                     "id": "child",
                     "type": "for_each",
@@ -438,8 +440,8 @@
                           { "id": "child-agent", "type": "icon", "symbol": "agent", "style": "secondary", "visible": "item.deck" },
                           { "id": "child-subagent", "type": "icon", "symbol": "subagent", "style": "secondary", "visible": "item.pi_rpc" },
                           { "id": "child-process", "type": "icon", "symbol": "terminal", "style": "secondary", "visible": "item.process" },
-                          { "id": "child-label", "type": "text", "text": "{{ item.label }}", "style": "secondary", "truncate": true, "grow": true, "visible": "!$.view.touch" },
-                          { "id": "child-label-touch", "type": "text", "text": "{{ item.label }}", "style": "caption", "truncate": true, "grow": true, "visible": "$.view.touch" },
+                          { "id": "child-label", "type": "text", "text": "{{ item.label }}", "style": "body", "truncate": true, "grow": true },
+                          { "id": "child-id", "type": "text", "text": "{{ item.id }}", "style": "caption", "url": "{{ item.url }}" },
                           { "id": "child-host", "type": "text", "text": "{{ item.host_label }}", "style": "tertiary", "visible": "item.host_label" },
                           { "id": "child-duration", "type": "text", "text": "{{ item.duration }}", "style": "tertiary" }
                         ]

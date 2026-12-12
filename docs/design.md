@@ -175,9 +175,12 @@ skipped.
   the dialog offers and who answers instead (below).
 - **Running children** of the open session (subagents and processes it
   started, by babysit's `parent`, on any host) are listed above the
-  composer, all of them, oldest first: kind icon, title (else the
-  command), the host when it is not the open session's, and how long it
-  has run. Clicking one opens it (Back returns). Ended ones leave the list.
+  composer, all of them, oldest first, under a collapsible header
+  counting them by kind ("4 agents, 1 process running") (open by default; the user's toggle is kept per session, the
+  same on the Mac and iOS): kind icon, title (else the command) in the
+  normal label color, the session id as a link (accent), the host when
+  it is not the open session's, and how long it has run. Clicking a row
+  or its id opens it (Back returns). Ended ones leave the list.
 - **Extension dialogs** sit in the transcript as pi's terminal interface
   shows them, without a card, in SF Pro (they are UI, not transcript
   text): an orange warning symbol while pi waits, the title and message,
