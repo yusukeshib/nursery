@@ -2,7 +2,7 @@
 //! report, the filter, the collapsed hosts and the persisted state
 //! (`state.json`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,14 @@ pub(super) struct SessionList {
     pub(super) list_rev: u64,
     /// The sessions of `sessions` (see [`super::SessionHeader::listed`]).
     pub(super) listed: Arc<BTreeSet<SessionRef>>,
+    /// The transport's own hosts (see
+    /// [`crate::transport::Transport::base_hosts`]); `local` without one.
+    pub(super) base_hosts: Vec<String>,
+    /// Hosts the user added with `add_host` (persisted).
+    pub(super) configured_hosts: Vec<String>,
+    /// Tells the list watcher the fixed hosts ([`Self::fixed_hosts`]) when
+    /// they change.
+    fixed_tx: Option<mpsc::UnboundedSender<Vec<String>>>,
     /// Remote hosts from `babysit hosts`.
     pub(super) hosts: Vec<String>,
     /// `babysit hosts` has answered once: `hosts` is the host set.
@@ -88,6 +96,9 @@ impl SessionList {
             sessions: Vec::new(),
             list_rev: 0,
             listed: Arc::default(),
+            base_hosts: vec!["local".to_owned()],
+            configured_hosts: state.hosts,
+            fixed_tx: None,
             hosts: Vec::new(),
             hosts_read: false,
             this_host: None,
@@ -123,10 +134,10 @@ impl SessionList {
     }
 
     /// Whether nursery reads sessions from `host` (resolved, see
-    /// [`crate::link::resolve`]): `local`, a host `babysit hosts` names, or
-    /// one with listed rows.
+    /// [`crate::link::resolve`]): a fixed host ([`Self::fixed_hosts`]), a
+    /// host `babysit hosts` names, or one with listed rows.
     pub(super) fn knows_host(&self, host: &str) -> bool {
-        host == "local"
+        self.fixed_hosts().iter().any(|h| h == host)
             || self.hosts.iter().any(|h| h == host)
             || self.sessions.iter().any(|s| s.host == host)
     }
@@ -140,15 +151,31 @@ impl SessionList {
             || (self.this_host.is_none() && host.starts_with("ts://"))
     }
 
-    /// `local`, then the remote hosts.
-    pub(super) fn host_options(&self) -> Vec<String> {
-        let mut out = vec!["local".to_owned()];
-        out.extend(self.hosts.iter().filter(|h| *h != "local").cloned());
+    /// The hosts followed whatever `babysit hosts` says: the transport's
+    /// own (`local` on the Mac), then those the user added.
+    pub(super) fn fixed_hosts(&self) -> Vec<String> {
+        let mut out = self.base_hosts.clone();
+        for h in &self.configured_hosts {
+            if !out.contains(h) {
+                out.push(h.clone());
+            }
+        }
         out
     }
 
-    /// Hosts in sidebar order: `local`, `babysit hosts`, then hosts only
-    /// seen in the list; only the filter's hosts when it names some.
+    /// The fixed hosts, then the remote hosts.
+    pub(super) fn host_options(&self) -> Vec<String> {
+        let mut out = self.fixed_hosts();
+        for h in &self.hosts {
+            if !out.contains(h) {
+                out.push(h.clone());
+            }
+        }
+        out
+    }
+
+    /// Hosts in sidebar order: the fixed hosts, `babysit hosts`, then hosts
+    /// only seen in the list; only the filter's hosts when it names some.
     pub(super) fn sidebar_hosts(&self) -> Vec<String> {
         let mut out = self.host_options();
         for s in &self.sessions {
@@ -180,6 +207,7 @@ impl SessionList {
                 id: s.id.clone(),
             }),
             tags: self.tags.clone(),
+            hosts: self.configured_hosts.clone(),
         };
         // Through a file beside it, renamed over it once complete: a crash
         // or a full disk while writing leaves the old file, never a part.
@@ -268,8 +296,12 @@ impl Engine {
     pub(super) fn start_list(&mut self) {
         if let Some(t) = self.transport.clone() {
             let this_host = t.clone();
+            self.list.base_hosts = t.base_hosts();
+            let (fixed_tx, fixed_rx) = mpsc::unbounded();
+            self.list.fixed_tx = Some(fixed_tx);
+            let fixed = self.list.fixed_hosts();
             self.pollers = vec![
-                self.spawn_task(|weak| watch_sessions(weak, t)),
+                self.spawn_task(|weak| watch_sessions(weak, t, fixed, fixed_rx)),
                 self.spawn_task(|weak| read_this_host(weak, this_host)),
             ];
         }
@@ -387,6 +419,44 @@ impl Engine {
         self.save_state();
     }
 
+    /// Follows `host` besides the fixed hosts (see [`Action::AddHost`]).
+    ///
+    /// [`Action::AddHost`]: super::Action::AddHost
+    pub(super) fn add_host(&mut self, host: &str) -> Result<(), String> {
+        let host = match normalize_host(host, &self.list.base_hosts) {
+            Ok(h) => h,
+            Err(e) => return self.fail(format!("add_host: {e}")),
+        };
+        if self.list.fixed_hosts().contains(&host) {
+            return Ok(());
+        }
+        self.list.configured_hosts.push(host);
+        self.fixed_hosts_changed();
+        Ok(())
+    }
+
+    /// Stops following a host added with [`Self::add_host`].
+    pub(super) fn remove_host(&mut self, host: &str) -> Result<(), String> {
+        let host = host.trim();
+        let Some(i) = self.list.configured_hosts.iter().position(|h| h == host) else {
+            return self.fail(format!("remove_host: `{host}` was not added"));
+        };
+        let host = self.list.configured_hosts.remove(i);
+        // Until `babysit hosts` answers again (it may still list it).
+        self.list.hosts.retain(|h| *h != host);
+        self.fixed_hosts_changed();
+        Ok(())
+    }
+
+    /// Saves the added hosts and tells the list watcher.
+    fn fixed_hosts_changed(&mut self) {
+        self.save_state();
+        if let Some(tx) = &self.list.fixed_tx {
+            let _ = tx.unbounded_send(self.list.fixed_hosts());
+        }
+        self.mark();
+    }
+
     /// Sets a session's color tag (its current color clears it).
     pub(super) fn set_tag(&mut self, host: &str, id: &str, color: TagColor) -> Result<(), String> {
         self.list.tags.set(host, id, color, tags::now());
@@ -422,6 +492,32 @@ impl Engine {
     }
 }
 
+/// `host` as [`Engine::add_host`] takes it: trimmed and not empty. Where
+/// the transport has no `local` host (`base`), babysit runs elsewhere
+/// only: a tailnet host, `ts://<name>`, which a bare `<name>` means.
+pub(super) fn normalize_host(host: &str, base: &[String]) -> Result<String, String> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err("no host".to_owned());
+    }
+    if base.iter().any(|h| h == "local") {
+        return Ok(host.to_owned());
+    }
+    let host = if host.contains("://") {
+        host.to_owned()
+    } else {
+        format!("ts://{host}")
+    };
+    match host.strip_prefix("ts://") {
+        Some(name)
+            if !name.is_empty() && !name.contains(|c: char| c == '/' || c.is_whitespace()) =>
+        {
+            Ok(host)
+        }
+        _ => Err(format!("`{host}` is not a tailnet host (ts://<name>)")),
+    }
+}
+
 /// Reads this machine's tailnet host from babysit, again every
 /// [`HOSTS_INTERVAL`] until it has one: a `babysit serve` that is not on
 /// the tailnet yet can join later. Once known, it is kept.
@@ -451,8 +547,11 @@ async fn read_this_host(weak: Weak<RefCell<Engine>>, transport: SharedTransport)
 
 /// What [`watch_sessions`] waits for.
 enum WatchMsg {
-    /// `babysit hosts` answered.
-    Hosts(anyhow::Result<Vec<String>>),
+    /// `babysit hosts` answered, to a call made at the generation of the
+    /// fixed hosts ([`Watch::generation`]) given.
+    Hosts(u64, anyhow::Result<Vec<String>>),
+    /// The fixed hosts changed (see [`SessionList::fixed_hosts`]).
+    Fixed(Vec<String>),
     Event(String, HostEvent),
 }
 
@@ -462,12 +561,21 @@ struct Watch {
     tx: mpsc::UnboundedSender<(String, HostEvent)>,
     watchers: HashMap<String, Task<()>>,
     state: HostSessions,
-    /// `local` and the hosts of `babysit hosts`, once it has answered (only
-    /// `local` while it has only failed).
+    /// The hosts followed whatever `babysit hosts` says.
+    fixed: Vec<String>,
+    /// The last answer of `babysit hosts`.
+    reported: Option<Vec<String>>,
+    /// The fixed hosts and those of `babysit hosts`, once it has answered
+    /// (only the fixed hosts while it has only failed).
     known: Option<Vec<String>>,
     /// The hosts known so far, for the next `babysit hosts` (see
     /// [`crate::transport::Transport::hosts`]).
     seeds: Rc<RefCell<Vec<String>>>,
+    /// Counts changes of the fixed hosts: an answer to a call made before
+    /// the last one is dropped (it may name a host just removed).
+    generation: Rc<Cell<u64>>,
+    /// Makes the hosts task call `babysit hosts` at once.
+    kick: mpsc::UnboundedSender<()>,
     /// A `babysit hosts` result for `$.hosts` not given to the engine yet.
     hosts: Option<anyhow::Result<Vec<String>>>,
     changed: bool,
@@ -489,41 +597,45 @@ impl Watch {
     /// can be read).
     fn apply(&mut self, ex: &LocalExecutor<'static>, msg: WatchMsg) -> bool {
         match msg {
-            WatchMsg::Hosts(Ok(hosts)) => {
-                let mut known = vec!["local".to_owned()];
-                for h in hosts {
-                    if !known.contains(&h) {
-                        known.push(h);
-                    }
-                }
-                // Hosts that left the set take their watcher (and its
-                // events process) and rows along.
-                let gone: Vec<String> = self
-                    .watchers
-                    .keys()
-                    .filter(|h| !known.contains(h))
-                    .cloned()
-                    .collect();
-                for h in &gone {
-                    self.watchers.remove(h);
-                    self.changed |= self.state.remove_host(h);
-                }
-                for h in &known {
-                    self.watch(ex, h);
-                }
-                let first = self.known.as_ref() != Some(&known);
+            // The fixed hosts changed since; the call made since answers.
+            WatchMsg::Hosts(generation, _) if generation != self.generation.get() => false,
+            WatchMsg::Hosts(_, Ok(hosts)) => {
                 let recovered = matches!(self.hosts, Some(Err(_)));
-                self.hosts = Some(Ok(known[1..].to_vec()));
-                self.seeds.replace(known.clone());
-                self.known = Some(known);
-                first || recovered || !gone.is_empty()
+                self.hosts = Some(Ok(hosts.clone()));
+                self.reported = Some(hosts);
+                self.set_known(ex) || recovered
             }
-            WatchMsg::Hosts(Err(e)) => {
-                // The last host set stays (at first only `local`).
+            WatchMsg::Hosts(_, Err(e)) => {
+                // The last host set stays (at first only the fixed hosts).
                 let first = self.known.is_none();
-                self.known.get_or_insert_with(|| vec!["local".to_owned()]);
+                if first {
+                    self.set_known(ex);
+                }
                 self.hosts = Some(Err(e));
                 first
+            }
+            WatchMsg::Fixed(fixed) => {
+                // A removed host may be in the last answer only because it
+                // was asked (see `Transport::hosts`): the next call says.
+                let removed = self.fixed.iter().any(|h| !fixed.contains(h));
+                if let Some(r) = &mut self.reported {
+                    r.retain(|h| fixed.contains(h) || !self.fixed.contains(h));
+                }
+                self.fixed = fixed;
+                self.generation.set(self.generation.get() + 1);
+                let _ = self.kick.unbounded_send(());
+                if self.known.is_some() {
+                    self.set_known(ex);
+                } else {
+                    let fixed = self.fixed.clone();
+                    self.follow_only(ex, &fixed);
+                }
+                if removed || self.known.is_none() {
+                    // Hosts found through a removed host are kept only if
+                    // the remaining fixed hosts still report them.
+                    self.seeds.replace(self.fixed.clone());
+                }
+                true
             }
             // Late events of a watcher that was removed.
             WatchMsg::Event(host, _) if !self.watchers.contains_key(&host) => false,
@@ -535,6 +647,41 @@ impl Watch {
         }
     }
 
+    /// Sets the known hosts: the fixed ones and those last reported.
+    /// Returns whether they changed.
+    fn set_known(&mut self, ex: &LocalExecutor<'static>) -> bool {
+        let mut known = self.fixed.clone();
+        for h in self.reported.iter().flatten() {
+            if !known.contains(h) {
+                known.push(h.clone());
+            }
+        }
+        let gone = self.follow_only(ex, &known);
+        let changed = self.known.as_ref() != Some(&known);
+        self.seeds.replace(known.clone());
+        self.known = Some(known);
+        changed || gone
+    }
+
+    /// Follows exactly `hosts`: hosts that left the set take their watcher
+    /// (and its events stream) and rows along. Returns whether any left.
+    fn follow_only(&mut self, ex: &LocalExecutor<'static>, hosts: &[String]) -> bool {
+        let gone: Vec<String> = self
+            .watchers
+            .keys()
+            .filter(|h| !hosts.contains(h))
+            .cloned()
+            .collect();
+        for h in &gone {
+            self.watchers.remove(h);
+            self.changed |= self.state.remove_host(h);
+        }
+        for h in hosts {
+            self.watch(ex, h);
+        }
+        !gone.is_empty()
+    }
+
     /// Every known host has reported (its snapshot, or an error).
     fn loaded(&self) -> bool {
         self.known
@@ -544,25 +691,37 @@ impl Watch {
 }
 
 /// Keeps the session list current: the one owner of the host set. It
-/// follows `local` from the start, reads `babysit hosts` ([`HOSTS_INTERVAL`]
-/// after each answer, [`POLL_INTERVAL`] after each failed call)
-/// and keeps one watcher per host ([`watch_host`]: `babysit events`, or
+/// follows the fixed hosts (`fixed`, then what `fixed_rx` tells) from the
+/// start, reads `babysit hosts` ([`HOSTS_INTERVAL`] after each answer,
+/// [`POLL_INTERVAL`] after each failed call, at once when the fixed hosts
+/// change) and keeps one watcher per host ([`watch_host`]: `babysit events`, or
 /// polling where a host has none), adding and removing watchers, rows and
 /// `$.hosts` as hosts come and go. A host's first report and host set
 /// changes are published at once; later changes are gathered for
 /// [`LIST_COALESCE`]. The list is loaded once every known host has
 /// reported.
-async fn watch_sessions(weak: Weak<RefCell<Engine>>, transport: SharedTransport) {
+async fn watch_sessions(
+    weak: Weak<RefCell<Engine>>,
+    transport: SharedTransport,
+    fixed: Vec<String>,
+    fixed_rx: mpsc::UnboundedReceiver<Vec<String>>,
+) {
     let (tx, rx) = mpsc::unbounded::<(String, HostEvent)>();
-    let (hosts_tx, hosts_rx) = mpsc::unbounded::<anyhow::Result<Vec<String>>>();
-    let seeds = Rc::new(RefCell::new(vec!["local".to_owned()]));
+    let (hosts_tx, hosts_rx) = mpsc::unbounded::<(u64, anyhow::Result<Vec<String>>)>();
+    let (kick, mut kicked) = mpsc::unbounded::<()>();
+    let seeds = Rc::new(RefCell::new(fixed.clone()));
+    let generation = Rc::new(Cell::new(0));
     let mut w = Watch {
         transport: transport.clone(),
         tx,
         watchers: HashMap::new(),
         state: HostSessions::default(),
+        fixed: fixed.clone(),
+        reported: None,
         known: None,
         seeds: seeds.clone(),
+        generation: generation.clone(),
+        kick,
         hosts: None,
         changed: false,
     };
@@ -570,23 +729,34 @@ async fn watch_sessions(weak: Weak<RefCell<Engine>>, transport: SharedTransport)
         Some(e) => e.borrow().ex.clone(),
         None => return,
     };
-    w.watch(&ex, "local");
+    for h in &fixed {
+        w.watch(&ex, h);
+    }
     // A slow `hosts` call does not hold up the host events.
     let _hosts = ex.spawn(async move {
         loop {
+            // Kicks so far are answered by this call.
+            while let Some(Some(())) = kicked.next().now_or_never() {}
+            let at = generation.get();
             let known = seeds.borrow().clone();
             let r = transport.hosts(&known).await;
             let ok = r.is_ok();
-            if hosts_tx.unbounded_send(r).is_err() {
+            if hosts_tx.unbounded_send((at, r)).is_err() {
                 return;
             }
-            Timer::after(if ok { HOSTS_INTERVAL } else { POLL_INTERVAL }).await;
+            let timer = Timer::after(if ok { HOSTS_INTERVAL } else { POLL_INTERVAL });
+            if let Either::Right((None, _)) = select(timer, kicked.next()).await {
+                return;
+            }
         }
     });
     drop(ex);
     let mut msgs = futures::stream::select(
         rx.map(|(host, ev)| WatchMsg::Event(host, ev)),
-        hosts_rx.map(WatchMsg::Hosts),
+        futures::stream::select(
+            hosts_rx.map(|(at, r)| WatchMsg::Hosts(at, r)),
+            fixed_rx.map(WatchMsg::Fixed),
+        ),
     );
     let mut loaded = false;
     loop {

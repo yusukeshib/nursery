@@ -67,6 +67,7 @@ struct ListInputs {
     /// names).
     tags_rev: u64,
     filter: Filter,
+    /// [`super::list::SessionList::host_options`].
     hosts: Vec<String>,
 }
 
@@ -215,7 +216,7 @@ impl Engine {
             list_rev: self.list.list_rev,
             tags_rev: self.list.tags_rev,
             filter: self.list.filter.clone(),
-            hosts: self.list.hosts.clone(),
+            hosts: self.list.host_options(),
         };
         let sidebar = SidebarInputs {
             list: list.clone(),

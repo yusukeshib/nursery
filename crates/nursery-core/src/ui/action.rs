@@ -329,6 +329,21 @@ pub enum ActionSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         value: Option<Text>,
     },
+    /// Follow host `value` besides the transport's own hosts (where the
+    /// app has no `local` host, only `ts://<name>`; a bare `<name>` means
+    /// that). Persisted.
+    AddHost {
+        /// The host.
+        value: Text,
+    },
+    /// Stop following host `value` (default: the template item, a host as
+    /// in `$.deck.configured_hosts`, or its `host`), one added with
+    /// `add_host`. Persisted.
+    RemoveHost {
+        /// The host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<Text>,
+    },
     /// Set a session's color tag (`session`/`host`, the template item, or
     /// the open one) to `value` (red, orange, yellow, green, blue, purple,
     /// gray), replacing another; its current color clears it. One color per
@@ -765,6 +780,8 @@ impl ActionSpec {
             ActionSpec::ToggleFilter { .. } => "toggle_filter",
             ActionSpec::ResetFilter { .. } => "reset_filter",
             ActionSpec::ToggleHost { .. } => "toggle_host",
+            ActionSpec::AddHost { .. } => "add_host",
+            ActionSpec::RemoveHost { .. } => "remove_host",
             ActionSpec::SetTag { .. } => "set_tag",
             ActionSpec::SetView { .. } => "set_view",
             ActionSpec::ApplyUpdate { .. } => "apply_update",
@@ -1157,6 +1174,19 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
                 })
                 .ok_or("toggle_host: no host (needs `value` or a host item)")?,
         }),
+        ActionSpec::AddHost { value } => Engine(Action::AddHost {
+            host: value.raw(scope),
+        }),
+        ActionSpec::RemoveHost { value } => Engine(Action::RemoveHost {
+            host: text(value)
+                .or_else(|| {
+                    scope
+                        .item
+                        .and_then(|i| i.as_str().or_else(|| i.get("host")?.as_str()))
+                        .map(str::to_owned)
+                })
+                .ok_or("remove_host: no host (needs `value` or a host item)")?,
+        }),
         ActionSpec::SetTag {
             host,
             session,
@@ -1255,6 +1285,8 @@ mod tests {
                 "toggle_filter",
                 "reset_filter",
                 "toggle_host",
+                "add_host",
+                "remove_host",
                 "set_tag",
                 "set_view",
                 "apply_update",

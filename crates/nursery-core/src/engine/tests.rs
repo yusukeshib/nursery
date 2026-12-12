@@ -4330,3 +4330,160 @@ fn read_only_stats_come_from_the_latest_answer_read() {
     assert!(has_text(&d, "early"));
     assert_eq!(text(&d), "↑4.0k 15.0%/200k (auto)");
 }
+
+// -- Hosts the user adds ------------------------------------------------------
+
+/// A transport like `TailnetTransport`: no `local`; `babysit hosts` names
+/// the tailnet hosts it is asked, and `ts://a` also names `ts://b`; each
+/// host lists one running session, `<name>-s`.
+#[derive(Clone, Default)]
+struct NoLocal {
+    /// The hosts each `babysit hosts` call was given.
+    asked: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl Transport for NoLocal {
+    fn base_hosts(&self) -> Vec<String> {
+        Vec::new()
+    }
+    async fn hosts(&self, known: &[String]) -> Result<Vec<String>> {
+        self.asked.lock().unwrap().push(known.to_vec());
+        let mut out: Vec<String> = known
+            .iter()
+            .filter(|h| h.starts_with("ts://"))
+            .cloned()
+            .collect();
+        if out.iter().any(|h| h == "ts://a") && !out.iter().any(|h| h == "ts://b") {
+            out.push("ts://b".into());
+        }
+        Ok(out)
+    }
+    async fn list(&self, host: &str) -> Result<Vec<SessionInfo>> {
+        let id = format!("{}-s", host.trim_start_matches("ts://"));
+        Ok(vec![SessionInfo::from_value(
+            json!({"id": id, "host": host,
+            "namespace": "pi-rpc", "state": "running",
+            "started_at": "2020-01-01T00:00:00Z", "cmd": ["pi", "--mode", "rpc"]}),
+        )?])
+    }
+    async fn status(&self, _: &SessionRef) -> Result<SessionStatus> {
+        anyhow::bail!("not here")
+    }
+    fn attach(&self, _: &SessionRef, _: u64) -> Result<Attachment> {
+        anyhow::bail!("not here")
+    }
+    fn log(&self, _: &SessionRef, _: u64, _: bool) -> Result<LogStream> {
+        anyhow::bail!("not here")
+    }
+    async fn screenshot(&self, _: &SessionRef) -> Result<Screen> {
+        anyhow::bail!("not here")
+    }
+    async fn run(&self, _: &RunSpec) -> Result<SessionRef> {
+        anyhow::bail!("not here")
+    }
+    async fn kill(&self, _: &SessionRef) -> Result<()> {
+        anyhow::bail!("not here")
+    }
+}
+
+fn session_ids(d: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = sessions(d)
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Without `local`, the host set is the hosts the user added and what
+/// they report: empty at first, followed as soon as one is added, saved,
+/// followed from the start of the next run, and gone with its rows (and
+/// the hosts found through it) once removed.
+#[test]
+fn without_local_the_added_hosts_make_the_host_set() {
+    let path = scratch_state("added-hosts");
+    let t = NoLocal::default();
+    let spawn = || Deck {
+        fake: Fake::new(),
+        h: Engine::spawn(
+            SharedTransport::new(t.clone()),
+            Some(StateFile::read_write(path.clone())),
+        ),
+    };
+    let deck = spawn();
+    let d = deck.wait_data("the empty list", |d| d["deck"]["list_loaded"] == true);
+    assert_eq!(d["hosts"], json!([]));
+    assert_eq!(d["deck"]["configured_hosts"], json!([]));
+    assert!(sessions(&d).is_empty());
+
+    for bad in ["", "  ", "ssh://x", "ts://", "ts://a b"] {
+        let e = deck
+            .act(json!({"name": "add_host", "host": bad}))
+            .unwrap_err();
+        assert!(e.starts_with("add_host:"), "{bad:?}: {e}");
+    }
+    // A bare name is a tailnet host.
+    deck.act(json!({"name": "add_host", "host": " a "}))
+        .unwrap();
+    let d = deck.wait_data("the added host and the host it reports", |d| {
+        d["hosts"] == json!(["ts://a", "ts://b"]) && session_ids(d) == ["a-s", "b-s"]
+    });
+    assert_eq!(d["deck"]["configured_hosts"], json!(["ts://a"]));
+    assert!(
+        t.asked.lock().unwrap().iter().any(|k| k == &["ts://a"]),
+        "`babysit hosts` asks the added host"
+    );
+    // Adding it again changes nothing.
+    deck.act(json!({"name": "add_host", "host": "ts://a"}))
+        .unwrap();
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["hosts"], json!(["ts://a"]));
+    drop(deck);
+
+    let deck = spawn();
+    deck.wait_data("the saved host, followed from the start", |d| {
+        d["hosts"] == json!(["ts://a", "ts://b"]) && session_ids(d) == ["a-s", "b-s"]
+    });
+    deck.act(json!({"name": "remove_host", "host": "ts://a"}))
+        .unwrap();
+    let d = deck.wait_data("no host", |d| {
+        d["hosts"] == json!([]) && sessions(d).is_empty()
+    });
+    assert_eq!(d["deck"]["configured_hosts"], json!([]));
+    let e = deck
+        .act(json!({"name": "remove_host", "host": "ts://a"}))
+        .unwrap_err();
+    assert!(e.contains("was not added"), "{e}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved.get("hosts"), None);
+}
+
+/// With `local` (the Mac), an added host is taken as it is written (an SSH
+/// host, say) and follows `local`; removing it leaves the rest.
+#[test]
+fn with_local_an_added_host_follows_local() {
+    let fake = Fake::new();
+    let deck = Deck::new(&fake);
+    deck.act(json!({"name": "add_host", "host": " devbox "}))
+        .unwrap();
+    let mut hosts = vec!["local".to_owned(), "devbox".to_owned()];
+    hosts.extend(fake.hosts.lock().unwrap().iter().cloned());
+    deck.wait_data("the added host", |d| d["hosts"] == json!(hosts));
+    deck.act(json!({"name": "remove_host", "host": "devbox"}))
+        .unwrap();
+    let hosts = json!(fake.host_options());
+    deck.wait_data("the hosts without it", |d| d["hosts"] == hosts);
+}
+
+#[test]
+fn added_hosts_are_normalized_by_the_transport_kind() {
+    use super::list::normalize_host;
+    let local = ["local".to_owned()];
+    assert_eq!(normalize_host(" devbox ", &local).unwrap(), "devbox");
+    assert_eq!(normalize_host("ts://h", &local).unwrap(), "ts://h");
+    assert!(normalize_host(" ", &local).is_err());
+    assert_eq!(normalize_host("h", &[]).unwrap(), "ts://h");
+    assert_eq!(normalize_host("ts://h", &[]).unwrap(), "ts://h");
+    assert!(normalize_host("ssh://h", &[]).is_err());
+    assert!(normalize_host("ts://h/x", &[]).is_err());
+}

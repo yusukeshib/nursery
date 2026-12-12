@@ -347,7 +347,9 @@ refused.
   `send_prompt`, `abort`, `dequeue`, `send_rpc`, `answer_dialog`, `open_session`,
   `open_adjacent_session`, `new_session`,
   `stop_session`, `cancel_stop`, `rename_session`, `set_filter`, `toggle_filter`,
-  `reset_filter`, `toggle_host`, `set_tag`, `set_view`, `load_earlier`, and
+  `reset_filter`, `toggle_host`, `add_host` / `remove_host` (the hosts
+  followed besides the transport's own, `$.deck.configured_hosts`),
+  `set_tag`, `set_view`, `load_earlier`, and
   the window-only `go_back` / `go_forward` (the window's history, see
   History), `begin_new_session` / `cancel_new_session` (the New
   Session sheet) and `begin_rename` / `cancel_rename` (the Rename sheet,
