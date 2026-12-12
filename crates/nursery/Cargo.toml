@@ -39,3 +39,7 @@ clap = { version = "4", features = ["derive"] }
 # compiled at run time, so building needs no Metal toolchain.
 [target.'cfg(target_os = "ios")'.dependencies]
 gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }
+# GPUI Kit's icons are rust-embed files, read from its source folder at run
+# time in debug builds unless embedded; an iOS device cannot reach that
+# folder, so they are embedded in every iOS build (feature unification).
+rust-embed = { version = "8", features = ["debug-embed"] }

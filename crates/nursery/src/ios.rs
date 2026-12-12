@@ -18,6 +18,9 @@ use crate::definition::{self, DefinitionStore};
 use crate::style;
 use crate::window::{self, WindowView};
 
+/// The body text size on iOS (its Dynamic Type default).
+const IOS_TEXT_SIZE: f32 = 17.;
+
 pub fn run() {
     let store = DefinitionStore::load(definition::default_definition_path(), true);
     if !store.errors.is_empty() {
@@ -41,6 +44,9 @@ pub fn run() {
         style::load_fonts(cx);
         gpui_kit::init(cx);
         window::bind_keys(cx);
+        // iOS reads body text at 17 pt, not the Mac's 13; icons and
+        // controls scale with it.
+        cx.set_global(style::TextSize::clamped(IOS_TEXT_SIZE));
         let transport = SharedTransport::new(TailnetTransport::new());
         let first = store.definition.clone();
         let first_errors = store.errors.clone();
