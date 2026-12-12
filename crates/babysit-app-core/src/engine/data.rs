@@ -26,8 +26,8 @@ use crate::ui::DataUses;
 use crate::ui::data::const_str;
 
 /// The top-level keys of the data model, in order (see [`Engine::key_value`]).
-pub(super) const DATA_KEYS: [&str; 8] = [
-    "session", "current", "sessions", "filter", "log", "screen", "hosts", "deck",
+pub(super) const DATA_KEYS: [&str; 9] = [
+    "session", "current", "children", "sessions", "filter", "log", "screen", "hosts", "deck",
 ];
 
 /// The data model of a session shown without an engine (`ui render`):
@@ -456,6 +456,7 @@ impl Engine {
                 );
                 current
             }
+            "children" => self.children_value(),
             "sessions" => self.sessions_value(shown.get_or_insert_with(rows)),
             "filter" => self.filter_value(shown.get_or_insert_with(rows)),
             "log" => self.log_value(),
@@ -615,6 +616,29 @@ impl Engine {
     }
 
     /// `$.sessions`: the sidebar.
+    /// `$.children`: the running sessions started from the open one.
+    pub(super) fn children_value(&self) -> Value {
+        match &self.open {
+            Some(open) => to_value(crate::sessions::child_rows(
+                self.list.sessions.iter().map(|s| &**s),
+                &open.session,
+                self.clock,
+            )),
+            None => Value::Array(Vec::new()),
+        }
+    }
+
+    /// Whether the open session has a running child (see
+    /// [`Self::children_value`]): its durations tick.
+    pub(super) fn has_children(&self) -> bool {
+        self.open.as_ref().is_some_and(|open| {
+            self.list
+                .sessions
+                .iter()
+                .any(|s| crate::sessions::is_running_child(s, &open.session))
+        })
+    }
+
     pub(super) fn sessions_value(&self, shown: &[&SessionInfo]) -> Value {
         let hosts = self.list.sidebar_hosts();
         let stop_pending = self.pending_stop.as_ref().map(|p| &p.session);

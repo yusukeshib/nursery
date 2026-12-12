@@ -169,6 +169,11 @@ skipped.
   the view shows `loading history… N%` instead of a transcript scrolling
   by; a dialog's answer controls write, so a read-only session shows what
   the dialog offers and who answers instead (below).
+- **Running children** of the open session (subagents and processes it
+  started, by babysit's `parent`, on any host) are listed above the
+  composer, all of them, oldest first: kind icon, title (else the
+  command), the host when it is not the open session's, and how long it
+  has run. Clicking one opens it (Back returns). Ended ones leave the list.
 - **Extension dialogs** sit in the transcript as pi's terminal interface
   shows them, without a card, in SF Pro (they are UI, not transcript
   text): an orange warning symbol while pi waits, the title and message,
