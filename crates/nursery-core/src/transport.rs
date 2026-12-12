@@ -9,9 +9,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use futures::future::{Either, select};
 use futures::io::{AsyncRead, AsyncWrite};
 use serde_json::Value;
 
@@ -128,8 +130,10 @@ impl SessionInfo {
         SessionRef::new(self.host.clone(), self.id.clone())
     }
 
+    /// The session is live: `running`, or `starting` (with an owner that
+    /// is alive, else it is `dead`, see [`SessionInfo::from_value`]).
     pub fn is_running(&self) -> bool {
-        self.state == "running"
+        is_live_state(&self.state)
     }
 
     /// The row as the [`SessionStatus`] of a session that does not run
@@ -141,6 +145,12 @@ impl SessionInfo {
             exit_code: self.exit_code,
         })
     }
+}
+
+/// Whether a babysit session state is live: `running`, or `starting` (the
+/// session is being started; it counts as running, not as ended).
+fn is_live_state(state: &str) -> bool {
+    matches!(state, "running" | "starting")
 }
 
 /// Parses `babysit --host HOST list --json`: every row's `host` is `host`.
@@ -231,7 +241,7 @@ pub struct Attachment {
     pub writer: BoxWriter,
     /// Keeps the underlying connection (for the CLI: the attach process)
     /// alive; dropping it closes the connection.
-    pub guard: Box<dyn Send>,
+    pub guard: Box<dyn StreamGuard>,
 }
 
 /// A read-only byte stream of a session's raw output. It has no way to write
@@ -239,8 +249,62 @@ pub struct Attachment {
 pub struct LogStream {
     pub reader: BoxReader,
     /// Keeps the underlying connection (for the CLI: the log process) alive.
-    pub guard: Box<dyn Send>,
+    pub guard: Box<dyn StreamGuard>,
 }
+
+/// What keeps a stream's connection open (dropping it closes the
+/// connection), and says how the connection ended.
+///
+/// A reader that ends looks the same whether the output was complete or
+/// the connection failed; [`StreamGuard::finish`] tells them apart.
+pub trait StreamGuard: Send {
+    /// Called once the stream's reader ended: waits for the connection to
+    /// close and says whether it ended cleanly. An error says that what was
+    /// read may be incomplete; for the CLI the babysit process exited with
+    /// a failure, and the error is a [`ProcessFailed`]. A transport that
+    /// cannot tell reports success.
+    fn finish(&mut self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Nothing to keep open, and nothing that can fail.
+impl StreamGuard for () {}
+
+/// A babysit process behind a stream that exited with a failure status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessFailed {
+    /// The babysit command, such as `babysit log`.
+    pub command: String,
+    /// The exit code; `None` when a signal ended the process.
+    pub code: Option<i32>,
+    /// The end of what the process wrote to stderr.
+    pub stderr: String,
+}
+
+impl ProcessFailed {
+    /// babysit rejected the command line (clap's usage error: exit status 2
+    /// with a usage text), as an older babysit does for a subcommand or an
+    /// argument it does not have.
+    pub fn is_usage_error(&self) -> bool {
+        self.code == Some(2) && self.stderr.contains("Usage:")
+    }
+}
+
+impl std::fmt::Display for ProcessFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.code {
+            Some(code) => write!(f, "{} failed (exit status {code})", self.command)?,
+            None => write!(f, "{} was killed", self.command)?,
+        }
+        if !self.stderr.is_empty() {
+            write!(f, ": {}", self.stderr)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ProcessFailed {}
 
 pub trait Transport: Send + Sync + 'static {
     /// The session's state and output size. babysit 0.21.0 reports
@@ -257,9 +321,11 @@ pub trait Transport: Send + Sync + 'static {
     /// The session's current rendered terminal screen.
     fn screenshot(&self, session: &SessionRef) -> impl Future<Output = Result<Screen>> + Send;
     /// `babysit events` of `host`: `hello`, a snapshot of its sessions, then
-    /// their changes, as JSON lines (see [`crate::watch`]). A host whose
-    /// stream ends before `hello` does not have it (or is down), and its list
-    /// is polled with [`Self::list`] while that works.
+    /// their changes, as JSON lines (see [`crate::watch`]). A transport
+    /// without events fails here, and a host whose babysit rejects the
+    /// command line fails with a usage error ([`ProcessFailed`]) from
+    /// [`StreamGuard::finish`]: its list is polled with [`Self::list`]
+    /// instead. Any other end is a disconnect.
     fn events(&self, host: &str) -> Result<LogStream> {
         bail!("no session events on {host}")
     }
@@ -408,32 +474,192 @@ impl Transport for SharedTransport {
 ///
 /// Short calls (`status`, `list`, ...) are killed after [`CALL_TIMEOUT`]:
 /// babysit 0.20.0 can intermittently wait forever on its own exited
-/// `__tailnet-exec` helper. Clones share the set of live attach and log
-/// processes, so [`CliTransport::kill_attached`] can stop them when the app
-/// quits.
+/// `__tailnet-exec` helper. Clones share the set of live attach, log and
+/// events processes, so [`CliTransport::kill_attached`] can stop them when
+/// the app quits.
+///
+/// Every babysit process runs in its own process group, and is stopped
+/// with that group (see [`stop_group`]): for a `ts://` host babysit starts
+/// a helper (`babysit __tailnet-exec`) that outlives a babysit killed on
+/// its own, holding the stream's pipes and its remote command open.
 #[derive(Debug, Clone)]
 pub struct CliTransport {
     program: String,
-    attached: Arc<Mutex<Vec<Arc<Mutex<async_process::Child>>>>>,
+    attached: Registry,
 }
+
+/// The live stream processes of a [`CliTransport`] and its clones.
+type Registry = Arc<Mutex<Vec<Arc<Mutex<async_process::Child>>>>>;
 
 /// Upper bound for one short babysit call.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
-struct AttachGuard {
-    child: Arc<Mutex<async_process::Child>>,
-    registry: Arc<Mutex<Vec<Arc<Mutex<async_process::Child>>>>>,
+/// How much of a stream process's stderr is kept for its error.
+const STDERR_TAIL: usize = 4096;
+
+/// How long a stream process that closed its output may take to exit
+/// before [`StreamGuard::finish`] takes its end as clean: babysit 0.20.0
+/// can wait forever for its own exited helper (see [`CALL_TIMEOUT`]).
+const EXIT_WAIT: Duration = Duration::from_secs(5);
+
+/// How long the processes of a stopped stream get to exit after SIGTERM
+/// before SIGKILL.
+const STOP_GRACE: Duration = Duration::from_millis(500);
+
+/// The end of a babysit process's stderr. It is read whenever the
+/// process's stdout is ([`StdoutReader`]), so a process that writes much to
+/// stderr cannot fill that pipe and stall its stream.
+struct StderrTail {
+    pipe: Option<async_process::ChildStderr>,
+    tail: Vec<u8>,
 }
 
-impl Drop for AttachGuard {
+impl StderrTail {
+    /// Reads what stderr holds now, keeping its last [`STDERR_TAIL`] bytes,
+    /// and registers `cx` to be woken when there is more.
+    fn poll_drain(&mut self, cx: &mut Context<'_>) {
+        let Some(pipe) = &mut self.pipe else {
+            return;
+        };
+        let mut buf = [0u8; 1024];
+        loop {
+            match Pin::new(&mut *pipe).poll_read(cx, &mut buf) {
+                Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => {
+                    self.pipe = None;
+                    return;
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.tail.extend_from_slice(&buf[..n]);
+                    let excess = self.tail.len().saturating_sub(STDERR_TAIL);
+                    self.tail.drain(..excess);
+                }
+                Poll::Pending => return,
+            }
+        }
+    }
+
+    /// What stderr holds now, without waiting for more.
+    fn drain_now(&mut self) -> String {
+        self.poll_drain(&mut Context::from_waker(futures::task::noop_waker_ref()));
+        String::from_utf8_lossy(&self.tail).trim().to_owned()
+    }
+}
+
+/// A stream process's stdout; drains its stderr alongside.
+struct StdoutReader {
+    stdout: async_process::ChildStdout,
+    stderr: Arc<Mutex<StderrTail>>,
+}
+
+impl AsyncRead for StdoutReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if let Ok(mut e) = self.stderr.lock() {
+            e.poll_drain(cx);
+        }
+        Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+/// A babysit stream process: stopped with its process group when dropped
+/// ([`stop_group`]), and then no longer in the transport's registry.
+struct ProcessGuard {
+    /// The subcommand, such as `log`.
+    subcommand: &'static str,
+    child: Arc<Mutex<async_process::Child>>,
+    registry: Registry,
+    stderr: Arc<Mutex<StderrTail>>,
+    /// Held open until the guard drops: `babysit events` ends when its
+    /// stdin closes.
+    _stdin: Option<async_process::ChildStdin>,
+}
+
+impl StreamGuard for ProcessGuard {
+    fn finish(&mut self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            let Some(status) = self.child.lock().ok().map(|mut c| c.status()) else {
+                return Ok(());
+            };
+            let timeout = async_io::Timer::after(EXIT_WAIT);
+            futures::pin_mut!(status);
+            let status = match select(status, timeout).await {
+                Either::Left((Ok(s), _)) => s,
+                Either::Left((Err(e), _)) => {
+                    return Err(e)
+                        .with_context(|| format!("waiting for babysit {}", self.subcommand));
+                }
+                // It closed its output but does not exit: nothing tells
+                // that the output was incomplete.
+                Either::Right(_) => return Ok(()),
+            };
+            if status.success() {
+                return Ok(());
+            }
+            let stderr = self
+                .stderr
+                .lock()
+                .map(|mut e| e.drain_now())
+                .unwrap_or_default();
+            Err(ProcessFailed {
+                command: format!("babysit {}", self.subcommand),
+                code: status.code(),
+                stderr,
+            }
+            .into())
+        })
+    }
+}
+
+impl Drop for ProcessGuard {
     fn drop(&mut self) {
-        if let Ok(mut c) = self.child.lock() {
-            let _ = c.kill();
+        if let Ok(c) = self.child.lock() {
+            stop_group(c.id());
+            // Elsewhere the group cannot be signalled: babysit at least.
+            #[cfg(not(unix))]
+            {
+                let mut c = c;
+                let _ = c.kill();
+            }
         }
         if let Ok(mut r) = self.registry.lock() {
             r.retain(|c| !Arc::ptr_eq(c, &self.child));
         }
     }
+}
+
+/// Sends `signal` to the process group led by the babysit process `pid`
+/// (each leads its own, see [`CliTransport::base_command`]); false when
+/// the group is gone.
+#[cfg(unix)]
+fn signal_group(pid: u32, signal: libc::c_int) -> bool {
+    let Ok(pgid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // Never 0: killpg would signal nursery's own group.
+    if pgid <= 0 {
+        return false;
+    }
+    // SAFETY: killpg only sends a signal to the group.
+    unsafe { libc::killpg(pgid, signal) == 0 }
+}
+
+/// Stops the babysit process `pid` and the processes it started, such as
+/// its `__tailnet-exec` helper: SIGTERM to its process group now, so
+/// babysit can clean up, and SIGKILL to whatever of the group is left after
+/// [`STOP_GRACE`] (from a short-lived thread, as this runs in `drop`).
+fn stop_group(pid: u32) {
+    #[cfg(unix)]
+    if signal_group(pid, libc::SIGTERM) {
+        std::thread::spawn(move || {
+            std::thread::sleep(STOP_GRACE);
+            signal_group(pid, libc::SIGKILL);
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 impl Default for CliTransport {
@@ -459,28 +685,112 @@ impl CliTransport {
         }
     }
 
-    /// Kills every attach and log process started through this transport (or
-    /// a clone). Sessions keep running.
+    /// Stops every attach, log and events process started through this
+    /// transport (or a clone), with their process groups: SIGTERM, then
+    /// SIGKILL to what is left after at most [`STOP_GRACE`]. Blocks for that
+    /// long at most (it runs when the app quits). Sessions keep running.
     pub fn kill_attached(&self) {
         let children = self.attached.lock().map(|r| r.clone()).unwrap_or_default();
-        for c in children {
+        #[cfg(unix)]
+        {
+            for c in &children {
+                if let Ok(c) = c.lock() {
+                    signal_group(c.id(), libc::SIGTERM);
+                }
+            }
+            let deadline = Instant::now() + STOP_GRACE;
+            let running = |c: &Arc<Mutex<async_process::Child>>| {
+                c.lock()
+                    .is_ok_and(|mut c| matches!(c.try_status(), Ok(None)))
+            };
+            while Instant::now() < deadline && children.iter().any(running) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            for c in &children {
+                if let Ok(c) = c.lock() {
+                    signal_group(c.id(), libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        for c in &children {
             if let Ok(mut c) = c.lock() {
                 let _ = c.kill();
             }
         }
     }
 
+    /// The process ids of the live attach, log and events processes (for
+    /// diagnostics and tests).
+    pub fn stream_pids(&self) -> Vec<u32> {
+        self.attached
+            .lock()
+            .map(|r| {
+                r.iter()
+                    .filter_map(|c| c.lock().ok().map(|c| c.id()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `babysit` as the leader of its own process group, so it can be
+    /// stopped with the processes it starts ([`stop_group`]).
+    fn base_command(&self) -> async_process::Command {
+        #[allow(unused_mut)]
+        let mut c = std::process::Command::new(&self.program);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
+        async_process::Command::from(c)
+    }
+
     fn command(&self, host: &str) -> async_process::Command {
-        let mut c = async_process::Command::new(&self.program);
-        c.arg("--host").arg(host).kill_on_drop(true);
+        let mut c = self.base_command();
+        c.arg("--host").arg(host);
         c
+    }
+
+    /// Starts a streaming babysit command: stdout is piped (and read with
+    /// its stderr drained alongside), stdin is as `cmd` set it. Returns the
+    /// reader, the stdin pipe if any, and the guard that stops the process.
+    fn spawn_stream(
+        &self,
+        cmd: &mut async_process::Command,
+        subcommand: &'static str,
+    ) -> Result<(BoxReader, Option<async_process::ChildStdin>, ProcessGuard)> {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child =
+            spawn_clean(cmd).with_context(|| format!("spawning {} {subcommand}", self.program))?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stdin = child.stdin.take();
+        let stderr = Arc::new(Mutex::new(StderrTail {
+            pipe: child.stderr.take(),
+            tail: Vec::new(),
+        }));
+        let child = Arc::new(Mutex::new(child));
+        if let Ok(mut r) = self.attached.lock() {
+            r.push(child.clone());
+        }
+        let reader = Box::pin(StdoutReader {
+            stdout,
+            stderr: stderr.clone(),
+        });
+        let guard = ProcessGuard {
+            subcommand,
+            child,
+            registry: self.attached.clone(),
+            stderr,
+            _stdin: None,
+        };
+        Ok((reader, stdin, guard))
     }
 
     async fn output(&self, mut cmd: async_process::Command) -> Result<Vec<u8>> {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         let child = spawn_clean(&mut cmd).with_context(|| format!("spawning {}", self.program))?;
+        let pid = child.id();
         let run = child.output();
         let timeout = async {
             async_io::Timer::after(CALL_TIMEOUT).await;
@@ -490,12 +800,16 @@ impl CliTransport {
             futures::future::Either::Left((out, _)) => {
                 out.with_context(|| format!("running {}", self.program))?
             }
-            // Dropping the output future kills the child (kill_on_drop).
-            futures::future::Either::Right(_) => bail!(
-                "{} timed out after {}s",
-                self.program,
-                CALL_TIMEOUT.as_secs()
-            ),
+            // Dropping the output future kills babysit (kill_on_drop);
+            // its group goes too.
+            futures::future::Either::Right(_) => {
+                stop_group(pid);
+                bail!(
+                    "{} timed out after {}s",
+                    self.program,
+                    CALL_TIMEOUT.as_secs()
+                )
+            }
         };
         if !out.status.success() {
             bail!(
@@ -546,7 +860,7 @@ pub fn parse_status(json: &[u8]) -> Result<SessionStatus> {
         .and_then(Value::as_u64)
         .ok_or_else(|| anyhow!("status without output_bytes: {v}"))?;
     let state = match s.get("state").and_then(Value::as_str) {
-        Some("running") => SessionState::Running,
+        Some(st) if is_live_state(st) => SessionState::Running,
         Some(other) => SessionState::Stopped(other.to_owned()),
         None => SessionState::Stopped("unknown".to_owned()),
     };
@@ -567,25 +881,12 @@ impl Transport for CliTransport {
     fn attach(&self, session: &SessionRef, since: u64) -> Result<Attachment> {
         let mut c = self.command(&session.host);
         c.args(["attach", "-s", &session.id, "--since", &since.to_string()])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let mut child =
-            spawn_clean(&mut c).with_context(|| format!("spawning {} attach", self.program))?;
-        let reader = child.stdout.take().expect("piped stdout");
-        let writer = child.stdin.take().expect("piped stdin");
-        let child = Arc::new(Mutex::new(child));
-        if let Ok(mut r) = self.attached.lock() {
-            r.push(child.clone());
-        }
+            .stdin(Stdio::piped());
+        let (reader, stdin, guard) = self.spawn_stream(&mut c, "attach")?;
         Ok(Attachment {
-            reader: Box::pin(reader),
-            writer: Box::pin(writer),
-            guard: Box::new(AttachGuard {
-                child,
-                registry: self.attached.clone(),
-            }),
+            reader,
+            writer: Box::pin(stdin.expect("piped stdin")),
+            guard: Box::new(guard),
         })
     }
 
@@ -598,23 +899,11 @@ impl Transport for CliTransport {
         c.args(["--since", &since.to_string()])
             // No stdin pipe at all: this connection cannot write to the
             // session.
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let mut child =
-            spawn_clean(&mut c).with_context(|| format!("spawning {} log", self.program))?;
-        let reader = child.stdout.take().expect("piped stdout");
-        let child = Arc::new(Mutex::new(child));
-        if let Ok(mut r) = self.attached.lock() {
-            r.push(child.clone());
-        }
+            .stdin(Stdio::null());
+        let (reader, _, guard) = self.spawn_stream(&mut c, "log")?;
         Ok(LogStream {
-            reader: Box::pin(reader),
-            guard: Box::new(AttachGuard {
-                child,
-                registry: self.attached.clone(),
-            }),
+            reader,
+            guard: Box::new(guard),
         })
     }
 
@@ -622,28 +911,12 @@ impl Transport for CliTransport {
         let mut c = self.command(host);
         // `babysit events` ends when its stdin closes: keep a pipe open
         // (nothing is ever written to it).
-        c.args(["events", "--interval", "1s"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let mut child =
-            spawn_clean(&mut c).with_context(|| format!("spawning {} events", self.program))?;
-        let reader = child.stdout.take().expect("piped stdout");
-        let stdin = child.stdin.take().expect("piped stdin");
-        let child = Arc::new(Mutex::new(child));
-        if let Ok(mut r) = self.attached.lock() {
-            r.push(child.clone());
-        }
+        c.args(["events", "--interval", "1s"]).stdin(Stdio::piped());
+        let (reader, stdin, mut guard) = self.spawn_stream(&mut c, "events")?;
+        guard._stdin = stdin;
         Ok(LogStream {
-            reader: Box::pin(reader),
-            guard: Box::new((
-                AttachGuard {
-                    child,
-                    registry: self.attached.clone(),
-                },
-                stdin,
-            )),
+            reader,
+            guard: Box::new(guard),
         })
     }
 
@@ -660,14 +933,14 @@ impl Transport for CliTransport {
     }
 
     async fn hosts(&self) -> Result<Vec<String>> {
-        let mut c = async_process::Command::new(&self.program);
-        c.args(["hosts", "--json"]).kill_on_drop(true);
+        let mut c = self.base_command();
+        c.args(["hosts", "--json"]);
         parse_hosts(&self.output(c).await?)
     }
 
     async fn self_host(&self) -> Result<Option<String>> {
-        let mut c = async_process::Command::new(&self.program);
-        c.args(["tailnet", "status", "--json"]).kill_on_drop(true);
+        let mut c = self.base_command();
+        c.args(["tailnet", "status", "--json"]);
         parse_tailnet_self(&self.output(c).await?)
     }
 
@@ -816,6 +1089,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.state, "dead");
+    }
+
+    /// A session being started is live, not ended: a deck session opened
+    /// then is controlled.
+    #[test]
+    fn starting_sessions_are_running() {
+        let r =
+            SessionInfo::from_value(serde_json::json!({"id": "x", "status": "starting"})).unwrap();
+        assert!(r.is_running());
+        assert_eq!(r.ended_status(), None);
+        let r = SessionInfo::from_value(
+            serde_json::json!({"id": "x", "state": "starting", "alive": true}),
+        )
+        .unwrap();
+        assert!(r.is_running());
+        let s = parse_status(br#"{"status":{"output_bytes":0,"state":"starting"}}"#).unwrap();
+        assert!(s.is_running());
     }
 
     #[test]

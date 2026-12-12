@@ -193,8 +193,15 @@ impl Transport for Fake {
         })
     }
     /// A read-only session's output: what [`Fake::output`] prints, like an
-    /// attachment's.
-    fn log(&self, _: &SessionRef, _since: u64, _follow: bool) -> Result<LogStream> {
+    /// attachment's. Without following, nothing more (the end of what was
+    /// printed).
+    fn log(&self, _: &SessionRef, _since: u64, follow: bool) -> Result<LogStream> {
+        if !follow {
+            return Ok(LogStream {
+                reader: Box::pin(futures::io::empty()),
+                guard: Box::new(()),
+            });
+        }
         let (tx, rx) = mpsc::unbounded();
         *self.output.lock().unwrap() = Some(tx);
         Ok(LogStream {
