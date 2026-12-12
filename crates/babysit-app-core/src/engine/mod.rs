@@ -1,0 +1,371 @@
+//! The engine: every piece of state and behavior below the views. The
+//! window (and `ui render --live`) is a client of it, through
+//! [`EngineHandle`] and the [`protocol`].
+//!
+//! It owns the transport, the session list with its host set and host
+//! watchers, the filter and the persisted state (`state.json`), collapsed
+//! hosts, the open session (its driver, connection, transcript and the
+//! state of its kind), notices, the busy state and a Stop waiting for its
+//! confirmation, and builds the data model `$` from them (without the
+//! window's `$.input` and `$.view`), and the typed
+//! [`SessionHeader`] clients act on. By concern:
+//!
+//! - [`handle`]: [`EngineHandle`], the engine thread and its messages;
+//! - [`list`]: the session list and hosts (watchers, filter, collapsed
+//!   hosts, the persisted state);
+//! - [`open`]: the open session ([`open::OpenSession`]: its connection,
+//!   driver, transcript and [`open::Body`], the state of its kind);
+//! - [`actions`]: Stop, New, Rename, the busy state and notices;
+//! - [`data`]: `$`, built from typed structs (the data model schema's
+//!   types, see [`crate::ui::data`]);
+//! - [`publish`]: what changed, and the patches built from it.
+//!
+//! It runs on its own thread with a single-threaded executor; the drivers
+//! are runtime-agnostic futures (async-process / async-io), no tokio.
+//!
+//! One session driver at a time: opening a session drops the previous
+//! driver (its command channel and task), which ends `run_session` (or
+//! `run_tail`) and kills its attach (or log) process. The session itself
+//! keeps running. A synced deck transcript switched away from once its
+//! dialogs were reported is kept ([`cache`]), and resumes from its offset
+//! when the session is reopened.
+//!
+//! How a session opens depends on its kind and liveness, both taken from
+//! its list row (babysit's `status`; `babysit status` says `running` for a
+//! dead session):
+//! - `deck` (`pi --mode rpc` in namespace `pi-rpc`) that runs: attach, sync
+//!   and full control ([`open::Body::Deck`]);
+//! - `deck` that does not run (exited, killed, dead), and `pi_rpc` (another
+//!   `pi --mode rpc`): read-only transcript replayed from `babysit log`
+//!   (with load earlier); the driver has no command channel at all
+//!   ([`open::Body::Replay`]);
+//! - `process` (anything else, and sessions not in the list): read-only Log
+//!   view, and a Screen view refreshed from `babysit screenshot` while shown
+//!   (once the process ended, taken once) ([`open::Body::Process`]).
+//!
+//! A session whose row says it no longer runs is never followed: its driver
+//! is told ([`crate::pi::sync::EndSignal`]) and reads only what is there. An
+//! engine that only observes (`ui render --live`, [`Options::observe_only`])
+//! opens every session read-only and refuses every action that would write
+//! to, start, stop or rename a session.
+
+pub mod patch;
+pub mod protocol;
+
+mod actions;
+mod cache;
+pub(crate) mod data;
+mod handle;
+mod list;
+mod open;
+mod publish;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
+
+use async_executor::{LocalExecutor, Task};
+use futures::channel::oneshot;
+use serde_json::{Value, json};
+
+use crate::filter::Filter;
+use crate::pi::reducer::OpenDialog;
+use crate::transport::{SessionRef, SharedTransport};
+use crate::ui::DataUses;
+use actions::{Notice, PendingStop};
+use list::SessionList;
+use open::{OpenSession, PendingOpen};
+use publish::Publishing;
+
+pub use actions::CONFIRM_DELAY;
+pub use data::render_data;
+pub use handle::EngineHandle;
+pub use open::{Connection, View};
+pub use protocol::{Action, Event, Method, Op, Request, Response, SessionHeader, Status};
+
+/// How an engine runs.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Where the persisted state (filter, collapsed hosts, last session)
+    /// is loaded from, and saved to unless it is read-only. `None`:
+    /// defaults, not persisted.
+    pub state: Option<StateFile>,
+    /// Never write to or change a session (`ui render --live`): every
+    /// session opens read-only (deck sessions are replayed), and commands,
+    /// New, Stop and Rename are refused.
+    pub observe_only: bool,
+}
+
+/// Where the engine persists its state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateFile {
+    pub path: PathBuf,
+    /// Load only: `ui render --live` must not change the app's saved state.
+    pub read_only: bool,
+}
+
+impl StateFile {
+    /// Loaded at start and saved on every change (the app).
+    pub fn read_write(path: PathBuf) -> Self {
+        Self {
+            path,
+            read_only: false,
+        }
+    }
+
+    /// Loaded at start, never written (`ui render --live`).
+    pub fn read_only(path: PathBuf) -> Self {
+        Self {
+            path,
+            read_only: true,
+        }
+    }
+}
+
+/// Answers one request.
+struct Reply {
+    id: u64,
+    tx: oneshot::Sender<Response>,
+}
+
+impl Reply {
+    fn send(self, result: Result<Value, String>) {
+        let _ = self.tx.send(Response {
+            id: self.id,
+            result,
+        });
+    }
+}
+
+/// The engine's state. Lives on the engine thread in an
+/// `Rc<RefCell<Engine>>`; no borrow is held across an await.
+pub struct Engine {
+    this: Weak<RefCell<Engine>>,
+    ex: Rc<LocalExecutor<'static>>,
+    /// `None` in `ui render`: no list, no sessions.
+    transport: Option<SharedTransport>,
+    /// See [`Options::observe_only`].
+    observe_only: bool,
+    /// The optional fields of `$` the client's definition reads.
+    uses: DataUses,
+    /// The session list, its hosts, the filter and the persisted state.
+    list: SessionList,
+    /// The session list's tasks.
+    pollers: Vec<Task<()>>,
+    /// The open session: one at a time.
+    open: Option<OpenSession>,
+    /// Transcripts of deck sessions switched away from.
+    cache: cache::SessionCache,
+    /// A session to open once its list row tells its kind.
+    pending_open: Option<PendingOpen>,
+    pending_open_seq: u64,
+    /// `restore_session` waiting for the last session's list row.
+    pending_restore: Option<SessionRef>,
+    /// A started action in progress (`$.deck.busy`).
+    busy: Option<String>,
+    /// The outcome of the last session action (`$.deck.notice`).
+    notice: Option<Notice>,
+    /// A Stop of a read-only session waiting for its confirming call.
+    pending_stop: Option<PendingStop>,
+    /// Deck sessions the app has titled (or tried to) from a prompt.
+    titled: HashSet<SessionRef>,
+    /// The extension dialogs the app answered (written), by request id:
+    /// the response. A session opened again shows them answered, although
+    /// its output does not say so.
+    answered: HashMap<String, Value>,
+    /// The dialogs whose answer is being written, by request id: another
+    /// answer to one is refused (pi takes only the first).
+    answering: HashSet<String>,
+    /// Deck sessions left (another one was opened) while dialogs in them
+    /// waited for the user: those dialogs. Opened again, the session shows
+    /// them once its driver reports the dialogs that wait (unless what it
+    /// read since closes them, see
+    /// [`DialogScan::restore`](crate::pi::reducer::DialogScan::restore)).
+    /// Their rows `needs_attention` until then, until each times out, or
+    /// until the session ends.
+    waiting: HashMap<SessionRef, Vec<OpenDialog>>,
+    /// The timer that drops the next `waiting` entry when it times out.
+    waiting_timer: Option<(u64, Task<()>)>,
+    /// What was published, and to whom.
+    publishing: Publishing,
+}
+
+impl Engine {
+    fn new(transport: Option<SharedTransport>, options: Options) -> Rc<RefCell<Self>> {
+        let Options {
+            state: state_file,
+            observe_only,
+        } = options;
+        let (list, state_error) = SessionList::load(state_file);
+        let engine = Rc::new_cyclic(|this| {
+            RefCell::new(Self {
+                this: this.clone(),
+                ex: Rc::new(LocalExecutor::new()),
+                transport,
+                observe_only,
+                uses: DataUses::ALL,
+                list,
+                pollers: Vec::new(),
+                open: None,
+                cache: cache::SessionCache::default(),
+                pending_open: None,
+                pending_open_seq: 0,
+                pending_restore: None,
+                busy: None,
+                notice: None,
+                pending_stop: None,
+                titled: HashSet::new(),
+                answered: HashMap::new(),
+                answering: HashSet::new(),
+                waiting: HashMap::new(),
+                waiting_timer: None,
+                publishing: Publishing::new(),
+            })
+        });
+        {
+            let mut e = engine.borrow_mut();
+            if let Some((level, text)) = state_error {
+                e.notify(level, text);
+            }
+            e.publishing.published = e.data();
+            e.publishing.header = e.header();
+        }
+        engine
+    }
+
+    /// Spawns a task on the engine's executor with a weak reference to the
+    /// engine.
+    fn spawn_task<F>(&self, f: impl FnOnce(Weak<RefCell<Engine>>) -> F) -> Task<()>
+    where
+        F: Future<Output = ()> + 'static,
+    {
+        self.ex.spawn(f(self.this.clone()))
+    }
+
+    /// Starts the publisher and, with a transport, the session list.
+    fn start(&mut self) {
+        self.start_publisher();
+        self.start_list();
+    }
+
+    /// The tasks to drop when the engine stops.
+    fn shutdown(&mut self) -> Vec<Task<()>> {
+        let mut tasks = std::mem::take(&mut self.pollers);
+        if let Some(open) = self.open.take() {
+            tasks.extend(open.into_tasks());
+        }
+        tasks.extend(self.publishing.task.take());
+        tasks.extend(self.waiting_timer.take().map(|(_, t)| t));
+        self.publishing.subscribers.clear();
+        tasks
+    }
+
+    // -- Requests ------------------------------------------------------------
+
+    fn handle(&mut self, request: Request, tx: oneshot::Sender<Response>) {
+        let reply = Reply { id: request.id, tx };
+        match request.method {
+            Method::State => reply.send(Ok(self.data())),
+            Method::Uses(uses) => {
+                self.uses = uses;
+                self.done(reply, Ok(json!({})));
+            }
+            Method::Action(a) => self.action(a, reply),
+        }
+    }
+
+    fn action(&mut self, action: Action, reply: Reply) {
+        // Any other action cancels a Stop waiting for confirmation; loading
+        // earlier output is not one the user chose (a list scrolled to its
+        // start runs it).
+        if !matches!(
+            action,
+            Action::StopSession { .. } | Action::LoadEarlier { .. }
+        ) {
+            self.cancel_pending_stop();
+        }
+        if self.observe_only && action.writes_session() {
+            return self.fail_reply(reply, "this engine only observes sessions: refused");
+        }
+        // Actions on the open session name it: the client may not know yet
+        // that another one was opened. One for a session that is no longer
+        // open (a list of its transcript that reached its start, a click
+        // that raced the switch) is refused without a notice: it is not a
+        // failure of the open session, and the window shows the session it
+        // opened, not the one the action was for.
+        if let Some((host, id)) = action.open_session_target()
+            && !self
+                .open
+                .as_ref()
+                .is_some_and(|o| o.session.host == host && o.session.id == id)
+        {
+            let open = match &self.open {
+                Some(o) => format!("{} on {} is open", o.session.id, o.session.host),
+                None => "no session is open".to_owned(),
+            };
+            let text = format!("{id} on {host} is not the open session ({open})");
+            return self.done(reply, Err(text));
+        }
+        let result = match action {
+            Action::SendPrompt { text, .. } => return self.send_prompt(&text, reply),
+            Action::Abort { .. } => return self.take_queue(true, reply),
+            Action::Dequeue { .. } => return self.take_queue(false, reply),
+            Action::SendRpc { rpc, .. } => return self.send(rpc, reply),
+            Action::AnswerDialog {
+                request_id, answer, ..
+            } => return self.answer_dialog(request_id, answer, reply),
+            Action::OpenSession { host, id } => {
+                self.open_session(SessionRef::new(host, id));
+                Ok(())
+            }
+            Action::OpenLink { host, id, from } => {
+                self.open_link(SessionRef::new(host, id), from.as_deref());
+                Ok(())
+            }
+            Action::OpenAdjacentSession { direction } => {
+                self.open_adjacent_session(direction);
+                Ok(())
+            }
+            Action::RestoreSession => {
+                self.restore_session();
+                Ok(())
+            }
+            Action::RenameSession { host, id, title } => {
+                return self.rename_session(SessionRef::new(host, id), title, reply);
+            }
+            Action::NewSession { host, cwd } => return self.new_session(host, cwd, reply),
+            Action::StopSession { host, id } => {
+                return self.stop_session(SessionRef::new(host, id), reply);
+            }
+            Action::ToggleHost { host } => {
+                self.toggle_host(host);
+                Ok(())
+            }
+            Action::AddHost { host } => self.add_host(&host),
+            Action::Reconnect => {
+                self.reconnect();
+                Ok(())
+            }
+            Action::RemoveHost { host } => self.remove_host(&host),
+            Action::SetTag { host, id, color } => self.set_tag(&host, &id, color),
+            Action::SetFilter { field, value } => self.change_filter(|f| f.set(field, &value)),
+            Action::ToggleFilter { field, value } => {
+                self.change_filter(|f| f.toggle(field, value.as_deref()))
+            }
+            // Cancelled above, as by any other action.
+            Action::CancelStop => Ok(()),
+            Action::ResetFilter => self.change_filter(|f| {
+                *f = Filter::default();
+                Ok(())
+            }),
+            Action::SetView { view, .. } => self.set_view(view),
+            Action::LoadEarlier { .. } => return self.load_earlier(reply),
+        };
+        self.done(reply, result.map(|()| json!({})));
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,1609 @@
+use super::data::{cap_lines, edit_diff, format_duration, tool_kind};
+use super::*;
+use crate::framing::Framer;
+use crate::ui::DataUses;
+
+const FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/pi-session.jsonl");
+/// Recorded on yusuke-t4-3 (pi 1.9.0): a shell tool call with output, a read
+/// of a missing file (tool error), a steering message sent during a tool
+/// call (`queue_update`), and a run aborted during a tool execution.
+const TOOLS_FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/pi-session-tools.jsonl");
+
+fn lines_of(bytes: &[u8]) -> Vec<Line> {
+    let mut f = Framer::new(0);
+    f.push(bytes)
+        .into_iter()
+        .map(|fr| Line::parse(&fr.bytes))
+        .collect()
+}
+
+fn fixture_lines() -> Vec<Line> {
+    lines_of(FIXTURE)
+}
+
+fn line(v: Value) -> Line {
+    Line::parse(v.to_string().as_bytes())
+}
+
+fn replay(lines: &[Line]) -> Transcript {
+    let mut t = Transcript::new();
+    for l in lines {
+        apply(&mut t, l);
+    }
+    t
+}
+
+fn assistants(t: &Transcript) -> Vec<(String, String)> {
+    t.items
+        .iter()
+        .filter(|i| matches!(i.body, ItemBody::Assistant { .. }))
+        .map(|i| {
+            let v = i.to_value();
+            (
+                v["text"].as_str().unwrap().to_owned(),
+                v["thinking"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn tools(t: &Transcript) -> Vec<Value> {
+    t.items
+        .iter()
+        .filter(|i| matches!(i.body, ItemBody::Tool(_)))
+        .map(Item::to_value)
+        .collect()
+}
+
+fn kinds(t: &Transcript) -> Vec<String> {
+    t.items
+        .iter()
+        .map(|i| i.to_value()["kind"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn fixture_full_stream() {
+    let t = replay(&fixture_lines());
+    assert!(!t.streaming);
+    let users: Vec<_> = t
+        .items
+        .iter()
+        .filter_map(|i| match &i.body {
+            ItemBody::User { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users.len(), 3);
+    assert_eq!(users[0], "say hi in one word");
+    let a = assistants(&t);
+    assert_eq!(a[0].0, "Hi");
+    assert_eq!(a.last().unwrap().0, "No");
+    assert!(a.last().unwrap().1.contains("17 times"));
+    // The bash prompt produced one tool item with output, args and duration.
+    let tools = tools(&t);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["status"], "done");
+    // The call states its purpose: that is the summary, the command is
+    // in the arguments.
+    assert_eq!(tools[0]["summary"], "Run echo hi as requested");
+    assert_eq!(tools[0]["args"]["command"], "echo hi");
+    assert_eq!(tools[0]["duration_ms"], 107);
+    assert!(tools[0]["result_text"].as_str().unwrap().contains("hi"));
+    // No streaming assistant left open.
+    assert!(t.items.iter().all(|i| !matches!(
+        i.body,
+        ItemBody::Assistant {
+            streaming: true,
+            ..
+        }
+    )));
+    assert!(t.state.is_some());
+    assert_eq!(
+        t.extension.widgets["process-uptime"],
+        Widget {
+            lines: vec!["Uptime: 0h 01m".into()],
+            below: true
+        }
+    );
+    // setStatus without statusText clears (nothing was set).
+    assert!(t.extension.statuses.is_empty());
+}
+
+fn get_messages(lines: &[Line]) -> Vec<Value> {
+    lines
+        .iter()
+        .find_map(|l| match l {
+            Line::Json(r) if r.raw["command"] == "get_messages" => {
+                Some(r.raw["data"]["messages"].as_array().unwrap().clone())
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn tools_fixture_tool_calls_errors_steering_and_abort() {
+    let lines = lines_of(TOOLS_FIXTURE);
+    let t = replay(&lines);
+    assert!(!t.streaming);
+    let tools = tools(&t);
+    let summary: Vec<_> = tools
+        .iter()
+        .map(|v| {
+            (
+                v["summary"].as_str().unwrap(),
+                v["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("Run the requested echo commands", "done"),
+            ("/nonexistent/pi-deck-missing.txt", "error"),
+            ("Run the requested sleep and echo command", "done"),
+            ("Run the requested 40-second sleep then echo", "error"),
+        ]
+    );
+    assert_eq!(tools[1]["tool_name"], "read");
+    // Shell output, with the duration from tool_execution_end.
+    assert!(
+        tools[0]["result_text"]
+            .as_str()
+            .unwrap()
+            .ends_with("hi\nthere")
+    );
+    assert_eq!(tools[0]["duration_ms"], 114);
+    assert_eq!(tools[0]["succeeded"], true);
+    // The missing file.
+    assert_eq!(tools[1]["is_error"], true);
+    assert!(
+        tools[1]["result_text"]
+            .as_str()
+            .unwrap()
+            .starts_with("ENOENT")
+    );
+    assert_eq!(tools[1]["status_text"], "error · 2 ms");
+    assert_eq!(tools[1]["args"]["path"], "/nonexistent/pi-deck-missing.txt");
+    // The aborted tool reports an error result.
+    assert!(
+        tools[3]["result_text"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted")
+    );
+
+    // The aborted assistant message and the notice after it.
+    let last_assistant = t
+        .items
+        .iter()
+        .rev()
+        .find(|i| matches!(i.body, ItemBody::Assistant { .. }))
+        .unwrap()
+        .to_value();
+    assert_eq!(last_assistant["stop_reason"], "aborted");
+    assert_eq!(last_assistant["error"], "This operation was aborted");
+    assert_eq!(last_assistant["has_content"], true);
+    let notices: Vec<_> = t
+        .items
+        .iter()
+        .map(Item::to_value)
+        .filter(|v| v["kind"] == "notice" && v["text"] == "aborted")
+        .collect();
+    assert_eq!(notices.len(), 1);
+
+    // The steering message became a user message; the queue is empty again.
+    assert!(t.items.iter().any(|i| matches!(
+        &i.body,
+        ItemBody::User { text } if text == "Also end your reply with the word STEERED."
+    )));
+    assert_eq!(t.queue, Queue::default());
+    // Nothing unknown in a normal session.
+    assert!(
+        !kinds(&t).iter().any(|k| k == "raw" || k == "text"),
+        "{:?}",
+        kinds(&t)
+    );
+    // Every item is ordered: each tool directly follows its assistant
+    // message (possibly after notices).
+    for (i, item) in t.items.iter().enumerate() {
+        if let ItemBody::Tool(tool) = &item.body {
+            let owner = t.items[..i]
+                .iter()
+                .rev()
+                .find(|i| !matches!(i.body, ItemBody::Notice { .. } | ItemBody::Tool(_)))
+                .unwrap();
+            assert!(matches!(owner.body, ItemBody::Assistant { .. }));
+            assert_eq!(tool.block.map(|b| b.0), Some(owner.key));
+        }
+    }
+}
+
+#[test]
+fn tools_fixture_queue_while_steering() {
+    let lines = lines_of(TOOLS_FIXTURE);
+    let cut = lines
+        .iter()
+        .position(|l| matches!(l, Line::Json(r) if r.raw["type"] == "queue_update"))
+        .unwrap();
+    let t = replay(&lines[..=cut]);
+    let q = &t.to_value()["queue"];
+    assert_eq!(q["pending"], true);
+    assert_eq!(
+        q["steering_text"],
+        "Also end your reply with the word STEERED."
+    );
+    assert_eq!(tools(&t).pop().unwrap()["status"], "running");
+    assert!(t.streaming);
+}
+
+#[test]
+fn tools_fixture_snapshot_matches_stream() {
+    let lines = lines_of(TOOLS_FIXTURE);
+    let mut snap = Transcript::new();
+    snap.reset_from_messages(&get_messages(&lines));
+    let live = replay(&lines);
+    assert_eq!(assistants(&snap), assistants(&live));
+    // The snapshot has no execution events: no durations, and the result is
+    // rebuilt from the toolResult message; otherwise equal.
+    let strip = |v: Vec<Value>| -> Vec<Value> {
+        v.into_iter()
+            .map(|mut t| {
+                let o = t.as_object_mut().unwrap();
+                for k in ["key", "duration_ms", "duration", "status_text", "result"] {
+                    o.remove(k);
+                }
+                t
+            })
+            .collect()
+    };
+    assert_eq!(strip(tools(&snap)), strip(tools(&live)));
+}
+
+#[test]
+fn tool_item_follows_the_streamed_tool_call() {
+    let lines = fixture_lines();
+    let at = |ty: &str| {
+        lines
+            .iter()
+            .position(|l| matches!(l, Line::Json(r) if r.raw["assistantMessageEvent"]["type"] == ty || r.raw["type"] == ty))
+            .unwrap()
+    };
+    // Mid-way through the argument deltas: one tool item, streaming.
+    let mid = at("toolcall_delta") + 3;
+    let t = replay(&lines[..mid]);
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "streaming");
+    assert!(!tool["tool_name"].as_str().unwrap().is_empty());
+    assert_eq!(tool["args"], Value::Null);
+    assert!(tool["args_text"].as_str().unwrap().starts_with('{'));
+    // After toolcall_end: final args, waiting for execution.
+    let t = replay(&lines[..=at("toolcall_end")]);
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "pending");
+    assert_eq!(tool["args"]["command"], "echo hi");
+    // Running after tool_execution_start; the assistant item stays before it.
+    let t = replay(&lines[..=at("tool_execution_start")]);
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "running");
+    assert_eq!(tool["running"], true);
+    let k = kinds(&t);
+    let tpos = k.iter().position(|k| k == "tool").unwrap();
+    assert_eq!(k[..tpos].iter().filter(|k| *k == "assistant").count(), 2);
+}
+
+#[test]
+fn streaming_text_accumulates_before_end() {
+    let lines = fixture_lines();
+    // Stop right after the thinking deltas, before thinking_end.
+    let cut = lines
+        .iter()
+        .position(|l| matches!(l, Line::Json(r) if r.raw["assistantMessageEvent"]["type"] == "thinking_end"))
+        .unwrap();
+    let t = replay(&lines[..cut]);
+    let last = t
+        .items
+        .iter()
+        .rev()
+        .find(|i| matches!(i.body, ItemBody::Assistant { .. }))
+        .unwrap();
+    let v = last.to_value();
+    assert_eq!(v["streaming"], true);
+    assert!(
+        v["thinking"]
+            .as_str()
+            .unwrap()
+            .starts_with("I'm checking whether 391")
+    );
+    assert!(t.streaming);
+}
+
+#[test]
+fn get_messages_snapshot_matches_stream() {
+    let lines = fixture_lines();
+    let messages = lines
+        .iter()
+        .find_map(|l| match l {
+            Line::Json(r) if r.raw["command"] == "get_messages" => {
+                Some(r.raw["data"]["messages"].as_array().unwrap().clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let mut snap = Transcript::new();
+    snap.reset_from_messages(&messages);
+    let live = replay(&lines);
+    assert_eq!(assistants(&snap), assistants(&live));
+    // The snapshot's tool item has the arguments and the result too.
+    let strip = |v: Vec<Value>| -> Vec<Value> {
+        v.into_iter()
+            .map(|mut t| {
+                let o = t.as_object_mut().unwrap();
+                for k in ["key", "duration_ms", "duration", "status_text", "result"] {
+                    o.remove(k);
+                }
+                t
+            })
+            .collect()
+    };
+    assert_eq!(strip(tools(&snap)), strip(tools(&live)));
+}
+
+#[test]
+fn placeholder_for_in_flight_stream_is_replaced_by_end() {
+    let lines = fixture_lines();
+    // Start in the middle of the last assistant message (after a few deltas).
+    let start = lines
+        .iter()
+        .position(|l| matches!(l, Line::Json(r) if r.raw["assistantMessageEvent"]["type"] == "thinking_delta"))
+        .unwrap()
+        + 2;
+    let t = replay(&lines[start..]);
+    let a: Vec<_> = t
+        .items
+        .iter()
+        .filter(|i| matches!(i.body, ItemBody::Assistant { .. }))
+        .collect();
+    assert_eq!(a.len(), 1);
+    let v = a[0].to_value();
+    assert_eq!(v["placeholder"], false);
+    assert_eq!(v["streaming"], false);
+    assert_eq!(v["text"], "No");
+    assert!(v["thinking"].as_str().unwrap().starts_with("I'm checking"));
+}
+
+#[test]
+fn tool_call_joined_mid_stream_gets_its_id_at_the_end() {
+    let lines = fixture_lines();
+    let start = lines
+        .iter()
+        .position(|l| matches!(l, Line::Json(r) if r.raw["assistantMessageEvent"]["type"] == "toolcall_delta"))
+        .unwrap()
+        + 2;
+    let t = replay(&lines[start..]);
+    let tools = tools(&t);
+    assert_eq!(tools.len(), 1, "{tools:#?}");
+    assert_eq!(tools[0]["status"], "done");
+    assert_eq!(tools[0]["args"]["command"], "echo hi");
+    assert!(
+        tools[0]["tool_call_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("toolu_")
+    );
+}
+
+#[test]
+fn unknown_malformed_and_text_lines_are_shown() {
+    let mut t = Transcript::new();
+    for raw in [
+        &b"{\"type\":\"future_event\",\"x\":1}"[..],
+        b"{\"type\":\"future_event\",\"x\":2}",
+        b"{\"type\":\"other_event\"}",
+        b"{\"type\":\"message_end\",\"message\":\"oops\"}",
+        b"Warning: something on stderr",
+        b"{\"type\":\"future_event\",\"x\":3}",
+    ] {
+        apply(&mut t, &Line::parse(raw));
+    }
+    assert_eq!(kinds(&t), vec!["raw", "raw", "raw", "text", "raw"]);
+    // Consecutive unknown records of one type are grouped; none is lost.
+    let first = t.items[0].to_value();
+    assert_eq!(first["type"], "future_event");
+    assert_eq!(first["count"], 2);
+    assert_eq!(first["grouped"], true);
+    assert_eq!(first["records"][0]["x"], 1);
+    assert_eq!(first["record"]["x"], 2);
+    assert_eq!(t.items[1].to_value()["count"], 1);
+    let malformed = t.items[2].to_value();
+    assert!(
+        malformed["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("could not parse")
+    );
+    assert_eq!(t.items[4].to_value()["count"], 1);
+}
+
+/// An info `notify` is pi's status line: a quiet transcript line that the
+/// next info replaces while nothing came after it (`showStatus`).
+#[test]
+fn info_notifications_are_a_replaceable_status_line() {
+    let mut t = Transcript::new();
+    let info = |id: &str, message: &str| {
+        line(
+            json!({"type": "extension_ui_request", "id": id, "method": "notify",
+            "message": message}),
+        )
+    };
+    apply(
+        &mut t,
+        &info(
+            "n1",
+            "Sign in to MCP server \"linear\" in your browser:\nhttps://x",
+        ),
+    );
+    let key = t.items[0].key;
+    apply(&mut t, &info("n2", "Signed in to MCP server \"linear\"."));
+    assert_eq!(kinds(&t), vec!["notice"]);
+    let v = t.items[0].to_value();
+    assert_eq!(v["level"], "info");
+    assert_eq!(v["is_info"], true);
+    assert_eq!(v["text"], "Signed in to MCP server \"linear\".");
+    assert_eq!(t.items[0].key, key, "replaced in place");
+
+    // Anything after it ends the line: the next info is a new one.
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "extension_ui_request", "id": "d1", "method": "select",
+            "title": "MCP server", "options": ["notion"]}),
+        ),
+    );
+    apply(&mut t, &info("n3", "Signed in to MCP server \"notion\"."));
+    // The engine's own info notices are not replaced by it.
+    t.push_notice(NoticeLevel::Info, "reconnected");
+    apply(&mut t, &info("n4", "later"));
+    assert_eq!(
+        kinds(&t),
+        vec!["notice", "extension_ui", "notice", "notice", "notice"]
+    );
+    assert_eq!(
+        t.items[2].to_value()["text"],
+        "Signed in to MCP server \"notion\"."
+    );
+    assert_eq!(t.items[3].to_value()["text"], "reconnected");
+    assert_eq!(t.items[4].to_value()["text"], "later");
+}
+
+#[test]
+fn extension_dialogs_and_fire_and_forget_requests() {
+    let mut t = Transcript::new();
+    for v in [
+        json!({"type": "extension_ui_request", "id": "d1", "method": "select",
+            "title": "Allow dangerous command?", "options": ["Allow", "Block"], "timeout": 10000}),
+        json!({"type": "extension_ui_request", "id": "d2", "method": "confirm",
+            "title": "Clear session?", "message": "All messages will be lost."}),
+        json!({"type": "extension_ui_request", "id": "n1", "method": "notify",
+            "message": "Command blocked", "notifyType": "warning"}),
+        json!({"type": "extension_ui_request", "id": "s1", "method": "setStatus",
+            "statusKey": "ext", "statusText": "Turn 3 running..."}),
+        json!({"type": "extension_ui_request", "id": "s2", "method": "setStatus",
+            "statusKey": "other", "statusText": "ok"}),
+        json!({"type": "extension_ui_request", "id": "w1", "method": "setWidget",
+            "widgetKey": "w", "widgetLines": ["--- W ---", "Line 1"]}),
+        json!({"type": "extension_ui_request", "id": "t1", "method": "setTitle", "title": "pi - proj"}),
+        json!({"type": "extension_ui_request", "id": "e1", "method": "set_editor_text", "text": "prefilled"}),
+        json!({"type": "extension_ui_request", "id": "x1", "method": "hologram"}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    assert_eq!(
+        kinds(&t),
+        vec![
+            "extension_ui",
+            "extension_ui",
+            "notice",
+            "notice",
+            "notice",
+            "raw"
+        ]
+    );
+    let select = t.items[0].to_value();
+    assert_eq!(select["request_id"], "d1");
+    assert_eq!(select["method"], "select");
+    assert_eq!(select["title"], "Allow dangerous command?");
+    assert_eq!(select["options_text"], "Allow · Block");
+    assert_eq!(select["timeout_ms"], 10000);
+    assert_eq!(select["pending"], true);
+    assert_eq!(
+        t.items[1].to_value()["message"],
+        "All messages will be lost."
+    );
+    assert_eq!(t.items[2].to_value()["level"], "warning");
+    assert!(
+        t.items[3].to_value()["text"]
+            .as_str()
+            .unwrap()
+            .contains("pi - proj")
+    );
+    assert!(
+        t.items[4].to_value()["text"]
+            .as_str()
+            .unwrap()
+            .contains("prefilled")
+    );
+
+    let v = t.to_value();
+    assert_eq!(v["extension"]["status_text"], "Turn 3 running... · ok");
+    assert_eq!(v["extension"]["widgets_above_text"], "--- W ---\nLine 1");
+    assert_eq!(v["extension"]["title"], "pi - proj");
+    assert_eq!(v["extension"]["visible"], true);
+
+    // Clearing.
+    for v in [
+        json!({"type": "extension_ui_request", "id": "s3", "method": "setStatus", "statusKey": "ext"}),
+        json!({"type": "extension_ui_request", "id": "w2", "method": "setWidget", "widgetKey": "w"}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    assert_eq!(t.to_value()["extension"]["status_text"], "ok");
+    assert_eq!(t.to_value()["extension"]["widgets_above_text"], "");
+
+    // Answering a dialog marks it.
+    assert!(t.extension_ui_responded("d1", &crate::pi::rpc::command::extension_ui_cancel("d1")));
+    assert!(!t.extension_ui_responded("nope", &json!({"cancelled": true})));
+    let select = t.items[0].to_value();
+    assert_eq!(select["response"], "cancelled");
+    assert_eq!(select["pending"], false);
+}
+
+#[test]
+fn queue_updates_replace_the_queue() {
+    let mut t = Transcript::new();
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "queue_update", "steering": ["go left", "and\nthen right"], "followUp": ["sum up"]}),
+        ),
+    );
+    assert!(t.items.is_empty(), "queue updates are state, not items");
+    let q = &t.to_value()["queue"];
+    assert_eq!(q["pending"], true);
+    assert_eq!(q["steering_text"], "go left\nand…");
+    assert_eq!(q["follow_up"], json!(["sum up"]));
+    apply(
+        &mut t,
+        &line(json!({"type": "queue_update", "steering": [], "followUp": []})),
+    );
+    assert_eq!(t.to_value()["queue"]["pending"], false);
+    // A malformed queue update is shown raw.
+    apply(
+        &mut t,
+        &line(json!({"type": "queue_update", "steering": 3})),
+    );
+    assert_eq!(kinds(&t), vec!["raw"]);
+}
+
+#[test]
+fn settle_interrupts_unfinished_tools() {
+    let mut t = Transcript::new();
+    for v in [
+        json!({"type": "agent_start"}),
+        json!({"type": "tool_execution_start", "toolCallId": "c1", "toolName": "bash",
+            "args": {"command": "sleep 40"}}),
+        json!({"type": "tool_execution_update", "toolCallId": "c1", "toolName": "bash",
+            "partialResult": {"content": [{"type": "text", "text": "partial"}]}}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "running");
+    assert_eq!(tool["result_text"], "partial");
+    apply(
+        &mut t,
+        &line(json!({"type": "agent_settled", "aborted": true})),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "interrupted");
+    assert_eq!(tool["done"], true);
+    assert!(!t.streaming);
+}
+
+#[test]
+fn tool_results_flag_images() {
+    let mut t = Transcript::new();
+    for v in [
+        json!({"type": "tool_execution_start", "toolCallId": "c1", "toolName": "read",
+            "args": {"path": "a.png"}}),
+        json!({"type": "tool_execution_end", "toolCallId": "c1", "toolName": "read",
+            "result": {"content": [{"type": "text", "text": "Read image file"},
+                {"type": "image", "data": "AAAA", "mimeType": "image/png"}]},
+            "isError": false}),
+        json!({"type": "tool_execution_start", "toolCallId": "c2", "toolName": "read",
+            "args": {"path": "a.txt"}}),
+        json!({"type": "tool_execution_end", "toolCallId": "c2", "toolName": "read",
+            "result": {"content": [{"type": "text", "text": "text"}]}, "isError": false}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    let tools = tools(&t);
+    assert_eq!(tools[0]["has_images"], true);
+    assert_eq!(tools[1]["has_images"], false);
+    // With only the images in use: the image blocks, and nothing for a
+    // result without images.
+    let images = DataUses {
+        result_images: true,
+        ..DataUses::NONE
+    };
+    let items: Vec<Value> = t
+        .items
+        .iter()
+        .filter(|i| matches!(i.body, ItemBody::Tool(_)))
+        .map(|i| i.to_value_with(images))
+        .collect();
+    assert_eq!(
+        items[0]["result"],
+        json!({"content": [{"type": "image", "data": "AAAA", "mimeType": "image/png"}]})
+    );
+    assert_eq!(items[0]["has_images"], true);
+    assert!(items[1].get("result").is_none());
+}
+
+/// A call that states its purpose in `description` shows it as its
+/// summary and has no collapsed preview, whatever the tool; a blank one
+/// counts as none, and calls without one keep their summary and preview.
+#[test]
+fn described_tool_calls_show_the_description_alone() {
+    let output: String = (1..=30).map(|i| format!("out {i}\n")).collect();
+    let calls = [
+        (
+            "run",
+            json!({"command": "make all", "description": "  Build all\n targets "}),
+        ),
+        ("run", json!({"command": "make all", "description": " \n"})),
+        ("run", json!({"command": "make all"})),
+        ("bash", json!({"command": "make all"})),
+        ("read", json!({"path": "a.txt"})),
+        ("write", json!({"path": "a.txt", "content": output})),
+        (
+            "edit",
+            json!({"path": "a.txt", "edits": [{"oldText": "a", "newText": "b"}]}),
+        ),
+    ];
+    let mut t = Transcript::new();
+    for (i, (name, args)) in calls.iter().enumerate() {
+        let id = format!("c{i}");
+        apply(
+            &mut t,
+            &line(json!({"type": "tool_execution_start", "toolCallId": id,
+            "toolName": name, "args": args})),
+        );
+        apply(
+            &mut t,
+            &line(json!({"type": "tool_execution_end", "toolCallId": id,
+            "toolName": name, "result": {"content": [{"type": "text", "text": output}]},
+            "isError": false})),
+        );
+    }
+    let tools = tools(&t);
+    let row = |v: &Value| {
+        (
+            v["summary"].as_str().unwrap().to_owned(),
+            v["description"].as_str().unwrap().to_owned(),
+            v["has_preview"].as_bool().unwrap(),
+        )
+    };
+    let rows: Vec<_> = tools.iter().map(row).collect();
+    let r = |s: &str, d: &str, p: bool| (s.to_owned(), d.to_owned(), p);
+    assert_eq!(
+        rows,
+        [
+            r("Build all…", "Build all\n targets", false),
+            r("make all", "", true),
+            r("make all", "", true),
+            r("make all", "", true),
+            r("a.txt", "", false),
+            r("a.txt", "", true),
+            r("a.txt", "", false),
+        ]
+    );
+    // A command is code; a description or a path is text to read.
+    let code: Vec<bool> = tools
+        .iter()
+        .map(|v| v["summary_is_code"].as_bool().unwrap())
+        .collect();
+    assert_eq!(code, [false, true, true, true, false, false, false]);
+    // The described call keeps its arguments and result for the body.
+    assert!(tools[0]["args_text"].as_str().unwrap().contains("make all"));
+    assert!(
+        tools[0]["result_text"]
+            .as_str()
+            .unwrap()
+            .starts_with("out 1\n")
+    );
+    assert_eq!(tools[0]["preview_text"], "");
+    assert_eq!(tools[0]["preview_hint"], "");
+    // Without a description: the fallback head, bash's tail, write's head.
+    assert_eq!(tools[2]["preview_hint"], "... (20 more lines)");
+    assert_eq!(tools[3]["preview_hint"], "... (25 earlier lines)");
+    assert_eq!(tools[5]["preview_hint"], "... (20 more lines, 30 total)");
+    assert_eq!(tools[6]["has_diff"], true);
+}
+
+/// The `{text, url}` pairs of a tool item's `links`.
+fn link_pairs(tool: &Value) -> Vec<(String, String)> {
+    tool["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            (
+                l["text"].as_str().unwrap().to_owned(),
+                l["url"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn pairs(p: &[(&str, &str)]) -> Vec<(String, String)> {
+    p.iter()
+        .map(|(t, u)| ((*t).to_owned(), (*u).to_owned()))
+        .collect()
+}
+
+#[test]
+fn tool_links_come_from_the_final_result() {
+    let mut t = Transcript::new();
+    for v in [
+        json!({"type": "tool_execution_start", "toolCallId": "c1", "toolName": "job",
+            "args": {"command": "x"}}),
+        json!({"type": "tool_execution_end", "toolCallId": "c1", "toolName": "job",
+            "result": {"content": [{"type": "text", "text": "ok"}],
+            "details": {"links": [{"text": "one", "url": "https://example.com/1"},
+                {"text": "two", "url": "x://open?id=2"}]}}}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(
+        link_pairs(&tool),
+        pairs(&[("one", "https://example.com/1"), ("two", "x://open?id=2")])
+    );
+    assert_eq!(tool["has_links"], true);
+}
+
+#[test]
+fn tool_links_come_from_a_partial_result() {
+    let mut t = Transcript::new();
+    for v in [
+        json!({"type": "tool_execution_start", "toolCallId": "c1", "toolName": "job",
+            "args": {"command": "x"}}),
+        json!({"type": "tool_execution_update", "toolCallId": "c1", "toolName": "job",
+            "partialResult": {"content": [{"type": "text", "text": "started"}],
+            "details": {"links": [{"text": "live", "url": "https://example.com/live"}]}}}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "running");
+    assert_eq!(
+        link_pairs(&tool),
+        pairs(&[("live", "https://example.com/live")])
+    );
+    assert_eq!(tool["has_links"], true);
+    // A final result without `details.links` keeps them.
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "tool_execution_end", "toolCallId": "c1", "toolName": "job",
+            "result": {"content": [{"type": "text", "text": "done"}], "details": {}}}),
+        ),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "done");
+    assert_eq!(
+        link_pairs(&tool),
+        pairs(&[("live", "https://example.com/live")])
+    );
+}
+
+#[test]
+fn tool_links_come_from_a_snapshot_tool_result() {
+    let messages = vec![
+        json!({"role": "user", "content": "x"}),
+        json!({"role": "assistant", "content": [
+            {"type": "toolCall", "id": "c1", "name": "job", "arguments": {"command": "a"}}]}),
+        json!({"role": "toolResult", "toolCallId": "c1", "toolName": "job",
+            "content": [{"type": "text", "text": "ok"}], "isError": false,
+            "details": {"links": [{"text": "one", "url": "https://example.com/1"}]}}),
+    ];
+    let mut t = Transcript::new();
+    t.reset_from_messages(&messages);
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["status"], "done");
+    assert_eq!(
+        link_pairs(&tool),
+        pairs(&[("one", "https://example.com/1")])
+    );
+    assert_eq!(tool["has_links"], true);
+}
+
+#[test]
+fn malformed_tool_links_are_ignored() {
+    let mut t = Transcript::new();
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "tool_execution_end", "toolCallId": "c1", "toolName": "job",
+            "result": {"content": [], "details": {"links": [
+                {"text": "ok", "url": "https://example.com/ok"},
+                {"text": "", "url": "https://example.com/empty-text"},
+                {"text": "  ", "url": "https://example.com/blank-text"},
+                {"text": "empty url", "url": ""},
+                {"text": "no url"},
+                {"url": "https://example.com/no-text"},
+                {"text": 3, "url": "https://example.com/number"},
+                {"text": "number url", "url": 3},
+                "https://example.com/string",
+                null,
+                {"text": "two\nlines", "url": "https://example.com/two"}]}}}),
+        ),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(
+        link_pairs(&tool),
+        pairs(&[
+            ("ok", "https://example.com/ok"),
+            ("two lines", "https://example.com/two")
+        ])
+    );
+    // `links` that is not an array carries nothing.
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "tool_execution_end", "toolCallId": "c2", "toolName": "job",
+            "result": {"content": [], "details": {"links": {"text": "a", "url": "b"}}}}),
+        ),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["links"], json!([]));
+    assert_eq!(tool["has_links"], false);
+}
+
+#[test]
+fn no_details_means_no_tool_links() {
+    let mut t = Transcript::new();
+    for v in [
+        json!({"type": "tool_execution_start", "toolCallId": "c1", "toolName": "bash",
+            "args": {"command": "x"}}),
+        json!({"type": "tool_execution_update", "toolCallId": "c1", "toolName": "bash",
+            "partialResult": {"content": [{"type": "text", "text": "partial"}]}}),
+        json!({"type": "tool_execution_end", "toolCallId": "c1", "toolName": "bash",
+            "result": {"content": [{"type": "text", "text": "ok"}]}}),
+    ] {
+        apply(&mut t, &line(v));
+        let tool = tools(&t).pop().unwrap();
+        assert_eq!(tool["links"], json!([]));
+        assert_eq!(tool["has_links"], false);
+    }
+}
+
+#[test]
+fn the_latest_result_with_tool_links_wins() {
+    let mut t = Transcript::new();
+    let update = |links: Value| {
+        line(
+            json!({"type": "tool_execution_update", "toolCallId": "c1", "toolName": "job",
+            "partialResult": {"content": [], "details": {"links": links}}}),
+        )
+    };
+    apply(
+        &mut t,
+        &update(json!([{"text": "a", "url": "https://example.com/a"}])),
+    );
+    apply(
+        &mut t,
+        &update(json!([{"text": "b", "url": "https://example.com/b"},
+            {"text": "c", "url": "https://example.com/c"}])),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(
+        link_pairs(&tool),
+        pairs(&[
+            ("b", "https://example.com/b"),
+            ("c", "https://example.com/c")
+        ])
+    );
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "tool_execution_end", "toolCallId": "c1", "toolName": "job",
+            "result": {"content": [],
+            "details": {"links": [{"text": "d", "url": "https://example.com/d"}]}}}),
+        ),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(link_pairs(&tool), pairs(&[("d", "https://example.com/d")]));
+    // The toolResult message that follows carries the latest links too.
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "message_end", "message": {"role": "toolResult",
+            "toolCallId": "c1", "toolName": "job", "content": [], "isError": false,
+            "details": {"links": [{"text": "e", "url": "https://example.com/e"}]}}}),
+        ),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(link_pairs(&tool), pairs(&[("e", "https://example.com/e")]));
+    // An empty array is the latest links: none.
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "message_end", "message": {"role": "toolResult",
+            "toolCallId": "c1", "toolName": "job", "content": [], "isError": false,
+            "details": {"links": []}}}),
+        ),
+    );
+    let tool = tools(&t).pop().unwrap();
+    assert_eq!(tool["has_links"], false);
+}
+
+/// One link is the summary's (`summary_url`, none shown apart); two or
+/// more are shown apart (`links_shown`, no `summary_url`); none is
+/// neither. `links` stays all of them.
+#[test]
+fn one_tool_link_is_the_summary_and_more_are_shown_apart() {
+    let mut t = Transcript::new();
+    let end = |id: &str, links: Value| {
+        line(
+            json!({"type": "tool_execution_end", "toolCallId": id, "toolName": "job",
+            "result": {"content": [], "details": {"links": links}}}),
+        )
+    };
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "tool_execution_end", "toolCallId": "c0", "toolName": "job",
+            "result": {"content": []}}),
+        ),
+    );
+    apply(
+        &mut t,
+        &end("c1", json!([{"text": "a", "url": "https://example.com/a"}])),
+    );
+    apply(
+        &mut t,
+        &end(
+            "c2",
+            json!([{"text": "b", "url": "https://example.com/b"},
+                {"text": "c", "url": "https://example.com/c"}]),
+        ),
+    );
+    let all = tools(&t);
+    let [none, one, two] = all.as_slice() else {
+        panic!("three tools: {all:?}");
+    };
+
+    assert_eq!(none["summary_url"], "");
+    assert_eq!(none["links_shown"], json!([]));
+    assert_eq!(none["links"], json!([]));
+
+    assert_eq!(one["summary_url"], "https://example.com/a");
+    assert_eq!(one["links_shown"], json!([]));
+    assert_eq!(link_pairs(one), pairs(&[("a", "https://example.com/a")]));
+    assert_eq!(one["has_links"], true);
+
+    assert_eq!(two["summary_url"], "");
+    assert_eq!(two["links_shown"], two["links"]);
+    assert_eq!(
+        link_pairs(two),
+        pairs(&[
+            ("b", "https://example.com/b"),
+            ("c", "https://example.com/c")
+        ])
+    );
+
+    // The latest links decide: one link after two makes it the summary's.
+    apply(
+        &mut t,
+        &end("c2", json!([{"text": "d", "url": "https://example.com/d"}])),
+    );
+    let two = tools(&t).pop().unwrap();
+    assert_eq!(two["summary_url"], "https://example.com/d");
+    assert_eq!(two["links_shown"], json!([]));
+}
+
+#[test]
+fn snapshot_marks_unanswered_history_tools_interrupted() {
+    let messages = vec![
+        json!({"role": "user", "content": "x"}),
+        json!({"role": "assistant", "content": [
+            {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {"command": "a"}}]}),
+        json!({"role": "user", "content": "y"}),
+        json!({"role": "assistant", "content": [
+            {"type": "toolCall", "id": "c2", "name": "bash", "arguments": {"command": "b"}}]}),
+    ];
+    let mut t = Transcript::new();
+    t.set_state(json!({"isStreaming": true}));
+    t.reset_from_messages(&messages);
+    let st: Vec<_> = tools(&t).iter().map(|v| v["status"].clone()).collect();
+    assert_eq!(st, [json!("interrupted"), json!("pending")]);
+    let mut t = Transcript::new();
+    t.reset_from_messages(&messages);
+    let st: Vec<_> = tools(&t).iter().map(|v| v["status"].clone()).collect();
+    assert_eq!(st, [json!("interrupted"), json!("interrupted")]);
+}
+
+#[test]
+fn one_line_and_caps() {
+    assert_eq!(one_line("\n  first  \nsecond", 10), "first…");
+    assert_eq!(one_line("abcdef", 3), "abc…");
+    assert_eq!(one_line("abc", 3), "abc");
+    let long: String = (0..300).map(|i| format!("l{i}\n")).collect();
+    let capped = cap_lines(&long, 200, 100_000);
+    assert!(capped.ends_with("… (100 more lines)"));
+    assert_eq!(format_duration(107), "107 ms");
+    assert_eq!(format_duration(6012), "6.0 s");
+}
+
+#[test]
+fn tool_kinds_and_edit_diffs() {
+    assert_eq!(tool_kind("bash"), "shell");
+    assert_eq!(tool_kind("edit"), "file");
+    assert_eq!(tool_kind("ls"), "file");
+    // Only pi's built-in tools have a kind.
+    assert_eq!(tool_kind("my_tool"), "other");
+    assert_eq!(tool_kind("run_agent"), "other");
+    assert_eq!(tool_kind("web_search"), "other");
+    let args = serde_json::json!({"path": "a", "edits": [
+        {"oldText": "x\ny", "newText": "z"},
+        {"oldText": "p", "newText": "q"}
+    ]});
+    assert_eq!(edit_diff(&args), "- x\n- y\n+ z\n\n- p\n+ q");
+    assert_eq!(edit_diff(&serde_json::json!({"command": "ls"})), "");
+}
+
+/// Each item's value with its key and revision, before and after `f`.
+fn check_revisions(t: &mut Transcript, what: &str, f: impl FnOnce(&mut Transcript)) {
+    let before: Vec<(u64, u64, Value)> = t
+        .items
+        .iter()
+        .map(|i| (i.key, i.rev(), i.to_value()))
+        .collect();
+    f(t);
+    for item in &t.items {
+        if let Some((_, _, old)) = before
+            .iter()
+            .find(|(k, r, _)| *k == item.key && *r == item.rev())
+        {
+            assert_eq!(
+                &item.to_value(),
+                old,
+                "{what}: item {} changed without a new revision",
+                item.key
+            );
+        }
+    }
+}
+
+/// An item whose key and revision are unchanged has the same value (the
+/// engine reuses it), over every line of the recorded sessions and the
+/// other ways the transcript changes.
+#[test]
+fn unchanged_revisions_mean_unchanged_items() {
+    for (name, fixture) in [("pi-session", FIXTURE), ("pi-session-tools", TOOLS_FIXTURE)] {
+        let mut t = Transcript::new();
+        for (n, l) in lines_of(fixture).iter().enumerate() {
+            check_revisions(&mut t, &format!("{name} line {n}"), |t| apply(t, l));
+        }
+        let messages: Vec<Value> = t
+            .items
+            .iter()
+            .filter_map(|i| match &i.body {
+                ItemBody::Message { raw, .. } => Some(raw.clone()),
+                _ => None,
+            })
+            .collect();
+        check_revisions(&mut t, "settle", Transcript::settle);
+        check_revisions(&mut t, "reset", |t| t.reset_from_messages(&messages));
+    }
+    let mut t = Transcript::new();
+    let records = [
+        json!({"type": "extension_ui_request", "id": "d1", "method": "select",
+            "title": "Allow?", "options": ["Allow", "Block"]}),
+        json!({"type": "future_event", "x": 1}),
+        json!({"type": "future_event", "x": 2}),
+        json!({"type": "agent_start"}),
+        json!({"type": "message_update", "assistantMessageEvent":
+            {"type": "toolcall_start", "contentIndex": 0, "id": "c1", "toolName": "bash"}}),
+        json!({"type": "message_update", "assistantMessageEvent":
+            {"type": "toolcall_delta", "contentIndex": 0, "delta": "{\"command\""}}),
+    ];
+    for (n, r) in records.iter().enumerate() {
+        check_revisions(&mut t, &format!("record {n}"), |t| {
+            apply(t, &line(r.clone()))
+        });
+    }
+    check_revisions(&mut t, "dialog answered", |t| {
+        assert!(t.extension_ui_responded("d1", &json!({"cancelled": true})));
+    });
+    check_revisions(&mut t, "session ended", Transcript::session_ended);
+}
+
+/// Left-out fields are absent; everything else is as with every field.
+#[test]
+fn optional_fields_are_left_out_unless_used() {
+    let t = replay(&lines_of(TOOLS_FIXTURE));
+    let optional = ["args", "partial", "result", "blocks"];
+    let mut seen = Vec::new();
+    for item in &t.items {
+        let mut all = item.to_value();
+        let none = item.to_value_with(DataUses::NONE);
+        for k in optional {
+            if all.as_object_mut().unwrap().remove(k).is_some() {
+                seen.push(k);
+            }
+            assert!(none.get(k).is_none(), "{k} left out");
+        }
+        assert_eq!(all, none);
+        let only_result = item.to_value_with(DataUses {
+            result: true,
+            ..DataUses::NONE
+        });
+        assert_eq!(
+            only_result.get("result"),
+            item.to_value().get("result"),
+            "result kept"
+        );
+    }
+    for k in optional {
+        assert!(seen.contains(&k), "the fixture has {k}");
+    }
+}
+
+#[test]
+fn cap_lines_cuts_a_long_first_line_instead_of_dropping_it() {
+    // A 30,000-character one-line result (minified JSON, a long log line).
+    let long = "a".repeat(30_000);
+    let out = cap_lines(&long, 200, 20_000);
+    assert_eq!(out.len(), 20_000 + '…'.len_utf8());
+    assert!(out.ends_with('…'));
+    assert!(!out.contains("more lines"));
+    // With more lines after it, the note counts them.
+    let out = cap_lines(&format!("{long}\nsecond\nthird"), 200, 20_000);
+    assert!(out.starts_with(&"a".repeat(20_000)));
+    assert!(
+        out.ends_with("… (2 more lines)"),
+        "{}",
+        &out[out.len() - 30..]
+    );
+    // The cut stays on a character boundary.
+    let wide = "é".repeat(15_000);
+    let out = cap_lines(&wide, 200, 20_001);
+    assert!(out.ends_with('…'));
+    assert_eq!(out.chars().filter(|c| *c == 'é').count(), 10_000);
+    // Short text is unchanged; later long lines still end the text.
+    assert_eq!(cap_lines("a\nb", 200, 20_000), "a\nb");
+    assert_eq!(
+        cap_lines(&format!("a\n{long}"), 200, 20_000),
+        "a\n… (1 more lines)"
+    );
+}
+
+#[test]
+fn keys_derive_from_their_source() {
+    let mut t = Transcript::new();
+    t.push_notice(NoticeLevel::Info, "first");
+    t.set_source(7);
+    t.push_notice(NoticeLevel::Info, "a");
+    t.push_notice(NoticeLevel::Info, "b");
+    t.set_source(7); // the same source: counting goes on
+    t.push_notice(NoticeLevel::Info, "c");
+    let keys: Vec<u64> = t.items.iter().map(|i| i.key).collect();
+    assert_eq!(
+        keys,
+        [0, 7 << SUB_BITS, (7 << SUB_BITS) | 1, (7 << SUB_BITS) | 2]
+    );
+    // Rebuilt from the same sources: the same keys.
+    let mut again = Transcript::new();
+    again.set_source(7);
+    again.push_notice(NoticeLevel::Info, "a");
+    assert_eq!(again.items[0].key, keys[1]);
+}
+
+#[test]
+fn status_line_from_stats_state_and_the_latest_usage() {
+    let mut t = Transcript::new();
+    assert_eq!(t.to_value()["stats"]["available"], false);
+    for v in [
+        json!({"type": "response", "command": "get_state", "success": true,
+               "data": {"model": {"id": "m", "reasoning": true, "contextWindow": 1000000},
+                        "thinkingLevel": "high", "autoCompactionEnabled": false}}),
+        json!({"type": "message_end", "message": {"role": "assistant", "content": [],
+               "usage": {"input": 1, "output": 2, "cacheRead": 99, "cacheWrite": 0}}}),
+        json!({"type": "response", "command": "get_session_stats", "success": true,
+               "data": {"tokens": {"input": 945000, "output": 2600000, "cacheRead": 0, "cacheWrite": 2000},
+                        "cost": 1.5, "contextUsage": {"contextWindow": 1000000, "percent": 54.62}}}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    let s = &t.to_value()["stats"];
+    assert_eq!(s["text"], "↑945k ↓2.6M W2.0k CH99.0% $1.500 54.6%/1.0M");
+    assert_eq!(s["model_text"], "m • high");
+    assert!(
+        t.items
+            .iter()
+            .all(|i| !matches!(i.body, ItemBody::Notice { .. }))
+    );
+    // A pi without get_session_stats: no notice, and only what the
+    // transcript tells (the latest assistant message's context).
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "response", "command": "get_session_stats", "success": false,
+                     "error": "Unknown command"}),
+        ),
+    );
+    let s = &t.to_value()["stats"];
+    assert_eq!(s["text"], "0.0%/1.0M");
+    assert_eq!(s["model_text"], "m • high");
+    assert!(
+        t.items
+            .iter()
+            .all(|i| !matches!(i.body, ItemBody::Notice { .. }))
+    );
+}
+
+/// Before any `get_session_stats` answer the status line has the context
+/// usage and the model of the latest assistant message, from a snapshot
+/// (`get_messages`, a deck session) or from events (a replayed one) alike;
+/// a compaction makes the context unknown until the next message.
+#[test]
+fn status_line_from_the_latest_assistant_usage() {
+    let assistant = |model: &str, tokens: u64| {
+        json!({"role": "assistant", "content": [], "model": model, "provider": "anthropic",
+               "usage": {"input": 2, "output": 3, "cacheRead": tokens, "cacheWrite": 0}})
+    };
+    let footer = |t: &Transcript| t.to_value()["footer"]["text"].clone();
+    let model = |t: &Transcript| t.to_value()["stats"]["model_text"].clone();
+
+    let mut snapshot = Transcript::new();
+    snapshot.reset_from_messages(&[
+        json!({"role": "user", "content": "hi"}),
+        assistant("m1", 1_000),
+        assistant("m2", 45_995),
+    ]);
+    let mut events = Transcript::new();
+    for m in [assistant("m1", 1_000), assistant("m2", 45_995)] {
+        apply(
+            &mut events,
+            &line(json!({"type": "message_end", "message": m})),
+        );
+    }
+    for t in [&snapshot, &events] {
+        assert_eq!(footer(t), "46k context (auto)");
+        assert_eq!(model(t), "m2");
+    }
+
+    apply(
+        &mut events,
+        &line(
+            json!({"type": "compaction_end", "reason": "threshold", "aborted": false,
+                     "result": {"summary": "s", "tokensBefore": 46_000}}),
+        ),
+    );
+    assert_eq!(footer(&events), "? context (auto)");
+    snapshot.reset_from_messages(&[
+        json!({"role": "compactionSummary", "summary": "s", "tokensBefore": 46_000}),
+    ]);
+    assert_eq!(footer(&snapshot), "? context (auto)");
+    apply(
+        &mut events,
+        &line(json!({"type": "message_end", "message": assistant("m2", 9_995)})),
+    );
+    assert_eq!(footer(&events), "10k context (auto)");
+}
+
+#[test]
+fn footer_line_orders_stats_statuses_and_one_line_widgets_like_pi() {
+    let mut t = Transcript::new();
+    // Nothing yet: an empty line.
+    assert_eq!(t.to_value()["footer"], json!({"spans": [], "text": ""}));
+    let link = "\u{1b}]8;;babysit://open?host=local&session=ab\u{1b}\\one\u{1b}]8;;\u{1b}\\";
+    let web = "\u{1b}]8;;https://example.com\u{7}two\u{1b}]8;;\u{7}";
+    for v in [
+        json!({"type": "extension_ui_request", "id": "s1", "method": "setStatus",
+            "statusKey": "b", "statusText": format!("\u{1b}[32mlinks:\u{1b}[0m {link} {web}")}),
+        json!({"type": "extension_ui_request", "id": "s2", "method": "setStatus",
+            "statusKey": "a", "statusText": "first"}),
+        json!({"type": "extension_ui_request", "id": "w1", "method": "setWidget",
+            "widgetKey": "up", "widgetLines": ["Uptime: 0h 01m"], "widgetPlacement": "belowEditor"}),
+        json!({"type": "extension_ui_request", "id": "w2", "method": "setWidget",
+            "widgetKey": "big", "widgetLines": ["x", "y"], "widgetPlacement": "belowEditor"}),
+    ] {
+        apply(&mut t, &line(v));
+    }
+    let v = t.to_value();
+    // Statuses by key, joined with a space; then one-line widgets.
+    assert_eq!(v["footer"]["text"], "first links: one two · Uptime: 0h 01m");
+    let spans = v["footer"]["spans"].as_array().unwrap();
+    let urls: Vec<_> = spans
+        .iter()
+        .filter_map(|s| Some((s["text"].as_str()?, s["url"].as_str()?)))
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            ("one", "babysit://open?host=local&session=ab"),
+            ("two", "https://example.com")
+        ]
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|s| s["text"] == " · " && s["quiet"] == true)
+    );
+    // Escapes are not shown elsewhere either; the one-line widget is on
+    // the footer only.
+    assert_eq!(v["extension"]["status_text"], "first · links: one two");
+    assert_eq!(v["extension"]["widgets_below_text"], "x\ny");
+
+    // pi's stats come first; the context usage is tinted at pi's thresholds.
+    apply(
+        &mut t,
+        &line(
+            json!({"type": "response", "command": "get_session_stats", "success": true,
+            "data": {"tokens": {"input": 3300, "output": 1_000_000}, "cost": 1.5,
+                     "contextUsage": {"contextWindow": 1_000_000, "percent": 75.8}}}),
+        ),
+    );
+    let v = t.to_value();
+    let spans = v["footer"]["spans"].as_array().unwrap();
+    assert_eq!(spans[0]["text"], "↑3.3k ↓1.0M $1.500 ");
+    assert_eq!(spans[1]["text"], "75.8%/1.0M (auto)");
+    assert_eq!(spans[1]["tint"], "orange");
+    assert_eq!(spans[2]["text"], " · ");
+    assert!(
+        v["footer"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("↑3.3k ↓1.0M $1.500 75.8%/1.0M (auto) · first ")
+    );
+}
+
+/// A pending dialog asked inside a run closes when that run settles, any
+/// one when the session ends; an extension command's dialog (asked outside
+/// a run) outlives runs. One with a timeout times out once pi's messages
+/// show that much time passing after it, or that long (less what they
+/// showed) after the app saw it; pi's timestamps are never compared with
+/// the app's clock.
+#[test]
+fn dialogs_close_and_expire() {
+    let request = |id: &str, extra: Value| {
+        let mut v = json!({"type": "extension_ui_request", "id": id, "method": "confirm",
+            "title": "?"});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        line(v)
+    };
+    let message_at = |at: u64| {
+        line(
+            json!({"type": "message_start", "message": {"role": "user", "content": "x",
+            "timestamp": at}}),
+        )
+    };
+    let start = || line(json!({"type": "agent_start"}));
+    let settled = || line(json!({"type": "agent_settled", "aborted": false}));
+    let state = |t: &Transcript, id: &str| t.dialog(id).map(|(_, pending)| pending);
+    let value = |t: &Transcript, id: &str| {
+        t.items
+            .iter()
+            .map(|i| i.data(DataUses::ALL))
+            .map(|d| serde_json::to_value(d).unwrap())
+            .find(|v| v["request_id"] == id)
+            .unwrap()
+    };
+    let mut t = replay(&[
+        start(),
+        request("a", json!({})),
+        request("b", json!({"timeout": 5000})),
+        settled(),
+        // Extension commands' dialogs, outside any run.
+        request("c", json!({"timeout": 5000})),
+        message_at(1_000),
+        request("d", json!({"timeout": 5000})),
+        request("e", json!({})),
+        message_at(4_000),
+        // Another run starts and settles: c, d and e are not its.
+        start(),
+        settled(),
+    ]);
+    assert_eq!(value(&t, "a")["response"], "closed");
+    assert_eq!(value(&t, "b")["response"], "closed");
+    assert_eq!(state(&t, "c"), Some(true));
+    assert_eq!(state(&t, "d"), Some(true));
+    assert_eq!(state(&t, "e"), Some(true));
+    // pi's messages show 5 s passing after c (1 000 → 6 000): it timed out.
+    apply(&mut t, &message_at(6_000));
+    assert_eq!(value(&t, "c")["response"], "timed out");
+    assert_eq!(state(&t, "d"), Some(true), "only 2 s after d");
+    // Seen by the app at 10 000 (its clock): d's 5 s less the 2 s known
+    // to have passed.
+    t.stamp_dialogs(10_000);
+    assert_eq!(t.expire_dialogs(12_999), Some(13_000));
+    // Seen later again: the bound stays.
+    t.stamp_dialogs(20_000);
+    assert_eq!(t.expire_dialogs(13_000), None, "only e is left");
+    assert_eq!(value(&t, "d")["response"], "timed out");
+
+    // A dialog arriving live expires by the app's clock, whatever pi's
+    // clock says (one message far ahead or behind proves nothing).
+    apply(&mut t, &request("f", json!({"timeout": 5000})));
+    t.stamp_dialogs(100_000);
+    apply(&mut t, &message_at(u64::MAX / 2));
+    apply(&mut t, &message_at(1));
+    assert_eq!(t.expire_dialogs(104_999), Some(105_000));
+    assert_eq!(state(&t, "f"), Some(true));
+    assert_eq!(t.expire_dialogs(105_000), None);
+
+    t.session_ended();
+    assert_eq!(value(&t, "e")["response"], "closed");
+    assert!(!t.has_pending_dialog());
+}
+
+/// Keys never repeat, also past the items one key source counts (a deck
+/// transcript keys every item from one source for its whole life).
+#[test]
+fn keys_stay_unique_past_one_sources_count() {
+    let mut t = Transcript::new();
+    for _ in 0..=SUB_MASK + 2 {
+        t.push_notice(NoticeLevel::Info, "n");
+    }
+    let keys: HashSet<u64> = t.items.iter().map(|i| i.key).collect();
+    assert_eq!(keys.len(), t.items.len());
+    assert_eq!(t.items.last().unwrap().key, SUB_MASK + 2, "counts on");
+}
+
+/// A transcript that starts inside the output does not know whether a run
+/// was active: a dialog before the first `agent_settled` was that run's and
+/// closes with it, as when the transcript also holds the `agent_start`. One
+/// before an `agent_start` was asked outside a run.
+#[test]
+fn a_replay_that_starts_inside_a_run_closes_its_dialogs() {
+    let request = |id: &str| {
+        line(
+            json!({"type": "extension_ui_request", "id": id, "method": "confirm",
+            "title": "?"}),
+        )
+    };
+    let start = || line(json!({"type": "agent_start"}));
+    let settled = || line(json!({"type": "agent_settled", "aborted": false}));
+    let from_inside = |lines: &[Line]| {
+        let mut t = Transcript::new();
+        t.run_state_unknown();
+        for l in lines {
+            apply(&mut t, l);
+        }
+        t
+    };
+    let pending = |t: &Transcript, id: &str| t.dialog(id).map(|(_, p)| p);
+
+    let t = from_inside(&[request("a"), settled(), request("b"), start(), settled()]);
+    assert_eq!(pending(&t, "a"), Some(false));
+    assert_eq!(pending(&t, "b"), Some(true), "asked outside a run");
+    // The same as with the `agent_start` in the transcript.
+    let whole = replay(&[start(), request("a"), settled(), request("b")]);
+    assert_eq!(pending(&whole, "a"), Some(false));
+    assert_eq!(pending(&whole, "b"), Some(true));
+
+    let t = from_inside(&[request("c"), start(), settled()]);
+    assert_eq!(pending(&t, "c"), Some(true), "asked outside a run");
+    // From the start of the output, no run was active.
+    let t = replay(&[request("d"), settled()]);
+    assert_eq!(pending(&t, "d"), Some(true));
+}
+
+/// [`scan_dialogs`] applies the same rules to the output before a
+/// snapshot, [`Transcript::add_open_dialogs`] adds each one once, and
+/// [`DialogScan::restore`] adds those kept from an earlier visit unless the
+/// scan decides or closes them.
+#[test]
+fn scan_dialogs_of_earlier_output() {
+    let request = |id: &str, method: &str| {
+        line(
+            json!({"type": "extension_ui_request", "id": id, "method": method,
+            "title": "?", "timeout": 5000}),
+        )
+    };
+    let lines = [
+        line(json!({"type": "agent_start"})),
+        request("answered", "select"),
+        line(json!({"type": "agent_settled", "aborted": false})),
+        request("open", "input"),
+        line(
+            json!({"type": "extension_ui_request", "id": "s", "method": "setStatus",
+            "statusKey": "k", "statusText": "x"}),
+        ),
+        line(
+            json!({"type": "message_start", "message": {"role": "assistant",
+            "content": [{"type": "text", "text": "big"}], "timestamp": 7}}),
+        ),
+        line(json!({"type": "message_start", "message": {"role": "user",
+            "content": "x", "timestamp": 1_007}})),
+    ];
+    let mut scan = scan_dialogs(&lines, false);
+    assert_eq!(scan.open.len(), 1);
+    assert_eq!(scan.open[0].id(), "open");
+    assert!(!scan.open[0].in_run);
+    assert_eq!(scan.open[0].elapsed, 1_000);
+    assert_eq!(scan.open[0].expires_at, None, "not seen by the app yet");
+    assert!(scan.settled);
+    let mut asked: Vec<&str> = scan.asked.iter().map(String::as_str).collect();
+    asked.sort();
+    assert_eq!(asked, ["answered", "open"]);
+    // Marks keep only what decides it (no message content).
+    let mark = dialog_mark(&lines[5]).unwrap();
+    let Line::Json(r) = &mark else { panic!() };
+    assert_eq!(r.raw["message"]["timestamp"], 7);
+    assert!(r.raw["message"]["content"].as_str().is_some());
+    assert!(dialog_mark(&lines[4]).is_none());
+
+    // Kept from an earlier visit: one asked outside a run stays, one asked
+    // in a run is closed by the run settling in the scan, and the scan
+    // decides those it asked (keeping the app's own bound).
+    let kept = |id: &str, in_run: bool, expires_at: Option<u64>| OpenDialog {
+        record: json!({"type": "extension_ui_request", "id": id, "method": "confirm",
+            "title": "?"}),
+        in_run,
+        elapsed: 0,
+        expires_at,
+    };
+    scan.restore(vec![
+        kept("command", false, None),
+        kept("run", true, None),
+        kept("answered", false, None),
+        kept("open", false, Some(3_000)),
+    ]);
+    let open: Vec<(&str, Option<u64>)> = scan.open.iter().map(|d| (d.id(), d.expires_at)).collect();
+    assert_eq!(open, [("command", None), ("open", Some(3_000))]);
+
+    let mut t = Transcript::new();
+    t.add_open_dialogs(&scan.open);
+    t.add_open_dialogs(&scan.open);
+    let shown: Vec<_> = t
+        .items
+        .iter()
+        .filter_map(|i| match &i.body {
+            ItemBody::ExtensionDialog {
+                request_id, method, ..
+            } => Some((request_id.clone(), method.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("command".to_owned(), "confirm".to_owned()),
+            ("open".to_owned(), "input".to_owned())
+        ]
+    );
+    assert_eq!(t.pending_dialogs(), scan.open);
+    // Seen now: 5 s less the 1 s pi's messages showed (the app's own
+    // bound for `open` holds).
+    t.stamp_dialogs(10_000);
+    assert_eq!(t.expire_dialogs(2_999), Some(3_000));
+    assert_eq!(t.expire_dialogs(3_000), None);
+    assert!(
+        t.has_pending_dialog(),
+        "the command's dialog has no timeout"
+    );
+
+    // Without a boundary in the scan, whether a run was active comes from
+    // pi's state.
+    let only = [request("x", "confirm")];
+    assert!(scan_dialogs(&only, true).open[0].in_run);
+    assert!(!scan_dialogs(&only, false).open[0].in_run);
+}

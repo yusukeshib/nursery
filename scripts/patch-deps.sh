@@ -6,12 +6,12 @@
 # gpui-component-macros: GPUI Kit's macros crate inherits `gpui` from its
 # workspace with `default-features = false` (a dev-dependency), which cargo
 # rejects, so cargo cannot load the crate from the git source. The patch makes
-# its manifest standalone. The revision is read from crates/nursery/Cargo.toml.
+# its manifest standalone. The revision is read from crates/babysit-app/Cargo.toml.
 set -eu
 cd "$(dirname "$0")/.."
 
-rev=$(sed -n 's/^gpui-kit = .*rev = "\([0-9a-f]*\)".*/\1/p' crates/nursery/Cargo.toml)
-[ -n "$rev" ] || { echo "patch-deps: no gpui-kit rev in crates/nursery/Cargo.toml" >&2; exit 1; }
+rev=$(sed -n 's/^gpui-kit = .*rev = "\([0-9a-f]*\)".*/\1/p' crates/babysit-app/Cargo.toml)
+[ -n "$rev" ] || { echo "patch-deps: no gpui-kit rev in crates/babysit-app/Cargo.toml" >&2; exit 1; }
 
 stage() { # crate, upstream tarball URL, path inside the tarball
   crate=$1 url=$2 sub=$3

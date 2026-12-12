@@ -122,16 +122,16 @@ jobs:
       - name: Build unsigned DMG
         if: github.event_name != 'workflow_run'
         env:
-          NURSERY_VERSION: ${{ steps.version.outputs.version }}
-          NURSERY_BUILD_NUMBER: ${{ steps.version.outputs.number }}
+          BABYSIT_APP_VERSION: ${{ steps.version.outputs.version }}
+          BABYSIT_APP_BUILD_NUMBER: ${{ steps.version.outputs.number }}
         run: scripts/release.sh --unsigned
 
       - name: Build, sign and notarize DMG
         id: dmg
         if: steps.version.outputs.publish == 'true'
         env:
-          NURSERY_VERSION: ${{ steps.version.outputs.version }}
-          NURSERY_BUILD_NUMBER: ${{ steps.version.outputs.number }}
+          BABYSIT_APP_VERSION: ${{ steps.version.outputs.version }}
+          BABYSIT_APP_BUILD_NUMBER: ${{ steps.version.outputs.number }}
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
@@ -155,5 +155,5 @@ jobs:
           gh release create "$TAG" "$DMG" \
             --target "$SHA" \
             --latest="$LATEST" \
-            --title "nursery $VERSION" \
+            --title "babysit $VERSION" \
             --generate-notes

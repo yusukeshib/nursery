@@ -1,0 +1,701 @@
+//! The data model `$`, built from typed structs.
+//!
+//! Each top-level key ([`DATA_KEYS`]) is built from a struct that derives
+//! `Serialize` and `JsonSchema`; the data model schema
+//! ([`crate::ui::data::DataModel`]) is made of the same types, so the two
+//! cannot differ. Building `$` whole ([`Engine::data`]) is the reference
+//! publishing must equal (see [`super::publish`]).
+
+use std::sync::Arc;
+
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_json::Value;
+
+use super::open::{Body, OpenSession};
+use super::protocol::Status;
+use super::{Connection, Engine, Options, SessionHeader, View};
+use crate::pi::reducer::data::{ExtensionData, FooterData, ItemData, QueueData};
+use crate::pi::reducer::{NoticeLevel, Transcript};
+use crate::pi::sync::{ConnState, exit_text};
+use crate::screen::Screen;
+use crate::sessions::{self, SessionKind};
+use crate::tail::LogData;
+use crate::transport::{SessionInfo, SessionRef, SessionState};
+use crate::ui::DataUses;
+use crate::ui::data::const_str;
+
+/// The top-level keys of the data model, in order (see [`Engine::key_value`]).
+pub(super) const DATA_KEYS: [&str; 8] = [
+    "session", "current", "sessions", "filter", "log", "screen", "hosts", "deck",
+];
+
+/// The data model of a session shown without an engine (`ui render`):
+/// `connection` with `transcript`, and the session list `sessions`, with
+/// the optional fields in `uses`.
+pub fn render_data(
+    connection: Connection,
+    transcript: Transcript,
+    sessions: Option<Vec<SessionInfo>>,
+    uses: DataUses,
+) -> Value {
+    let engine = Engine::new(None, Options::default());
+    let mut e = engine.borrow_mut();
+    e.open = Some(OpenSession::detached(connection, transcript));
+    e.uses = uses;
+    if let Some(rows) = sessions {
+        e.set_sessions(rows.into_iter().map(Arc::new).collect(), true);
+    }
+    e.data()
+}
+
+/// `$.session`: the open session.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SessionData {
+    /// A session is open.
+    open: bool,
+    /// The host as the sidebar names it (`This Mac`, node name, ...).
+    host_label: String,
+    /// `pi` (deck and pi_rpc sessions alike: the header looks the same
+    /// whether the app controls the session or only reads it; the
+    /// composer area says which) or `process`.
+    kind_label: &'static str,
+    /// The transcript view is shown and its history has loaded.
+    show_transcript: bool,
+    /// Stop applies (running, no confirmation pending).
+    can_stop: bool,
+    /// The open session has not exited (connecting, live or reconnecting).
+    running: bool,
+    /// Synced and attached to a deck session that runs: commands can be
+    /// sent (status `live`).
+    connected: bool,
+    /// `writable` but not `connected`: the composer shows, and commands
+    /// cannot be sent yet (connecting, reconnecting, or an engine that
+    /// only observes).
+    disconnected: bool,
+    /// The output stream is attached (any kind; `connected` also needs
+    /// `writable`).
+    live: bool,
+    /// Status flags, one per status, for conditions.
+    connecting: bool,
+    /// A read-only session's history is still being read.
+    loading: bool,
+    reconnecting: bool,
+    exited: bool,
+    /// Connected and pi is streaming (Abort makes sense).
+    can_abort: bool,
+    /// Connected and an extension dialog waits for the user's answer
+    /// (its session row's `needs_attention`).
+    needs_attention: bool,
+    /// deck, pi_rpc or process (empty when none is open).
+    kind: &'static str,
+    /// A deck session (the kind the app controls) that has not ended:
+    /// prompts, abort, dialogs, while `connected`. False once it exited or
+    /// its row says it ended (killed, dead): such a session is replayed
+    /// from its output, never `connected`, and shows no composer.
+    writable: bool,
+    /// The app only reads this session (kinds pi_rpc and process).
+    read_only: bool,
+    /// The open session is a process (Log and Screen views).
+    is_process: bool,
+    /// transcript (deck, pi_rpc), log or screen (process).
+    view: View,
+    /// One flag per view.
+    view_transcript: bool,
+    view_log: bool,
+    view_screen: bool,
+    /// `Stop`, or `Confirm Stop` while a Stop of this session waits for
+    /// its confirmation (`$.deck.confirm_stop`).
+    stop_label: &'static str,
+    /// `local`, an SSH destination, or `ts://<name>` (empty when none is open).
+    host: String,
+    /// babysit session id (empty when none is open).
+    id: String,
+    /// none, connecting, loading (a read-only backlog is being read),
+    /// live, reconnecting, exited, error.
+    status: Status,
+    /// Human-readable status, e.g. `reconnecting from offset 1234`,
+    /// `loading history… 40%` or `session exited (killed, exit code 143)`.
+    status_text: String,
+    /// Byte offset read so far.
+    offset: u64,
+    /// reconnecting: the offset it resumes from.
+    reconnect_offset: Option<u64>,
+    /// exited: babysit state and exit code.
+    exit_state: Option<String>,
+    exit_code: Option<i64>,
+    /// error: what failed (status or attach).
+    error: Option<String>,
+    /// The open session's title from its list row, null without one.
+    title: Option<String>,
+    /// The title, else the id (empty when none is open).
+    label: String,
+    /// The open session's color tag (red, orange, yellow, green, blue,
+    /// purple, gray), null without one.
+    tag: Option<&'static str>,
+}
+
+fn stop_label(pending: bool) -> &'static str {
+    if pending { "Confirm Stop" } else { "Stop" }
+}
+
+impl SessionData {
+    /// No session is open.
+    fn closed() -> Self {
+        Self {
+            open: false,
+            host_label: String::new(),
+            kind_label: "",
+            show_transcript: false,
+            can_stop: false,
+            running: false,
+            connected: false,
+            disconnected: false,
+            live: false,
+            connecting: false,
+            loading: false,
+            reconnecting: false,
+            exited: false,
+            can_abort: false,
+            needs_attention: false,
+            kind: "",
+            writable: false,
+            read_only: false,
+            is_process: false,
+            view: View::Transcript,
+            view_transcript: true,
+            view_log: false,
+            view_screen: false,
+            stop_label: stop_label(false),
+            host: String::new(),
+            id: String::new(),
+            status: Status::None,
+            status_text: String::new(),
+            offset: 0,
+            reconnect_offset: None,
+            exit_state: None,
+            exit_code: None,
+            error: None,
+            title: None,
+            label: String::new(),
+            tag: None,
+        }
+    }
+}
+
+impl Connection {
+    /// The status and its text.
+    pub(super) fn status(&self) -> (Status, String) {
+        match &self.state {
+            ConnState::Connecting => (Status::Connecting, "connecting…".to_owned()),
+            ConnState::Live => match self.loading_percent() {
+                Some(p) => (Status::Loading, format!("loading history… {p}%")),
+                None => (Status::Live, "live".to_owned()),
+            },
+            ConnState::Reconnecting { offset } => (
+                Status::Reconnecting,
+                format!("reconnecting from offset {offset}"),
+            ),
+            ConnState::Exited(s) => (Status::Exited, format!("session {}", exit_text(s))),
+            ConnState::Error(e) => (Status::Error, format!("error: {e}")),
+        }
+    }
+
+    /// `$.session` (without the title, which comes from the list row).
+    /// `ended`: the session's row says it ended.
+    fn data(&self, streaming: bool, view: View, stop_pending: bool, ended: bool) -> SessionData {
+        let (status, status_text) = self.status();
+        let (exit_state, exit_code) = match &self.state {
+            ConnState::Exited(s) => (
+                Some(match &s.state {
+                    SessionState::Running => "running".to_owned(),
+                    SessionState::Stopped(x) => x.clone(),
+                }),
+                s.exit_code,
+            ),
+            _ => (None, None),
+        };
+        let live = self.is_live();
+        let exited = status == Status::Exited;
+        // The kind the app controls, while it runs. Commands can be sent
+        // only while it is `connected` (the composer shows why it is
+        // disabled while connecting or reconnecting); a deck session that
+        // no longer runs is replayed read-only and has no composer.
+        let writable = !self.kind.is_read_only() && !exited && !ended;
+        let connected = writable && live && self.control;
+        SessionData {
+            open: true,
+            host_label: sessions::host_label(&self.host),
+            kind_label: match self.kind {
+                SessionKind::Deck | SessionKind::PiRpc => "pi",
+                SessionKind::Process => "process",
+            },
+            show_transcript: view == View::Transcript && status != Status::Loading,
+            can_stop: !exited && !stop_pending,
+            running: !exited,
+            connected,
+            disconnected: writable && !connected,
+            live,
+            connecting: status == Status::Connecting,
+            loading: status == Status::Loading,
+            reconnecting: status == Status::Reconnecting,
+            exited,
+            can_abort: connected && streaming,
+            needs_attention: false,
+            kind: self.kind.as_str(),
+            writable,
+            read_only: self.kind.is_read_only(),
+            is_process: self.kind == SessionKind::Process,
+            view,
+            view_transcript: view == View::Transcript,
+            view_log: view == View::Log,
+            view_screen: view == View::Screen,
+            stop_label: stop_label(stop_pending),
+            host: self.host.clone(),
+            id: self.id.clone(),
+            status,
+            status_text,
+            offset: self.offset,
+            reconnect_offset: match &self.state {
+                ConnState::Reconnecting { offset } => Some(*offset),
+                _ => None,
+            },
+            exit_state,
+            exit_code,
+            error: match &self.state {
+                ConnState::Error(e) => Some(e.clone()),
+                _ => None,
+            },
+            title: None,
+            label: String::new(),
+            tag: None,
+        }
+    }
+}
+
+const_str!(EarlierKey = "earlier");
+
+/// `$.current`: the open session's transcript.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CurrentData<'a> {
+    /// Transcript items. A read-only transcript that does not start at the
+    /// beginning of the output has an `earlier` row first. Keys stay the
+    /// same when earlier output is loaded.
+    items: Vec<Row<'a>>,
+    /// A run is active (between agent_start and agent_settled).
+    streaming: bool,
+    /// Last `get_state` data from pi.
+    state: &'a Value,
+    /// pi's footer status line (tokens, cache, cost, context, model).
+    stats: crate::pi::stats::StatsData,
+    /// What extensions set with setStatus / setWidget / setTitle.
+    extension: ExtensionData<'a>,
+    /// The status line under the composer: pi's stats, then the
+    /// extensions' statuses (with their links).
+    footer: FooterData,
+    /// Pending steering and follow-up messages (`queue_update`).
+    queue: QueueData<'a>,
+    /// How far the items moved down in `items` since the session opened,
+    /// by loading earlier output (negative when only the `earlier` row
+    /// went): clients keep their scroll position with it.
+    prepended: i64,
+}
+
+/// A row of `$.current.items`.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Row<'a> {
+    Earlier(EarlierRow),
+    Item(ItemData<'a>),
+}
+
+/// Output not loaded yet before a read-only transcript (the first item;
+/// loaded when scrolled to).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct EarlierRow {
+    /// Always `earlier`.
+    key: EarlierKey,
+    kind: EarlierKey,
+    /// The earlier output is being read.
+    loading: bool,
+}
+
+/// `$.screen`: the open process session's Screen view.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScreenData<'a> {
+    /// The screen as text (trailing blank rows removed).
+    text: String,
+    cols: usize,
+    rows: usize,
+    seq: Option<u64>,
+    hash: Option<&'a str>,
+    alternate: bool,
+    /// A screenshot has arrived.
+    loaded: bool,
+    /// The last screenshot failed.
+    error: Option<&'a str>,
+}
+
+impl<'a> ScreenData<'a> {
+    fn new(screen: Option<&'a Screen>, error: Option<&'a str>) -> Self {
+        Self {
+            text: screen.map(Screen::text).unwrap_or_default(),
+            cols: screen.map_or(0, |s| s.cols),
+            rows: screen.map_or(0, |s| s.rows),
+            seq: screen.and_then(|s| s.seq),
+            hash: screen.and_then(|s| s.hash.as_deref()),
+            alternate: screen.is_some_and(|s| s.alternate),
+            loaded: screen.is_some(),
+            error,
+        }
+    }
+}
+
+/// `$.deck`: the session list's and the actions' status.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DeckData<'a> {
+    /// Hosts whose session list is unreachable, with why (their last rows
+    /// are kept).
+    list_error: Option<&'a str>,
+    /// `babysit hosts` failed (the last hosts are kept; at first only
+    /// `local`).
+    hosts_error: Option<&'a str>,
+    /// Hosts the user added (`add_host`, removed with `remove_host`),
+    /// saved in the state file.
+    configured_hosts: Vec<ConfiguredHostData<'a>>,
+    /// Every known host (`local` and `babysit hosts`) has reported its list
+    /// or an error at least once.
+    list_loaded: bool,
+    /// A started action is in progress (e.g. starting a session).
+    busy: Option<&'a str>,
+    /// Result of the last session action.
+    notice: Option<NoticeData<'a>>,
+    /// A Stop waiting for its confirming click.
+    confirm_stop: Option<ConfirmStopData<'a>>,
+}
+
+/// An item of `$.deck.configured_hosts`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfiguredHostData<'a> {
+    /// As `add_host` took it (`ts://<name>` where there is no `local`).
+    host: &'a str,
+    /// The host as the sidebar names it.
+    label: String,
+}
+
+/// `$.deck.notice`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NoticeData<'a> {
+    /// info or error.
+    level: NoticeLevel,
+    /// `level` is error.
+    error: bool,
+    text: &'a str,
+}
+
+/// `$.deck.confirm_stop`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfirmStopData<'a> {
+    host: &'a str,
+    /// The host as the sidebar names it (`This Mac`, node name, ...).
+    host_label: String,
+    id: &'a str,
+    /// The session's title, else its id.
+    label: &'a str,
+    /// deck, pi_rpc or process.
+    kind: SessionKind,
+}
+
+/// A row of `$.current.items`: rows with equal ids are equal (for the same
+/// [`DataUses`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum RowId {
+    /// The first row of a read-only transcript that does not start at the
+    /// beginning of the output.
+    Earlier { loading: bool },
+    /// A transcript item at a revision.
+    Item { key: u64, rev: u64 },
+}
+
+fn to_value(data: impl Serialize) -> Value {
+    serde_json::to_value(data).expect("the data model serializes")
+}
+
+impl Engine {
+    /// The data model `$`, without the window's `input` and `view`, built
+    /// whole. Publishing builds only what changed
+    /// ([`Self::changes`]); this is the reference it must equal.
+    pub(super) fn data(&self) -> Value {
+        let mut shown = None;
+        Value::Object(
+            DATA_KEYS
+                .iter()
+                .map(|k| (k.to_string(), self.key_value(k, &mut shown)))
+                .collect(),
+        )
+    }
+
+    /// The top-level key `key` of `$` (one of [`DATA_KEYS`]); `shown`: the
+    /// rows that pass the filter, computed once when needed.
+    pub(super) fn key_value<'a>(
+        &'a self,
+        key: &str,
+        shown: &mut Option<Vec<&'a SessionInfo>>,
+    ) -> Value {
+        let rows = || self.list.filter.apply(&self.list.sessions, &self.list.tags);
+        match key {
+            "session" => to_value(self.session_data()),
+            "current" => {
+                let mut current = self.current_meta();
+                current["items"] = Value::Array(
+                    self.row_ids()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, id)| self.row_value(*id, i))
+                        .collect(),
+                );
+                current
+            }
+            "sessions" => self.sessions_value(shown.get_or_insert_with(rows)),
+            "filter" => self.filter_value(shown.get_or_insert_with(rows)),
+            "log" => self.log_value(),
+            "screen" => self.screen_value(),
+            "hosts" => to_value(self.list.host_options()),
+            "deck" => self.deck_value(),
+            other => unreachable!("`{other}` is not in DATA_KEYS"),
+        }
+    }
+
+    /// The [`SessionHeader`] of the state now: what `$` shows of it.
+    pub(super) fn header(&self) -> SessionHeader {
+        let notice = self.notice.as_ref().map(|n| (n.level, n.text.clone()));
+        let listed = self.list.listed.clone();
+        let list_loaded = self.list.list_loaded;
+        let Some(open) = &self.open else {
+            return SessionHeader {
+                notice,
+                listed,
+                list_loaded,
+                ..SessionHeader::default()
+            };
+        };
+        let replay = open.replay();
+        SessionHeader {
+            session: Some(open.session.clone()),
+            status: open.conn.status().0,
+            list_loaded,
+            title: self.list.title_of(&open.session).map(str::to_owned),
+            prepended: replay.map_or(0, |r| r.prepended),
+            // The `earlier` row (see `row_ids`), not loading.
+            can_load_earlier: !self.replaying()
+                && replay.is_some_and(|r| r.from.is_some() && r.loading.is_none()),
+            notice,
+            listed,
+        }
+    }
+
+    /// While a read-only backlog is replayed, the transcript and log lists
+    /// stay empty: filling them at every progress update showed the history
+    /// scrolling by from the start. They are filled once the replay reaches
+    /// the end.
+    pub(super) fn replaying(&self) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|o| o.conn.catch_up.is_some())
+    }
+
+    /// `$.session`.
+    fn session_data(&self) -> SessionData {
+        let Some(open) = &self.open else {
+            return SessionData::closed();
+        };
+        let stop_pending = self
+            .pending_stop
+            .as_ref()
+            .is_some_and(|p| p.session == open.session);
+        let ended = self
+            .list
+            .row(&open.session)
+            .is_some_and(|r| r.ended_status().is_some());
+        let mut session = open.conn.data(
+            open.transcript.streaming,
+            open.body.view(),
+            stop_pending,
+            ended,
+        );
+        // The title comes from the list row; the label falls back to the id.
+        let title = self.list.title_of(&open.session);
+        session.title = title.map(str::to_owned);
+        session.label = title.unwrap_or(&open.session.id).to_owned();
+        session.tag = self
+            .list
+            .tags
+            .get(&open.session.host, &open.session.id)
+            .map(|c| c.as_str());
+        session.needs_attention = self.attention().is_some();
+        session
+    }
+
+    /// The sessions whose rows `needs_attention`: the open one (see
+    /// [`Self::attention`]) and those left while a dialog waited
+    /// ([`Engine::waiting`](super::Engine)), sorted.
+    pub(super) fn attention_rows(&self) -> Vec<SessionRef> {
+        let mut out: Vec<SessionRef> = self.waiting.keys().cloned().collect();
+        out.extend(self.attention().cloned());
+        out.sort_by(|a, b| (&a.host, &a.id).cmp(&(&b.host, &b.id)));
+        out.dedup();
+        out
+    }
+
+    /// The open session while it is connected and an extension dialog in
+    /// it waits for the user's answer (`$.session.needs_attention`).
+    pub(super) fn attention(&self) -> Option<&SessionRef> {
+        let open = self.open.as_ref()?;
+        (open.conn.control && open.conn.is_live() && open.transcript.has_pending_dialog())
+            .then_some(&open.session)
+    }
+
+    /// `$.current` with no `items` (see [`Self::row_ids`]).
+    pub(super) fn current_meta(&self) -> Value {
+        static EMPTY: std::sync::LazyLock<Transcript> = std::sync::LazyLock::new(Transcript::new);
+        let (t, prepended) = match &self.open {
+            Some(o) => (&o.transcript, o.replay().map_or(0, |r| r.prepended)),
+            None => (&*EMPTY, 0),
+        };
+        to_value(CurrentData {
+            items: Vec::new(),
+            streaming: t.streaming,
+            state: t.state_value(),
+            stats: t.stats_data(),
+            extension: t.extension_data(),
+            footer: t.footer_data(),
+            queue: t.queue_data(),
+            prepended,
+        })
+    }
+
+    /// The rows of `$.current.items`: none while replaying, else the items,
+    /// after a first row for the earlier part when a read-only transcript
+    /// does not start at the beginning of the output (loaded on scrolling
+    /// up).
+    pub(super) fn row_ids(&self) -> Vec<RowId> {
+        let Some(open) = self.open.as_ref().filter(|_| !self.replaying()) else {
+            return Vec::new();
+        };
+        let earlier = open
+            .replay()
+            .filter(|r| r.from.is_some())
+            .map(|r| RowId::Earlier {
+                loading: r.loading.is_some(),
+            });
+        earlier
+            .into_iter()
+            .chain(open.transcript.items.iter().map(|i| RowId::Item {
+                key: i.key,
+                rev: i.rev(),
+            }))
+            .collect()
+    }
+
+    /// Row `index` of `$.current.items`, whose id is `id`.
+    pub(super) fn row_value(&self, id: RowId, index: usize) -> Value {
+        let row = match id {
+            RowId::Earlier { loading } => Row::Earlier(EarlierRow {
+                key: EarlierKey,
+                kind: EarlierKey,
+                loading,
+            }),
+            RowId::Item { .. } => {
+                let open = self.open.as_ref().expect("items of the open session");
+                let offset = usize::from(open.replay().is_some_and(|r| r.from.is_some()));
+                Row::Item(open.transcript.items[index - offset].data(self.uses))
+            }
+        };
+        to_value(row)
+    }
+
+    /// `$.sessions`: the sidebar.
+    pub(super) fn sessions_value(&self, shown: &[&SessionInfo]) -> Value {
+        let hosts = self.list.sidebar_hosts();
+        let stop_pending = self.pending_stop.as_ref().map(|p| &p.session);
+        let items = sessions::sidebar_items(
+            shown,
+            &hosts,
+            &self.list.collapsed_hosts,
+            sessions::RowMarks {
+                selected: self.current_ref().as_ref(),
+                stop_pending,
+                attention: &self.attention_rows(),
+            },
+            &self.list.tags,
+            self.uses.session_raw,
+        );
+        Value::Array(items.into_iter().map(to_value).collect())
+    }
+
+    /// `$.filter`.
+    pub(super) fn filter_value(&self, shown: &[&SessionInfo]) -> Value {
+        to_value(
+            self.list
+                .filter
+                .data(&self.list.sessions, &self.list.host_options(), shown.len()),
+        )
+    }
+
+    /// The revision of the open process's log (`None`: no log).
+    pub(super) fn log_revision(&self) -> Option<(u64, u64)> {
+        self.open
+            .as_ref()
+            .and_then(OpenSession::process)
+            .map(|p| p.log.revision())
+    }
+
+    /// `$.log`.
+    pub(super) fn log_value(&self) -> Value {
+        let lines = !self.replaying();
+        match self.open.as_ref().and_then(OpenSession::process) {
+            Some(p) => to_value(p.log.data(lines)),
+            None => to_value(LogData::empty()),
+        }
+    }
+
+    /// `$.screen`.
+    pub(super) fn screen_value(&self) -> Value {
+        let data = match self.open.as_ref().map(|o| &o.body) {
+            Some(Body::Process(p)) => ScreenData::new(p.screen.as_ref(), p.screen_error.as_deref()),
+            _ => ScreenData::new(None, None),
+        };
+        to_value(data)
+    }
+
+    /// `$.deck`.
+    pub(super) fn deck_value(&self) -> Value {
+        to_value(DeckData {
+            list_error: self.list.list_error.as_deref(),
+            hosts_error: self.list.hosts_error.as_deref(),
+            configured_hosts: self
+                .list
+                .configured_hosts
+                .iter()
+                .map(|h| ConfiguredHostData {
+                    host: h,
+                    label: sessions::host_label(h),
+                })
+                .collect(),
+            list_loaded: self.list.list_loaded,
+            busy: self.busy.as_deref(),
+            notice: self.notice.as_ref().map(|n| NoticeData {
+                level: n.level,
+                error: n.level == NoticeLevel::Error,
+                text: &n.text,
+            }),
+            confirm_stop: self.pending_stop.as_ref().map(|p| ConfirmStopData {
+                host: &p.session.host,
+                host_label: sessions::host_label(&p.session.host),
+                id: &p.session.id,
+                label: self.list.title_of(&p.session).unwrap_or(&p.session.id),
+                kind: self.kind_of(&p.session),
+            }),
+        })
+    }
+}

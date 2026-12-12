@@ -1,17 +1,17 @@
 #!/bin/sh
-# Builds nursery.app for iOS.
+# Builds babysit.app for iOS.
 #
 #   scripts/ios-bundle.sh sim                      # simulator, ad-hoc signed
 #   scripts/ios-bundle.sh device IDENTITY PROFILE  # an iPhone or iPad
 #
 # sim: aarch64-apple-ios-sim; install with
-#   xcrun simctl install booted target/ios/sim/nursery.app
-#   xcrun simctl launch booted dev.yusukeshib.nursery.ios
+#   xcrun simctl install booted target/ios/sim/babysit.app
+#   xcrun simctl launch booted dev.yusukeshib.babysit.ios
 # device: aarch64-apple-ios, signed with IDENTITY (an "Apple Development"
 # certificate in the keychain, see `security find-identity -p codesigning`)
-# and PROFILE (a .mobileprovision for dev.yusukeshib.nursery.ios that lists
+# and PROFILE (a .mobileprovision for dev.yusukeshib.babysit.ios that lists
 # the device); install with
-#   xcrun devicectl device install app --device <id> target/ios/device/nursery.app
+#   xcrun devicectl device install app --device <id> target/ios/device/babysit.app
 #
 # Set PROFILE=release for an optimized build (default: debug).
 set -eu
@@ -38,14 +38,14 @@ build_profile=${PROFILE:-debug}
 flag=
 [ "$build_profile" = release ] && flag=--release
 scripts/patch-deps.sh >/dev/null
-cargo build -p nursery --target "$target" $flag
+cargo build -p babysit-app --target "$target" $flag
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 build=$(echo "$version" | awk -F. '{print $NF}')
-app=target/ios/$kind/nursery.app
+app=target/ios/$kind/babysit.app
 rm -rf "$app"
 mkdir -p "$app"
-cp "target/$target/$build_profile/nursery" "$app/nursery"
+cp "target/$target/$build_profile/babysit-app" "$app/babysit-app"
 sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build/" -e "s/@PLATFORM@/$platform/" \
   ios/Info.plist > "$app/Info.plist"
 plutil -lint "$app/Info.plist" >/dev/null
