@@ -10,10 +10,18 @@
 # The bundle gets an ad-hoc signature; scripts/release.sh re-signs it with a
 # Developer ID for distribution.
 #
+# The app icon, icon/AppIcon.icon (an Icon Composer document), is compiled
+# with Xcode's actool (Xcode 26 or later; the Command Line Tools have no
+# actool) into Assets.car and AppIcon.icns.
+#
 # Started this way, the app gets launchd's minimal PATH; it then takes
 # PATH from your login shell to find babysit (see adopt_login_shell_path).
 set -eu
 cd "$(dirname "$0")/.."
+
+if [ -z "${DEVELOPER_DIR:-}" ] && ! xcrun --find actool >/dev/null 2>&1; then
+  export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+fi
 
 install=false
 case "${1:-}" in
@@ -29,7 +37,7 @@ version=${BABYSIT_APP_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml 
 build_number=${BABYSIT_APP_BUILD_NUMBER:-$version}
 app=target/release/bundle/babysit.app
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/babysit-app "$app/Contents/MacOS/babysit-app"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -56,6 +64,18 @@ cat > "$app/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+# The icon, and the icon keys (CFBundleIconFile, CFBundleIconName) actool
+# adds to Info.plist. actool exits 0 even when it fails (it reports errors
+# in its output) and does not find a relative .icon path, hence the
+# absolute paths and the check of what it wrote.
+icon_plist=$(mktemp)
+trap 'rm -f "$icon_plist"' EXIT
+xcrun actool "$PWD/icon/AppIcon.icon" --compile "$PWD/$app/Contents/Resources" \
+  --platform macosx --minimum-deployment-target 13.0 --app-icon AppIcon \
+  --output-partial-info-plist "$icon_plist" >/dev/null
+[ -f "$app/Contents/Resources/Assets.car" ] && [ -f "$app/Contents/Resources/AppIcon.icns" ] ||
+  { echo "actool did not compile icon/AppIcon.icon" >&2; exit 1; }
+/usr/libexec/PlistBuddy -c "Merge $icon_plist" "$app/Contents/Info.plist" >/dev/null
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 # Ad-hoc signature: Apple silicon refuses to run unsigned binaries.
 codesign --force --sign - "$app" >/dev/null 2>&1

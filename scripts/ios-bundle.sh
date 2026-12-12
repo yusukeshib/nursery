@@ -61,14 +61,17 @@ cp "target/$target/$build_profile/babysit-app" "$app/babysit-app"
 sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build/" -e "s/@PLATFORM@/$platform/" \
   ios/Info.plist > "$app/Info.plist"
 
-# The app icon: an asset catalog compiled into Assets.car, and the icon keys
-# it adds to Info.plist.
+# The app icon, icon/AppIcon.icon (shared with macOS), compiled into
+# Assets.car (Xcode 26 or later), and the icon keys it adds to Info.plist.
+# actool exits 0 even when it fails and does not find a relative .icon
+# path, hence the absolute paths and the check of what it wrote.
 icon_plist=$(mktemp)
 trap 'rm -f "$icon_plist"' EXIT
-xcrun actool ios/Assets.xcassets --compile "$app" --platform "$sdk" \
+xcrun actool "$PWD/icon/AppIcon.icon" --compile "$PWD/$app" --platform "$sdk" \
   --minimum-deployment-target "$IPHONEOS_DEPLOYMENT_TARGET" \
   --target-device iphone --target-device ipad --app-icon AppIcon \
   --output-partial-info-plist "$icon_plist" >/dev/null
+[ -f "$app/Assets.car" ] || { echo "actool did not compile icon/AppIcon.icon" >&2; exit 1; }
 /usr/libexec/PlistBuddy -c "Merge $icon_plist" "$app/Info.plist" >/dev/null
 
 if [ "$kind" = appstore ]; then

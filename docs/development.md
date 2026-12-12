@@ -60,7 +60,7 @@ xcrun altool --upload-app -t ios -f target/ios/babysit.ipa \
   --apiKey KEY_ID --apiIssuer ISSUER_ID   # key in ~/.appstoreconnect/private_keys/
 ```
 
-The app icon is `ios/Assets.xcassets` (compiled with `actool` for every kind).
+The app icon is the one the Mac app has (see App icon below).
 
 CI (`.github/workflows/ios.yml`, macOS) runs clippy for `aarch64-apple-ios` and builds the simulator bundle when the app's sources change.
 
@@ -72,6 +72,34 @@ button or the edge swipe returns to the list). The iOS app is a limited
 edition: it has no Rename, Stop, color tags or interrupt. Back in the foreground, the
 app connects again at once. The fonts embedded for iOS (`ios/fonts`) are Noto Sans and
 Noto Sans Mono, under the SIL Open Font License.
+
+## App icon
+
+`icon/AppIcon.icon` is an Icon Composer document (Xcode 26 or later,
+Xcode > Open Developer Tool > Icon Composer) shared by the Mac and iOS
+apps; `scripts/bundle.sh` and `scripts/ios-bundle.sh` compile it with
+`actool`, which also writes the flat icons older systems use. Its layers,
+from the top:
+
+- `face.svg`: the eyes, a navy gradient.
+- `body.svg`: the robot of the sidebar's agent icon (Lucide's bot) as one
+  filled shape, in glass with a white to translucent white gradient.
+- `background.png`: a cool gradient (mint at the top right, then aqua,
+  blue, indigo and violet), made with ImageMagick:
+
+  ```sh
+  magick -size 1024x1024 xc: -sparse-color Shepards \
+    "860,110 #5CF2D6 540,90 #22C3F0 960,520 #2E8BFF 140,170 #4E7BFF 90,470 #6A5CFF 80,940 #9A6BFF 512,960 #5A6CFF 940,930 #2F9BFF 512,512 #4A86FF" \
+    -blur 0x40 -colorspace sRGB PNG24:icon/AppIcon.icon/Assets/background.png
+  ```
+
+Preview a rendition without building the app:
+
+```sh
+"/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Executables/ictool" \
+  icon/AppIcon.icon --export-image --output-file /tmp/icon.png \
+  --platform macOS --rendition Default --width 512 --height 512 --scale 1
+```
 
 ## Tests
 
@@ -148,7 +176,7 @@ installed apps offer every release as an update:
   to the DMG and checks both with `spctl`. The workflow then creates the
   GitHub Release with the DMG attached.
 - Pull requests that change the release tooling or what the macOS build
-  depends on (`scripts/patch-deps.sh`, `patches/`, the Cargo manifests,
+  depends on (`scripts/patch-deps.sh`, `patches/`, `icon/`, the Cargo manifests,
   `Cargo.lock`, `rust-toolchain.toml`) build an unsigned DMG in CI to
   check the macOS build and packaging; so does a manual run of the
   workflow.

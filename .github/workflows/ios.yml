@@ -14,6 +14,7 @@ on:
       - "scripts/patch-deps.sh"
       - "scripts/ios-bundle.sh"
       - "ios/**"
+      - "icon/**"
       - ".github/workflows/ios.yml"
   pull_request:
     paths:
@@ -25,6 +26,7 @@ on:
       - "scripts/patch-deps.sh"
       - "scripts/ios-bundle.sh"
       - "ios/**"
+      - "icon/**"
       - ".github/workflows/ios.yml"
 
 env:
@@ -33,7 +35,8 @@ env:
 
 jobs:
   ios:
-    runs-on: macos-latest
+    # Xcode 26 or later compiles the Icon Composer app icon.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
