@@ -116,7 +116,11 @@ check with `ui check` and `ui render`, which renders recorded data or, with
   bounds) or, on iOS, `ios` (one window on `TailnetTransport`, the platform
   from `gpui_platform`, embedded fonts because GPUI's iOS text system loads
   no installed font but the system UI font; no command line, updater or
-  processes). The desktop parts stay compiled on iOS, unused. The window holds only view state
+  processes). The desktop parts stay compiled on iOS, unused. On iOS the
+  window sets `$.view.touch` (and `compact`, `hide_list`, `hide_session`
+  for narrow windows), pads its content by the window's safe-area and
+  keyboard insets, and sends `reconnect` when the app comes back to the
+  foreground (iOS drops a suspended app's connections). The window holds only view state
   (scroll, expanded blocks, focus, hover, draft text, the New Session and
   Rename sheets, its notice, the app update, the history of sessions it
   showed: every change of the header's session is a visit, and

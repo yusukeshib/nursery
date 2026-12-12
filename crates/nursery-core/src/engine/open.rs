@@ -687,6 +687,22 @@ impl Engine {
         self.cache.put(open.session.clone(), cached);
     }
 
+    /// Connects again at once (see [`super::Action::Reconnect`]): new list
+    /// watchers, whose first `babysit events` start now, and a new
+    /// driver for the open session. A deck session resumes from its offset
+    /// with its transcript kept (as when switched back to); a read-only
+    /// one reads its output again.
+    pub(super) fn reconnect(&mut self) {
+        self.start_list();
+        let Some((session, kind)) = self.open.as_ref().map(|o| (o.session.clone(), o.conn.kind))
+        else {
+            return;
+        };
+        self.keep_open_transcript();
+        self.close_session();
+        self.open_session_as(session, kind);
+    }
+
     /// Ends the open session's driver (and its screenshots). The session
     /// keeps running.
     pub(super) fn close_session(&mut self) {

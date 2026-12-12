@@ -45,6 +45,11 @@ fn view_states() -> Vec<ViewData> {
             can_go_back: false,
             can_go_forward: false,
         },
+        touch: false,
+        compact: false,
+        hide_list: false,
+        hide_session: false,
+        hosts_sheet: false,
     };
     let issue = Issue {
         severity: Severity::Error,
@@ -87,6 +92,14 @@ fn view_states() -> Vec<ViewData> {
             ..none.clone()
         });
     }
+    // The iOS app, narrow, on the list page with the Hosts sheet open.
+    views.push(ViewData {
+        touch: true,
+        compact: true,
+        hide_session: true,
+        hosts_sheet: true,
+        ..none.clone()
+    });
     views
 }
 

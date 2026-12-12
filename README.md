@@ -175,12 +175,12 @@ xcrun devicectl device install app --device <id> target/ios/device/nursery.app
 ```
 
 The simulator uses this Mac's network, so the Mac's Tailscale reaches the
-hosts. Hosts are added with the `add_host` action (an in-app sheet is still
-to come); until then, add them to the app's state file
-(`Library/Application Support/nursery/state.json` in its data container,
-`xcrun simctl get_app_container booted dev.yusukeshib.nursery.ios data`):
-`{"hosts": ["ts://<name>"]}`. One host is enough: the others it knows are
-found through it. The fonts embedded for iOS (`ios/fonts`) are Noto Sans and
+hosts. At first the app has no host: add one with Add Host… (or the globe
+button), as `ts://<name>` or `<name>`. One host is enough: the others it
+knows are found through it. On an iPhone the list and a session take turns
+(the back button or the edge swipe returns to the list); a session's
+"⋯" menu has Rename, Stop and the color tags. Back in the foreground, the
+app connects again at once. The fonts embedded for iOS (`ios/fonts`) are Noto Sans and
 Noto Sans Mono, under the SIL Open Font License.
 
 ### babysit:// links

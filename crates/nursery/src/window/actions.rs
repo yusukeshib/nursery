@@ -34,9 +34,19 @@ pub(super) enum Then {
     ReapplyWidgets,
     /// A list's `on_reach_start` action was answered.
     ReachedStart(String),
+    /// `add_host` was answered: the Hosts sheet closes once it took the
+    /// host (an invalid one keeps it open, with the engine's notice).
+    HostAdded,
 }
 
 impl WindowView {
+    /// Has the engine connect again at once (every host's list and the
+    /// open session), as when the iOS app comes back to the foreground.
+    #[cfg(target_os = "ios")]
+    pub fn reconnect(&mut self, cx: &mut Context<Self>) {
+        self.send_action(Action::Reconnect, Then::Nothing, cx);
+    }
+
     /// Opens `session` (with the kind of its list row, once the list is
     /// loaded).
     pub fn open_session(&mut self, session: SessionRef, cx: &mut Context<Self>) {
@@ -86,6 +96,18 @@ impl WindowView {
 
     /// Sends a resolved action; `then` runs with the answer.
     pub(super) fn send_action(&mut self, action: Action, then: Then, cx: &mut Context<Self>) {
+        // Opening a session shows it in a compact window.
+        if matches!(
+            action,
+            Action::OpenSession { .. }
+                | Action::OpenLink { .. }
+                | Action::OpenAdjacentSession { .. }
+        ) && self.list_page
+        {
+            self.list_page = false;
+            self.compose();
+            cx.notify();
+        }
         let Some(engine) = &self.engine else {
             return self.set_local_notice("no engine: actions do nothing here", cx);
         };
@@ -142,6 +164,12 @@ impl WindowView {
                     s.set_value(text, window, cx);
                     s.set_cursor_position(end, window, cx);
                 });
+            }
+            (Then::HostAdded, Ok(_)) => {
+                if std::mem::take(&mut self.hosts_sheet) {
+                    self.sheet_closed(window, cx);
+                    cx.notify();
+                }
             }
             (Then::ReapplyWidgets, Ok(r)) => {
                 let rev = r["rev"].as_u64().unwrap_or(0);
@@ -211,6 +239,7 @@ impl WindowView {
                 self.sheet_closed(window, cx);
                 Then::Nothing
             }
+            Action::AddHost { .. } => Then::HostAdded,
             // Controls that show the filter take its values again.
             Action::ResetFilter => Then::ReapplyWidgets,
             // The queued messages go back to the textarea that ran it, or
@@ -253,6 +282,27 @@ impl WindowView {
             LocalAction::DismissUpdate => self.dismiss_update(cx),
             LocalAction::GoBack => self.go(Step::Back, cx),
             LocalAction::GoForward => self.go(Step::Forward, cx),
+            LocalAction::ShowList => {
+                if self.compact && !self.list_page {
+                    self.list_page = true;
+                    self.compose();
+                    cx.notify();
+                }
+            }
+            LocalAction::BeginHosts => {
+                self.new_session_host = None;
+                self.rename_target = None;
+                self.hosts_sheet = true;
+                self.compose();
+                self.shown_sheets.clear();
+                self.focus_shown_sheets(window, cx);
+                cx.notify();
+            }
+            LocalAction::CancelHosts => {
+                self.hosts_sheet = false;
+                self.sheet_closed(window, cx);
+                cx.notify();
+            }
         }
     }
 

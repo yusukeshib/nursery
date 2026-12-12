@@ -3064,3 +3064,86 @@ fn the_accent_color_follows_the_system(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| assert_eq!(v.accent, Accent::Red));
     assert_ne!(cx.update(|_, cx| Palette::global(cx).accent), before);
 }
+
+/// `$.view` flags of the iOS layout: (`compact`, `hide_list`,
+/// `hide_session`).
+fn pages(cx: &mut VisualTestContext, view: &Entity<WindowView>) -> (bool, bool, bool) {
+    let v = &data(cx, view)["view"];
+    (
+        v["compact"] == true,
+        v["hide_list"] == true,
+        v["hide_session"] == true,
+    )
+}
+
+/// A narrow window on a touch screen shows the list or the session, one at
+/// a time: opening a session shows it, `show_list` goes back, opening it
+/// again shows it again. A wide one shows both. Without touch (the Mac) a
+/// narrow window keeps both.
+#[gpui_kit::test]
+fn a_narrow_touch_window_shows_one_page_at_a_time(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    let redraw = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    };
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(390.), gpui_kit::px(844.)));
+    redraw(cx);
+    assert_eq!(pages(cx, &view), (false, false, false), "the Mac");
+    assert_eq!(data(cx, &view)["view"]["touch"], false);
+
+    view.update(cx, |v, _| v.touch = true);
+    redraw(cx);
+    assert_eq!(pages(cx, &view), (true, false, true), "the list first");
+    let open = json!({"name": "open_session", "host": "local", "session": "s1"});
+    action(cx, &view, open.clone(), None);
+    settle(cx, &view, "the session page", |v, _| {
+        v.data()["view"]["hide_list"] == true && v.data()["view"]["hide_session"] == false
+    });
+    action(cx, &view, json!("show_list"), None);
+    assert_eq!(pages(cx, &view), (true, false, true), "back to the list");
+    action(cx, &view, open, None);
+    assert_eq!(
+        pages(cx, &view),
+        (true, true, false),
+        "the same session again"
+    );
+
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1024.), gpui_kit::px(768.)));
+    redraw(cx);
+    assert_eq!(pages(cx, &view), (false, false, false), "wide: both");
+}
+
+/// The Hosts sheet: `add_host` closes it once the engine took the host
+/// (an empty one keeps it open), and the host is followed.
+#[gpui_kit::test]
+fn hosts_sheet(cx: &mut TestAppContext) {
+    let fake = Fake::new();
+    let (view, cx) = open_window(cx, &fake, None);
+    action(cx, &view, json!("begin_hosts"), None);
+    assert_eq!(data(cx, &view)["view"]["hosts_sheet"], true);
+    action(cx, &view, json!({"name": "add_host", "value": " "}), None);
+    settle(cx, &view, "the refusal", |v, _| {
+        v.data()["deck"]["notice"]["error"] == true
+    });
+    assert_eq!(data(cx, &view)["view"]["hosts_sheet"], true, "still open");
+    action(
+        cx,
+        &view,
+        json!({"name": "add_host", "value": "devbox"}),
+        None,
+    );
+    settle(cx, &view, "the sheet closed", |v, _| {
+        v.data()["view"]["hosts_sheet"] == false
+    });
+    settle(cx, &view, "the host", |v, _| {
+        v.data()["deck"]["configured_hosts"] == json!([{"host": "devbox", "label": "devbox"}])
+            && v.data()["hosts"]
+                .as_array()
+                .is_some_and(|h| h.contains(&json!("devbox")))
+    });
+    action(cx, &view, json!("begin_hosts"), None);
+    action(cx, &view, json!("cancel_hosts"), None);
+    assert_eq!(data(cx, &view)["view"]["hosts_sheet"], false);
+}

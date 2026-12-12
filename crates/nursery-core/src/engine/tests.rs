@@ -4428,7 +4428,10 @@ fn without_local_the_added_hosts_make_the_host_set() {
     let d = deck.wait_data("the added host and the host it reports", |d| {
         d["hosts"] == json!(["ts://a", "ts://b"]) && session_ids(d) == ["a-s", "b-s"]
     });
-    assert_eq!(d["deck"]["configured_hosts"], json!(["ts://a"]));
+    assert_eq!(
+        d["deck"]["configured_hosts"],
+        json!([{"host": "ts://a", "label": "a"}])
+    );
     assert!(
         t.asked.lock().unwrap().iter().any(|k| k == &["ts://a"]),
         "`babysit hosts` asks the added host"
@@ -4486,4 +4489,25 @@ fn added_hosts_are_normalized_by_the_transport_kind() {
     assert_eq!(normalize_host("ts://h", &[]).unwrap(), "ts://h");
     assert!(normalize_host("ssh://h", &[]).is_err());
     assert!(normalize_host("ts://h/x", &[]).is_err());
+}
+
+/// `reconnect` starts the list watchers and the open session's driver
+/// again at once.
+#[test]
+fn reconnect_restarts_the_list_and_the_open_session() {
+    let fake = Fake::new();
+    let deck = Deck::new(&fake);
+    deck.open("local", "s1");
+    let attaches = fake.log(|l| l.attaches.len());
+    let lists = fake.log(|l| l.lists);
+    deck.act(json!({"name": "reconnect"})).unwrap();
+    deck.wait("a new attachment", |f| {
+        f.log(|l| l.attaches.len()) > attaches
+    });
+    deck.wait("the lists read again", |f| f.log(|l| l.lists) > lists);
+    assert_eq!(
+        deck.data()["session"]["id"],
+        "s1",
+        "the same session stays open"
+    );
 }

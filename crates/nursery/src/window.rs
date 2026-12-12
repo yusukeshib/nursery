@@ -119,6 +119,16 @@ pub struct WindowView {
     /// The session the rename sheet renames, and its title, while it is
     /// open.
     rename_target: Option<(SessionRef, Option<String>)>,
+    /// On a touch screen (the iOS app): `$.view.touch`.
+    touch: bool,
+    /// Touch and narrower than [`COMPACT_WIDTH`]: one page at a time
+    /// (`$.view.compact`), measured at each frame.
+    compact: bool,
+    /// In a compact window, the session list is shown instead of the
+    /// session (`show_list`; opening a session shows it again).
+    list_page: bool,
+    /// The Hosts sheet is open.
+    hosts_sheet: bool,
     /// The sheets shown at the last check (see `focus_shown_sheets`).
     shown_sheets: Vec<String>,
     /// A verified update of the app bundle, offered in `$.view.update`.
@@ -165,6 +175,10 @@ pub struct WindowView {
     _events: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// A touch window narrower than this shows the list and the session one
+/// at a time (an iPhone, an iPad in a narrow split view).
+const COMPACT_WIDTH: f32 = 700.;
 
 /// How long the window's bounds stay unchanged before they are saved.
 const SAVE_BOUNDS_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
@@ -231,6 +245,10 @@ impl WindowView {
             title: String::new(),
             new_session_host: None,
             rename_target: None,
+            touch: cfg!(target_os = "ios"),
+            compact: false,
+            list_page: false,
+            hosts_sheet: false,
             shown_sheets: Vec::new(),
             update: None,
             update_check: None,
@@ -493,6 +511,8 @@ impl WindowView {
             })
         });
         let listed = |s: &SessionRef| self.header.listed.contains(s);
+        // In a compact window, the list until a session is shown.
+        let list_page = self.list_page || self.current_session().is_none();
         let view = ViewData {
             notice,
             new_session: self.new_session_host.as_deref().map(NewSessionData::new),
@@ -507,6 +527,11 @@ impl WindowView {
                 can_go_back: self.history.can_go(Step::Back, listed),
                 can_go_forward: self.history.can_go(Step::Forward, listed),
             },
+            touch: self.touch,
+            compact: self.compact,
+            hide_list: self.compact && !list_page,
+            hide_session: self.compact && list_page,
+            hosts_sheet: self.hosts_sheet,
         };
         Rc::make_mut(&mut self.data)["view"] =
             serde_json::to_value(view).expect("`$.view` serializes");
@@ -711,12 +736,34 @@ impl Render for WindowView {
             window.set_window_title(&title);
             self.title = title;
         }
+        let compact = self.touch && window.viewport_size().width < px(COMPACT_WIDTH);
+        if compact != self.compact {
+            self.compact = compact;
+            self.compose();
+        }
         let mut env = self.env(cx);
         env.view = Some(cx.entity().downgrade());
         env.window_active = window.is_window_active();
         let p = Palette::global(cx);
+        // Clear of the status bar, the notch, the home indicator and the
+        // keyboard (none on the Mac).
+        let insets = window.insets();
+        let bottom = insets.safe_area.bottom.max(insets.ime.bottom);
+        let weak = cx.entity().downgrade();
         div()
             .size_full()
+            .pt(insets.safe_area.top)
+            .pl(insets.safe_area.left)
+            .pr(insets.safe_area.right)
+            .pb(bottom)
+            // The edge swipe back to the list, as the Back button does.
+            .on_back_gesture(move |e, window, cx| {
+                if e.phase == BackGesturePhase::Committed {
+                    let _ = weak.update(cx, |v, cx| {
+                        v.run_local(nursery_core::ui::action::LocalAction::ShowList, window, cx)
+                    });
+                }
+            })
             .flex()
             .flex_col()
             .track_focus(&self.focus_handle)

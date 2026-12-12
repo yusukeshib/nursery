@@ -188,6 +188,9 @@ pub enum Action {
     AddHost {
         host: String,
     },
+    /// Connect again at once: restart every host's list watcher (its
+    /// events stream and backoff) and the open session's connection.
+    Reconnect,
     /// Stop following a host added with [`Action::AddHost`]. Its rows go,
     /// unless `babysit hosts` of another host still lists it.
     RemoveHost {
@@ -241,6 +244,7 @@ impl Action {
             | Action::ToggleHost { .. }
             | Action::AddHost { .. }
             | Action::RemoveHost { .. }
+            | Action::Reconnect
             | Action::SetTag { .. }
             | Action::SetView { .. }
             | Action::LoadEarlier { .. } => false,

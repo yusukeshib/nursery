@@ -121,6 +121,22 @@ pub struct ViewData {
     pub ui: UiData,
     /// The window's history of sessions shown (`go_back`, `go_forward`).
     pub history: HistoryData,
+    /// The window is on a touch screen (the iOS app): nothing shows on
+    /// hover and there is no right click, so what the default definition
+    /// puts there needs a visible control too.
+    pub touch: bool,
+    /// A touch window too narrow to show the session list beside the
+    /// session (narrower than 700 pt): it shows one page at a time.
+    pub compact: bool,
+    /// Hide the session list: `compact` and a session is shown
+    /// (`show_list` goes back to it). False elsewhere, so a definition
+    /// read without `$.view` shows both.
+    pub hide_list: bool,
+    /// Hide the session (or the empty state): `compact` and the list is
+    /// shown.
+    pub hide_session: bool,
+    /// The Hosts sheet is open (`begin_hosts`, `cancel_hosts`).
+    pub hosts_sheet: bool,
 }
 
 /// `$.view.history`: the sessions this window showed, as a browser's

@@ -192,6 +192,12 @@ pub struct ContainerProps {
     /// Fixed width in logical pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<Px>,
+    /// A condition (`path` / `!path`). While it holds, the container takes
+    /// the remaining space of its parent as `grow` does, instead of its
+    /// `width` (and cannot be resized): e.g. a sidebar that fills a narrow
+    /// window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<String>,
     /// Fixed height in logical pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<Px>,

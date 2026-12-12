@@ -206,6 +206,19 @@ pub enum ActionSpec {
     /// (`$.view.history.can_go_forward`). Showing another session drops
     /// the sessions ahead.
     GoForward {},
+    /// Show the session list where it and the session share no window
+    /// (`$.view.compact`: the list page, see `$.view.hide_list`). Elsewhere
+    /// both are shown and it does nothing.
+    ShowList {},
+    /// Open the Hosts sheet (`$.view.hosts_sheet`): the hosts added with
+    /// `add_host`, in `$.deck.configured_hosts`.
+    BeginHosts {},
+    /// Close the Hosts sheet.
+    CancelHosts {},
+    /// Connect again at once: every host's session list and the open
+    /// session, without waiting for their retry (the iOS app does this
+    /// when it comes back to the foreground).
+    Reconnect {},
     /// Start `pi --mode rpc` under babysit on `host` (namespace pi-rpc,
     /// optional `cwd`), then open it. Closes the new-session sheet.
     NewSession {
@@ -766,6 +779,10 @@ impl ActionSpec {
             ActionSpec::OpenAdjacentSession { .. } => "open_adjacent_session",
             ActionSpec::GoBack { .. } => "go_back",
             ActionSpec::GoForward { .. } => "go_forward",
+            ActionSpec::ShowList { .. } => "show_list",
+            ActionSpec::BeginHosts { .. } => "begin_hosts",
+            ActionSpec::CancelHosts { .. } => "cancel_hosts",
+            ActionSpec::Reconnect { .. } => "reconnect",
             ActionSpec::NewSession { .. } => "new_session",
             ActionSpec::BeginNewSession { .. } => "begin_new_session",
             ActionSpec::CancelNewSession { .. } => "cancel_new_session",
@@ -942,6 +959,12 @@ pub enum LocalAction {
     GoBack,
     /// Show the session Back left.
     GoForward,
+    /// Show the session list (compact windows).
+    ShowList,
+    /// Open the Hosts sheet.
+    BeginHosts,
+    /// Close the Hosts sheet.
+    CancelHosts,
 }
 
 /// What a resolved action does.
@@ -1094,6 +1117,10 @@ pub fn resolve(spec: &ActionSpec, cx: Context<'_>) -> Result<Resolved, String> {
         }),
         ActionSpec::GoBack {} => Local(LocalAction::GoBack),
         ActionSpec::GoForward {} => Local(LocalAction::GoForward),
+        ActionSpec::ShowList {} => Local(LocalAction::ShowList),
+        ActionSpec::BeginHosts {} => Local(LocalAction::BeginHosts),
+        ActionSpec::CancelHosts {} => Local(LocalAction::CancelHosts),
+        ActionSpec::Reconnect {} => Engine(Action::Reconnect),
         ActionSpec::NewSession { host, cwd } => Engine(Action::NewSession {
             host: host.text(scope).ok_or("new_session: choose a host")?,
             cwd: text(cwd),
@@ -1271,6 +1298,10 @@ mod tests {
                 "open_adjacent_session",
                 "go_back",
                 "go_forward",
+                "show_list",
+                "begin_hosts",
+                "cancel_hosts",
+                "reconnect",
                 "new_session",
                 "begin_new_session",
                 "cancel_new_session",
