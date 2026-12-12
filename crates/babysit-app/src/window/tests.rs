@@ -727,10 +727,10 @@ fn tool_links_in_the_header_open_without_toggling(cx: &mut TestAppContext) {
 #[cfg(target_os = "macos")]
 #[gpui_kit::test]
 fn a_tool_file_path_downloads_from_its_context_menu(cx: &mut TestAppContext) {
-    use gpui_kit::base::test_support::find;
-    use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent};
     use super::Download;
     use crate::menu::MenuCommand;
+    use gpui_kit::base::test_support::find;
+    use gpui_kit::{MouseButton, MouseDownEvent, MouseMoveEvent};
     let fake = Fake::new();
     let (view, cx) = open_window(cx, &fake, None);
     live_s1(cx, &view, &fake);
