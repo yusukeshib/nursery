@@ -827,7 +827,6 @@
         "id": "session-row",
         "type": "pressable",
         "action": "open_session",
-        "double_action": "begin_rename",
         "selected": "item.selected",
         "dimmed": "!item.running",
         "padding_x": 4,

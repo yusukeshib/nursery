@@ -1589,22 +1589,12 @@ pub fn render_node(node: &Node, env: &Env, cx: &App) -> AnyElement {
                     d = d.bg(pal.inactive_selection);
                 }
             }
-            let double = p
-                .double_action
-                .as_ref()
-                .filter(|_| !env.touch)
-                .and_then(|a| env.on_action(a));
             if let Some(handler) = env.on_action(&p.action) {
                 d = d.on_click(move |e: &ClickEvent, window: &mut Window, cx: &mut App| {
-                    // The first click runs `action`; a double click runs
-                    // only `double_action` (when there is one).
-                    match (&double, e.click_count()) {
-                        (Some(double), n) if n >= 2 => {
-                            if n == 2 {
-                                double(e, window, cx);
-                            }
-                        }
-                        _ => handler(e, window, cx),
+                    // The first click runs `action`; the further clicks
+                    // of a double (or triple) click run nothing.
+                    if e.click_count() <= 1 {
+                        handler(e, window, cx);
                     }
                 });
             }

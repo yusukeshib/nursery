@@ -286,10 +286,9 @@ refused.
   without an action or with an action that takes no `value` (the schema
   says which do), `set_tag` without a `value` outside such an entry,
   and unknown colors.
-- **Double clicks**: a `pressable` can have a `double_action`: its first
-  click runs `action` as usual, the double click runs only
-  `double_action` (the default definition opens a session on a click and
-  renames it on a double click). `ui check` checks it like `action`.
+- **Double clicks**: a `pressable` runs its `action` on the first click
+  of a double click only; the further clicks run nothing (a double click
+  on a session row opens it once, and on a host header toggles it once).
 - **Toasts**: a `toast` (only in `layout`) is a notice floating at the
   top center of its parent, just under the title bar, over the content:
   it takes no room, so nothing moves when it appears. It is a pill on
